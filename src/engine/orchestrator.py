@@ -20,6 +20,7 @@ from src.common.logger import get_logger, request_id_ctx
 from src.common.prompts import build_inference_prompt
 from src.common.schemas import (
     ApplicantProfile,
+    AuditTrailEntry,
     DecisionRecord,
     ExtractedFinancialMetrics,
     LLMAdvisoryStatus,
@@ -122,6 +123,8 @@ class PipelineOrchestrator:
         decided_by_role: str,
         document_excerpt: str | None = None,
         source_document: str | None = None,
+        source_document_id: str | None = None,
+        allow_other_uploader: bool = False,
     ) -> DecisionRecord:
         profile = request.to_profile()
         metrics = self.build_metrics(request)
@@ -129,6 +132,18 @@ class PipelineOrchestrator:
         result = self.pipeline.evaluate(profile, metrics)
         llm_memo, status, detail = await self._llm_advisory(profile, metrics, document_excerpt)
         final_memo, advisory = reconcile_with_advisory(result.memo, llm_memo, status, detail)
+        if source_document_id is not None:
+            final_memo.audit_trail.append(
+                AuditTrailEntry(
+                    step_name="document_figure_confirmation",
+                    agent_role=decided_by_role,
+                    status="CONFIRMED",
+                    details=(
+                        "Underwriter-confirmed application values were used; vision-extracted "
+                        "candidates were not applied automatically."
+                    ),
+                )
+            )
 
         decision_rule = ESCALATION_RULE if advisory.escalated else result.decision_rule
         reasons = list(result.decision_reasons)
@@ -149,8 +164,17 @@ class PipelineOrchestrator:
             memo=final_memo,
             llm_advisory=advisory,
             source_document=source_document,
+            source_document_id=source_document_id,
         )
-        await self.store.save(record)
+        if source_document_id is None:
+            await self.store.save(record)
+        else:
+            await self.store.save_confirmed_document_decision(
+                record,
+                source_document_id,
+                decided_by,
+                allow_other_uploader=allow_other_uploader,
+            )
 
         audit_logger.info(
             "underwriting_decision",
@@ -183,10 +207,10 @@ class PipelineOrchestrator:
         decided_by: str,
         decided_by_role: str,
     ) -> DecisionRecord:
-        """Underwrites an application with a supporting PDF (text excerpt goes to the advisor).
+        """Legacy PDF route: underwrites supplied figures and sends extracted text to the advisor.
 
-        Financial figures still come from the request: automated extraction of figures from the
-        document (Qwen2-VL vision agent) is not implemented yet.
+        For evidence-backed figure candidates and explicit confirmation, use the separate
+        document-extraction and confirmation endpoints.
         """
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
             tmp.write(file_bytes)

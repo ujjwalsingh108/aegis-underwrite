@@ -4,15 +4,22 @@ document upload and error sanitisation.
 """
 
 import json
+from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from src.api.main import app
 from src.api.middleware import underwriting_limiter
 from src.common.config import settings
-from src.common.schemas import UnderwritingDecision, UnderwritingMemo
+from src.common.schemas import (
+    DocumentFinancialCandidates,
+    FinancialFigureCandidate,
+    UnderwritingDecision,
+    UnderwritingMemo,
+)
 
 ADMIN = {"X-API-Key": settings.master_api_key.get_secret_value()}
 UNDERWRITER = {"X-API-Key": settings.underwriter_api_key.get_secret_value()}
@@ -34,6 +41,43 @@ def _mock_llm(decision: str = "APPROVE") -> MagicMock:
     llm = MagicMock()
     llm.generate_memo.remote.aio = AsyncMock(return_value=memo)
     return llm
+
+
+class _FakeDocumentStorage:
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+
+    def document_object_key(self, document_id: str, filename: str) -> str:
+        return f"underwriting-documents/{document_id}/{filename}"
+
+    def put_document(self, object_key: str, content_type: str, content: bytes) -> None:
+        self.objects[object_key] = content
+
+    def get_document(self, object_key: str) -> bytes:
+        return self.objects[object_key]
+
+    def delete_document(self, object_key: str) -> None:
+        self.objects.pop(object_key, None)
+
+
+class _FailingDocumentStorage(_FakeDocumentStorage):
+    def __init__(self):
+        super().__init__()
+        self.document_id: str | None = None
+
+    def document_object_key(self, document_id: str, filename: str) -> str:
+        self.document_id = document_id
+        return super().document_object_key(document_id, filename)
+
+    def put_document(self, object_key: str, content_type: str, content: bytes) -> None:
+        self.objects[object_key] = content
+        raise RuntimeError("storage unavailable")
+
+
+def _png_bytes() -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (32, 32), "white").save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 def test_health_and_ready_are_public(client):
@@ -170,6 +214,111 @@ def test_document_endpoint_rejects_non_pdf(client, underwrite_payload):
         headers=UNDERWRITER,
     )
     assert response.status_code == 415
+
+
+def test_document_extraction_requires_configured_storage(client):
+    response = client.post(
+        "/documents/extract",
+        files={"file": ("statement.png", _png_bytes(), "image/png")},
+        headers=UNDERWRITER,
+    )
+    assert response.status_code == 503
+
+
+def test_document_extraction_requires_supported_file_type_when_storage_is_ready(
+    client, monkeypatch
+):
+    app.state.document_storage = _FakeDocumentStorage()
+    response = client.post(
+        "/documents/extract",
+        files={"file": ("statement.txt", b"not a document", "text/plain")},
+        headers=UNDERWRITER,
+    )
+    assert response.status_code == 415
+
+
+def test_storage_failure_does_not_leave_an_extraction_record(client, monkeypatch):
+    storage = _FailingDocumentStorage()
+    app.state.document_storage = storage
+    monkeypatch.setattr(
+        "src.api.main.extract_document_candidates",
+        AsyncMock(return_value=DocumentFinancialCandidates()),
+    )
+
+    response = client.post(
+        "/documents/extract",
+        files={"file": ("statement.png", _png_bytes(), "image/png")},
+        headers=UNDERWRITER,
+    )
+    assert response.status_code == 503
+    assert storage.objects == {}
+    assert storage.document_id is not None
+    assert client.get(
+        f"/documents/{storage.document_id}", headers=UNDERWRITER
+    ).status_code == 404
+
+
+def test_document_candidates_require_confirmation_before_underwriting(
+    client, underwrite_payload, monkeypatch
+):
+    storage = _FakeDocumentStorage()
+    app.state.document_storage = storage
+    candidates = DocumentFinancialCandidates(
+        monthly_income=FinancialFigureCandidate(
+            value=999999.0,
+            currency="USD",
+            period="monthly",
+            confidence=0.99,
+            page_number=1,
+            evidence="Monthly income: $999,999",
+        )
+    )
+    extractor = AsyncMock(return_value=candidates)
+    monkeypatch.setattr("src.api.main.extract_document_candidates", extractor)
+
+    uploaded = _png_bytes()
+    response = client.post(
+        "/documents/extract",
+        files={"file": ("folder\\statement.png", uploaded, "image/png")},
+        headers=UNDERWRITER,
+    )
+    assert response.status_code == 200, response.text
+    extraction = response.json()
+    document_id = extraction["document_id"]
+    assert extraction["filename"] == "statement.png"
+    assert extraction["candidates"]["monthly_income"]["value"] == 999999.0
+    assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
+
+    fetched = client.get(f"/documents/{document_id}", headers=UNDERWRITER)
+    assert fetched.status_code == 200
+    assert fetched.json()["status"] == "PENDING_CONFIRMATION"
+
+    confirmed = client.post(
+        "/underwrite/document/confirm",
+        json={"document_id": document_id, "application": underwrite_payload},
+        headers=UNDERWRITER,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    decision = confirmed.json()
+    assert decision["source_document_id"] == document_id
+    assert decision["memo"]["calculated_dti"] == round(3000 / 9500, 4)
+    assert decision["memo"]["audit_trail"][-1]["step_name"] == "document_figure_confirmation"
+    assert client.get(f"/documents/{document_id}", headers=UNDERWRITER).json()["status"] == (
+        "CONFIRMED"
+    )
+
+    original = client.get(
+        f"/decisions/{decision['decision_id']}/document", headers=AUDITOR
+    )
+    assert original.status_code == 200
+    assert original.content == uploaded
+
+    duplicate = client.post(
+        "/underwrite/document/confirm",
+        json={"document_id": document_id, "application": underwrite_payload},
+        headers=UNDERWRITER,
+    )
+    assert duplicate.status_code == 409
 
 
 def test_unknown_decision_is_404(client):

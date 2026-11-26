@@ -49,7 +49,29 @@ class AppSettings(BaseSettings):
     rate_limit_per_minute: int = Field(
         default=30, ge=1, description="Per-identity limit on underwriting calls (per container)"
     )
-    max_upload_mb: float = Field(default=10.0, gt=0, le=50, description="Max PDF upload size")
+    max_upload_mb: float = Field(default=10.0, gt=0, le=50, description="Max uploaded document size")
+    max_document_pages: int = Field(
+        default=10, ge=1, le=20, description="Maximum rendered pages per vision extraction"
+    )
+    document_retention_days: int = Field(
+        default=90, ge=1, description="Days to retain source documents and extraction candidates"
+    )
+    vision_timeout_seconds: float = Field(
+        default=540.0, gt=0, description="Vision extraction timeout, including Modal cold start"
+    )
+
+    # Private Neon Object Storage (S3-compatible)
+    neon_storage_bucket: str | None = Field(
+        default=None, description="Private Neon Object Storage bucket for uploaded documents"
+    )
+    aws_endpoint_url_s3: str | None = Field(
+        default=None, description="Neon S3-compatible endpoint URL"
+    )
+    aws_access_key_id: SecretStr | None = Field(default=None, description="Neon storage access key")
+    aws_secret_access_key: SecretStr | None = Field(
+        default=None, description="Neon storage secret key"
+    )
+    aws_region: str | None = Field(default=None, description="Neon Object Storage region")
 
     # Decision persistence (audit ledger)
     database_url: SecretStr | None = Field(
@@ -84,7 +106,7 @@ class AppSettings(BaseSettings):
     base_model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"
     vision_model_name: str = Field(
         default="Qwen/Qwen2-VL-2B-Instruct",
-        description="Reserved: vision-language model for KYC document extraction (not wired yet)",
+        description="Vision-language model used to extract unverified financial figure candidates",
     )
     lora_output_dir: str = "/vol/lora_adapters"
 
@@ -132,6 +154,25 @@ class AppSettings(BaseSettings):
             return None
         return value
 
+    @field_validator(
+        "neon_storage_bucket",
+        "aws_endpoint_url_s3",
+        "aws_region",
+        mode="before",
+    )
+    @classmethod
+    def _blank_storage_setting_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("aws_access_key_id", "aws_secret_access_key", mode="before")
+    @classmethod
+    def _blank_storage_secret_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @model_validator(mode="after")
     def _validate_database(self) -> "AppSettings":
         if self.database_url is not None:
@@ -145,6 +186,22 @@ class AppSettings(BaseSettings):
             )
         if self.db_pool_min_size > self.db_pool_max_size:
             raise ValueError("DB_POOL_MIN_SIZE must not exceed DB_POOL_MAX_SIZE.")
+        storage_values = (
+            self.neon_storage_bucket,
+            self.aws_endpoint_url_s3,
+            self.aws_access_key_id,
+            self.aws_secret_access_key,
+            self.aws_region,
+        )
+        if any(value is not None for value in storage_values) and not all(
+            value is not None for value in storage_values
+        ):
+            raise ValueError(
+                "Neon Object Storage requires NEON_STORAGE_BUCKET, AWS_ENDPOINT_URL_S3, "
+                "AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION together."
+            )
+        if self.aws_endpoint_url_s3 is not None and not self.aws_endpoint_url_s3.startswith("https://"):
+            raise ValueError("AWS_ENDPOINT_URL_S3 must use HTTPS.")
         return self
 
     @model_validator(mode="after")
@@ -180,6 +237,10 @@ class AppSettings(BaseSettings):
     @property
     def docs_enabled(self) -> bool:
         return self.enable_docs if self.enable_docs is not None else not self.is_production
+
+    @property
+    def document_storage_configured(self) -> bool:
+        return self.neon_storage_bucket is not None
 
 
 # Global singleton instance for clean imports across the project

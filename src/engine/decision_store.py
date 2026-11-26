@@ -15,13 +15,21 @@ one is in use.
 """
 
 import asyncio
+import json
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from src.common.config import AppSettings, settings
-from src.common.schemas import DecisionPage, DecisionRecord, UnderwritingDecision
+from src.common.schemas import (
+    DecisionPage,
+    DecisionRecord,
+    DocumentExtractionStatus,
+    StoredDocumentExtraction,
+    UnderwritingDecision,
+)
 
 if TYPE_CHECKING:
     import asyncpg
@@ -35,6 +43,21 @@ class DecisionRepository(Protocol):
     async def aopen(self) -> None: ...
     async def aclose(self) -> None: ...
     async def save(self, record: DecisionRecord) -> None: ...
+    async def save_document_extraction(self, record: StoredDocumentExtraction) -> None: ...
+    async def delete_document_extraction(self, document_id: str) -> bool: ...
+    async def get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None: ...
+    async def save_confirmed_document_decision(
+        self,
+        record: DecisionRecord,
+        document_id: str,
+        decided_by: str,
+        *,
+        allow_other_uploader: bool = False,
+    ) -> None: ...
+    async def list_expired_document_extractions(
+        self, now: datetime
+    ) -> list[StoredDocumentExtraction]: ...
+    async def delete_expired_document_extraction(self, document_id: str, now: datetime) -> bool: ...
     async def get(self, decision_id: str) -> DecisionRecord | None: ...
     async def list(
         self,
@@ -44,6 +67,18 @@ class DecisionRepository(Protocol):
         decision: UnderwritingDecision | None = None,
     ) -> DecisionPage: ...
     async def aping(self) -> bool: ...
+
+
+class DocumentExtractionNotFoundError(Exception):
+    """The requested document extraction is not in the ledger."""
+
+
+class DocumentExtractionForbiddenError(Exception):
+    """The caller cannot use this document extraction."""
+
+
+class DocumentExtractionNotConfirmableError(Exception):
+    """The document is expired or has already been confirmed."""
 
 
 def create_decision_store(cfg: AppSettings | None = None) -> DecisionRepository:
@@ -78,6 +113,23 @@ _PG_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS ix_decisions_decided_at ON decisions (decided_at DESC, decision_id DESC)",
     "CREATE INDEX IF NOT EXISTS ix_decisions_application ON decisions (application_id, decided_at DESC)",
     "CREATE INDEX IF NOT EXISTS ix_decisions_decision ON decisions (decision, decided_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS document_extractions (
+        document_id  TEXT PRIMARY KEY,
+        uploaded_by  TEXT        NOT NULL,
+        filename     TEXT        NOT NULL,
+        content_type TEXT        NOT NULL,
+        object_key   TEXT        NOT NULL,
+        extracted_at TIMESTAMPTZ NOT NULL,
+        expires_at   TIMESTAMPTZ NOT NULL,
+        candidates   JSONB       NOT NULL,
+        status       TEXT        NOT NULL
+            CHECK (status IN ('PENDING_CONFIRMATION', 'CONFIRMED')),
+        decision_id  TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_document_extractions_expiry "
+    "ON document_extractions (expires_at)",
 )
 # Arbitrary constant: serialises CREATE TABLE/INDEX when several containers start at once.
 _SCHEMA_LOCK_ID = 7_301_204_117
@@ -137,6 +189,118 @@ class PostgresDecisionStore:
             record.request_id,
             record.model_dump_json(),
         )
+
+    @staticmethod
+    def _extraction_from_row(row: Any) -> StoredDocumentExtraction:
+        return StoredDocumentExtraction(
+            document_id=row["document_id"],
+            uploaded_by=row["uploaded_by"],
+            filename=row["filename"],
+            content_type=row["content_type"],
+            object_key=row["object_key"],
+            extracted_at=row["extracted_at"],
+            expires_at=row["expires_at"],
+            candidates=json.loads(row["candidates_json"]),
+            status=row["status"],
+            decision_id=row["decision_id"],
+        )
+
+    async def save_document_extraction(self, record: StoredDocumentExtraction) -> None:
+        await self.pool.execute(
+            "INSERT INTO document_extractions "
+            "(document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
+            "expires_at, candidates, status, decision_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)",
+            record.document_id,
+            record.uploaded_by,
+            record.filename,
+            record.content_type,
+            record.object_key,
+            record.extracted_at,
+            record.expires_at,
+            record.candidates.model_dump_json(),
+            record.status.value,
+            record.decision_id,
+        )
+
+    async def delete_document_extraction(self, document_id: str) -> bool:
+        result = await self.pool.execute(
+            "DELETE FROM document_extractions WHERE document_id = $1", document_id
+        )
+        return result.endswith(" 1")
+
+    async def get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None:
+        row = await self.pool.fetchrow(
+            "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
+            "expires_at, candidates::text AS candidates_json, status, decision_id "
+            "FROM document_extractions WHERE document_id = $1",
+            document_id,
+        )
+        return self._extraction_from_row(row) if row is not None else None
+
+    async def save_confirmed_document_decision(
+        self,
+        record: DecisionRecord,
+        document_id: str,
+        decided_by: str,
+        *,
+        allow_other_uploader: bool = False,
+    ) -> None:
+        if record.source_document_id != document_id:
+            raise ValueError("Decision source document does not match the confirmed extraction.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT uploaded_by, expires_at, status FROM document_extractions "
+                "WHERE document_id = $1 FOR UPDATE",
+                document_id,
+            )
+            if row is None:
+                raise DocumentExtractionNotFoundError(document_id)
+            if not allow_other_uploader and row["uploaded_by"] != decided_by:
+                raise DocumentExtractionForbiddenError(document_id)
+            if (
+                row["status"] != DocumentExtractionStatus.PENDING_CONFIRMATION.value
+                or row["expires_at"] <= datetime.now(timezone.utc)
+            ):
+                raise DocumentExtractionNotConfirmableError(document_id)
+
+            await conn.execute(
+                "INSERT INTO decisions (decision_id, application_id, decision, decided_at, decided_by,"
+                " request_id, record) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)",
+                record.decision_id,
+                record.memo.application_id,
+                record.memo.decision.value,
+                record.decided_at,
+                record.decided_by,
+                record.request_id,
+                record.model_dump_json(),
+            )
+            await conn.execute(
+                "UPDATE document_extractions SET status = $2, decision_id = $3 "
+                "WHERE document_id = $1",
+                document_id,
+                DocumentExtractionStatus.CONFIRMED.value,
+                record.decision_id,
+            )
+
+    async def list_expired_document_extractions(
+        self, now: datetime
+    ) -> list[StoredDocumentExtraction]:
+        rows = await self.pool.fetch(
+            "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
+            "expires_at, candidates::text AS candidates_json, status, decision_id "
+            "FROM document_extractions WHERE expires_at <= $1",
+            now,
+        )
+        return [self._extraction_from_row(row) for row in rows]
+
+    async def delete_expired_document_extraction(self, document_id: str, now: datetime) -> bool:
+        result = await self.pool.execute(
+            "DELETE FROM document_extractions WHERE document_id = $1 AND expires_at <= $2",
+            document_id,
+            now,
+        )
+        return result.endswith(" 1")
 
     async def get(self, decision_id: str) -> DecisionRecord | None:
         raw = await self.pool.fetchval(
@@ -199,6 +363,19 @@ CREATE TABLE IF NOT EXISTS decisions (
 );
 CREATE INDEX IF NOT EXISTS ix_decisions_application ON decisions (application_id, decided_at);
 CREATE INDEX IF NOT EXISTS ix_decisions_decided_at ON decisions (decided_at);
+CREATE TABLE IF NOT EXISTS document_extractions (
+    document_id  TEXT PRIMARY KEY,
+    uploaded_by  TEXT NOT NULL,
+    filename     TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    object_key   TEXT NOT NULL,
+    extracted_at TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    candidates   TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('PENDING_CONFIRMATION', 'CONFIRMED')),
+    decision_id  TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_document_extractions_expiry ON document_extractions (expires_at);
 """
 
 
@@ -253,6 +430,119 @@ class SQLiteDecisionStore:
                 ),
             )
 
+    @staticmethod
+    def _extraction_from_row(row: tuple[Any, ...]) -> StoredDocumentExtraction:
+        return StoredDocumentExtraction(
+            document_id=row[0],
+            uploaded_by=row[1],
+            filename=row[2],
+            content_type=row[3],
+            object_key=row[4],
+            extracted_at=row[5],
+            expires_at=row[6],
+            candidates=json.loads(row[7]),
+            status=row[8],
+            decision_id=row[9],
+        )
+
+    def _save_document_extraction(self, record: StoredDocumentExtraction) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO document_extractions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record.document_id,
+                    record.uploaded_by,
+                    record.filename,
+                    record.content_type,
+                    record.object_key,
+                    record.extracted_at.isoformat(),
+                    record.expires_at.isoformat(),
+                    record.candidates.model_dump_json(),
+                    record.status.value,
+                    record.decision_id,
+                ),
+            )
+
+    def _delete_document_extraction(self, document_id: str) -> bool:
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM document_extractions WHERE document_id = ?", (document_id,)
+            )
+            return cursor.rowcount == 1
+
+    def _get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
+                "expires_at, candidates, status, decision_id FROM document_extractions "
+                "WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+        return self._extraction_from_row(row) if row else None
+
+    def _save_confirmed_document_decision(
+        self,
+        record: DecisionRecord,
+        document_id: str,
+        decided_by: str,
+        allow_other_uploader: bool,
+    ) -> None:
+        if record.source_document_id != document_id:
+            raise ValueError("Decision source document does not match the confirmed extraction.")
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT uploaded_by, expires_at, status FROM document_extractions "
+                "WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+            if row is None:
+                raise DocumentExtractionNotFoundError(document_id)
+            if not allow_other_uploader and row[0] != decided_by:
+                raise DocumentExtractionForbiddenError(document_id)
+            if (
+                row[2] != DocumentExtractionStatus.PENDING_CONFIRMATION.value
+                or datetime.fromisoformat(row[1]) <= datetime.now(timezone.utc)
+            ):
+                raise DocumentExtractionNotConfirmableError(document_id)
+            self.conn.execute(
+                "INSERT INTO decisions VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record.decision_id,
+                    record.memo.application_id,
+                    record.memo.decision.value,
+                    record.decided_at.isoformat(),
+                    record.decided_by,
+                    record.request_id,
+                    record.model_dump_json(),
+                ),
+            )
+            self.conn.execute(
+                "UPDATE document_extractions SET status = ?, decision_id = ? WHERE document_id = ?",
+                (
+                    DocumentExtractionStatus.CONFIRMED.value,
+                    record.decision_id,
+                    document_id,
+                ),
+            )
+
+    def _list_expired_document_extractions(self, now: datetime) -> list[StoredDocumentExtraction]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
+                "expires_at, candidates, status, decision_id FROM document_extractions "
+                "WHERE expires_at <= ?",
+                (now.isoformat(),),
+            ).fetchall()
+        return [self._extraction_from_row(row) for row in rows]
+
+    def _delete_expired_document_extraction(self, document_id: str, now: datetime) -> bool:
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM document_extractions WHERE document_id = ? AND expires_at <= ?",
+                (document_id, now.isoformat()),
+            )
+            return cursor.rowcount == 1
+
     def _get(self, decision_id: str) -> DecisionRecord | None:
         with self._lock:
             row = self.conn.execute(
@@ -305,6 +595,39 @@ class SQLiteDecisionStore:
 
     async def save(self, record: DecisionRecord) -> None:
         await asyncio.to_thread(self._save, record)
+
+    async def save_document_extraction(self, record: StoredDocumentExtraction) -> None:
+        await asyncio.to_thread(self._save_document_extraction, record)
+
+    async def delete_document_extraction(self, document_id: str) -> bool:
+        return await asyncio.to_thread(self._delete_document_extraction, document_id)
+
+    async def get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None:
+        return await asyncio.to_thread(self._get_document_extraction, document_id)
+
+    async def save_confirmed_document_decision(
+        self,
+        record: DecisionRecord,
+        document_id: str,
+        decided_by: str,
+        *,
+        allow_other_uploader: bool = False,
+    ) -> None:
+        await asyncio.to_thread(
+            self._save_confirmed_document_decision,
+            record,
+            document_id,
+            decided_by,
+            allow_other_uploader,
+        )
+
+    async def list_expired_document_extractions(
+        self, now: datetime
+    ) -> list[StoredDocumentExtraction]:
+        return await asyncio.to_thread(self._list_expired_document_extractions, now)
+
+    async def delete_expired_document_extraction(self, document_id: str, now: datetime) -> bool:
+        return await asyncio.to_thread(self._delete_expired_document_extraction, document_id, now)
 
     async def get(self, decision_id: str) -> DecisionRecord | None:
         return await asyncio.to_thread(self._get, decision_id)

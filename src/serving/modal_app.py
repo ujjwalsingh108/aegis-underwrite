@@ -25,6 +25,9 @@ gateway_image = (
         "pypdf>=4.2.0",             # /underwrite/document text extraction
         "pdfplumber>=0.11.0",       # /underwrite/document table extraction
         "asyncpg==0.30.0",          # PostgreSQL decision ledger (DATABASE_URL)
+        "boto3>=1.35.0",            # Private Neon Object Storage
+        "Pillow>=10.3.0",            # Image validation and page rendering
+        "pypdfium2>=4.30.0",        # PDF pages to images for Qwen2-VL
     )
     .add_local_python_source("src")
 )
@@ -56,6 +59,17 @@ gpu_image = (
 
 app = modal.App(name=settings.app_name)
 
+document_storage_secret = modal.Secret.from_name(
+    "aegis-document-storage",
+    required_keys=[
+        "NEON_STORAGE_BUCKET",
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_REGION",
+    ],
+)
+
 @app.function(
     image=gateway_image,
     # The gateway needs no model weights; it only calls the GPU class remotely.
@@ -66,9 +80,49 @@ app = modal.App(name=settings.app_name)
         #   modal secret create aegis-database DATABASE_URL='postgresql://...?sslmode=require'
         # The container filesystem is ephemeral, so decisions must not live in local SQLite here.
         modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
+        document_storage_secret,
     ],
 )
 @asgi_app()
 def web_endpoint():
     from src.api.main import app as fastapi_app
     return fastapi_app
+
+
+@app.function(
+    image=gateway_image,
+    schedule=modal.Cron("0 2 * * *"),
+    secrets=[
+        modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
+        document_storage_secret,
+    ],
+    timeout=3600,
+    memory=1024,
+)
+def cleanup_expired_documents():
+    """Delete private source documents and extraction candidates after their retention period."""
+    import asyncio
+    from datetime import datetime, timezone
+
+    from src.engine.decision_store import create_decision_store
+    from src.vision.document_service import create_document_storage, purge_expired_documents
+
+    async def run_cleanup() -> int:
+        store = create_decision_store()
+        await store.aopen()
+        try:
+            storage = create_document_storage()
+            if storage is None:
+                raise RuntimeError("Neon Object Storage is not configured.")
+            return await purge_expired_documents(store, storage)
+        finally:
+            await store.aclose()
+
+    deleted = asyncio.run(run_cleanup())
+    print(
+        {
+            "event": "document_retention_cleanup_complete",
+            "deleted_documents": deleted,
+            "ran_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )

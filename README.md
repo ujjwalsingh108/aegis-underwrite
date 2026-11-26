@@ -83,8 +83,9 @@ copy .env.example .env                                   # then set the three AP
 | Run API locally (no Modal/GPU) | `$env:LLM_REVIEW_ENABLED="false"; uvicorn src.api.main:app --port 8000` |
 | Tests | `pytest` |
 | Lint / typecheck | `ruff check src tests` / `mypy src --exclude src/ui` |
-| Deploy gateway + GPU worker | `modal deploy src/serving/vllm_engine.py` |
-| GPU smoke test | `modal run src/serving/vllm_engine.py` |
+| Deploy gateway, GPU workers + retention job | `modal deploy src/serving/vllm_engine.py` |
+| Text GPU smoke test | `modal run src/serving/vllm_engine.py::test_stream` |
+| Vision GPU smoke test (synthetic statement) | `modal run src/serving/vision_engine.py::vision_smoke_test` |
 | LoRA training | `modal run src/training/modal_train.py` |
 | Generate teacher dataset | `pip install -e ".[data]"; python -m src.training.dataset_generator` |
 | Underwriter console | `pip install -e ".[ui]"; $env:AEGIS_API_URL="..."; $env:AEGIS_API_KEY="..."; python -m src.ui.dashboard` |
@@ -100,15 +101,37 @@ table and indexes are created on first start-up; no migration step is needed.
 
 | Where | How |
 |---|---|
-| Local dev | `docker compose up -d`, then in `.env`: `DATABASE_URL=postgresql://aegis:aegis_local_dev@localhost:5433/aegis` |
+| Local API using Neon | Put the Neon pooled connection string in `.env` as `DATABASE_URL`; the local API then uses the same remote database (no local database required). |
 | Modal | Create a managed Postgres reachable from the internet, then `modal secret create aegis-database DATABASE_URL='postgresql://USER:PASSWORD@HOST:5432/DB?sslmode=require'` and redeploy. `web_endpoint` reads it from that secret. |
-| Postgres tests | `TEST_DATABASE_URL=postgresql://aegis:aegis_local_dev@localhost:5433/aegis pytest tests/test_decision_store.py` (empties the `decisions` table, so use a throwaway database) |
+| Postgres integration tests | Set `TEST_DATABASE_URL` only to a throwaway Postgres database before running `pytest tests/test_decision_store.py`; tests truncate ledger rows. |
 
 Modal containers cannot reach a database running in Docker on your own machine, so production
 needs a hosted Postgres (Neon, Supabase, AWS RDS, Google Cloud SQL, ...). Each gateway container
 opens up to `DB_POOL_MAX_SIZE` (default 5) connections. If you expect many containers, use your
 provider's pooled connection string (PgBouncer); the store already disables prepared-statement
 caching so it works behind one.
+
+### Document extraction and private retention
+
+The document flow is explicitly two-stage: `POST /documents/extract` returns unverified figure
+candidates with page evidence, and creates no underwriting decision. An authorized underwriter
+reviews the source and submits corrected/confirmed values to `POST /underwrite/document/confirm`.
+Vision candidates never set verified financial figures, KYC confidence, or tampering scores by
+themselves. PDF, PNG and JPEG are accepted, up to `MAX_UPLOAD_MB` and `MAX_DOCUMENT_PAGES`.
+
+Create a **private** Neon Object Storage bucket, then create a credential scoped to
+`storage:read` and `storage:write`. Copy the bucket name, S3 endpoint, access key, secret key and
+region from Neon Console > Connect > Storage into the local `.env` settings shown in
+`.env.example`. For Modal, add the same values to a secret named `aegis-document-storage` with
+keys `NEON_STORAGE_BUCKET`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_REGION`; never commit or paste the credential values into source
+control. The gateway and Qwen2-VL worker use the credentials server-side only.
+
+The original file and extraction candidates expire after `DOCUMENT_RETENTION_DAYS` (90 by
+default). Deploying the Modal app also deploys a daily 02:00 UTC cleanup job. It removes the
+private object and its candidate metadata from PostgreSQL; the final decision record remains in
+the decision ledger. The synthetic vision smoke test checks GPU/model/schema readiness and does
+not upload real applicant data.
 
 ### Endpoints
 
@@ -118,9 +141,13 @@ caching so it works behind one.
 | GET | `/ready` | public | Readiness (decision ledger reachable) |
 | GET | `/auth/me` | all | Caller identity / role |
 | POST | `/underwrite` | ADMIN, UNDERWRITER | Underwrite a JSON application |
-| POST | `/underwrite/document` | ADMIN, UNDERWRITER | Same, multipart with a supporting PDF (`application` = JSON string, `file` = PDF) |
+| POST | `/underwrite/document` | ADMIN, UNDERWRITER | Legacy direct-underwrite path using supplied figures; multipart PDF |
+| POST | `/documents/extract` | ADMIN, UNDERWRITER | Upload PDF/PNG/JPEG and receive unverified candidates; no decision is made |
+| GET | `/documents/{document_id}` | uploader, ADMIN, AUDITOR | Read extraction candidates and evidence |
+| POST | `/underwrite/document/confirm` | ADMIN, UNDERWRITER | Submit underwriter-confirmed application values linked to an extraction |
 | GET | `/decisions` | all | Paginated decision ledger (`limit`, `offset`, `application_id`, `decision`) |
 | GET | `/decisions/{decision_id}` | all | One decision record |
+| GET | `/decisions/{decision_id}/document` | all | Download the retained private source document |
 
 Authenticate with the `X-API-Key` header. OpenAPI docs at `/docs` (disabled by default in production).
 

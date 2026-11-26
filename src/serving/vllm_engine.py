@@ -213,3 +213,7 @@ def test_stream():
         )
     except Exception as exc:
         logger.error("smoke_test_failed", extra={"error": str(exc)})
+
+
+# The deployment entry point imports every worker registered on this Modal app.
+from src.serving.vision_engine import VisionDocumentExtractor  # noqa: E402,F401

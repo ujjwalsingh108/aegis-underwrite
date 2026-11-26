@@ -39,6 +39,31 @@ def test_production_requires_database_url():
         _settings(environment="production", **STRONG)
 
 
+def test_document_storage_requires_complete_neon_settings():
+    with pytest.raises(ValidationError, match="Neon Object Storage requires"):
+        _settings(neon_storage_bucket="private-documents")
+
+    configured = _settings(
+        neon_storage_bucket="private-documents",
+        aws_endpoint_url_s3="https://branch.storage.example",
+        aws_access_key_id="access-key",
+        aws_secret_access_key="secret-key",
+        aws_region="ap-southeast-1",
+    )
+    assert configured.document_storage_configured
+
+
+def test_document_storage_requires_https_endpoint():
+    with pytest.raises(ValidationError, match="AWS_ENDPOINT_URL_S3 must use HTTPS"):
+        _settings(
+            neon_storage_bucket="private-documents",
+            aws_endpoint_url_s3="http://branch.storage.example",
+            aws_access_key_id="access-key",
+            aws_secret_access_key="secret-key",
+            aws_region="ap-southeast-1",
+        )
+
+
 def test_database_url_scheme_checked_without_leaking_password():
     with pytest.raises(ValidationError) as exc:
         _settings(database_url="mysql://u:secret-password@h/db", **STRONG)

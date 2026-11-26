@@ -200,6 +200,98 @@ class UnderwriteRequest(BaseModel):
         )
 
 
+class FinancialFigureCandidate(BaseModel):
+    """A model-extracted value with source evidence; never a verified underwriting input."""
+
+    value: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Unverified amount exactly as written; no currency or period conversion.",
+    )
+    currency: str | None = Field(default=None, max_length=12)
+    period: str | None = Field(default=None, max_length=24)
+    confidence: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Uncalibrated model self-estimate; never used to make an underwriting decision.",
+    )
+    page_number: int | None = Field(default=None, ge=1)
+    evidence: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def require_evidence_for_value(self) -> "FinancialFigureCandidate":
+        if self.value is not None and (self.page_number is None or not self.evidence):
+            raise ValueError("Extracted values require a page number and supporting evidence.")
+        return self
+
+
+class SignedFinancialFigureCandidate(FinancialFigureCandidate):
+    """Candidate amount that may be negative, such as a reported operating loss."""
+
+    value: float | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="Unverified amount exactly as written; negative values are allowed.",
+    )
+
+
+class DocumentFinancialCandidates(BaseModel):
+    """Unverified financial figures extracted from an uploaded document."""
+
+    document_type: str | None = Field(default=None, max_length=100)
+    document_date: str | None = Field(default=None, max_length=50)
+    monthly_income: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
+    monthly_liabilities: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
+    liquid_reserves: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
+    collateral_value: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
+    annual_operating_income: SignedFinancialFigureCandidate = Field(
+        default_factory=SignedFinancialFigureCandidate
+    )
+    annual_debt_service: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
+
+
+class DocumentExtractionStatus(str, Enum):
+    PENDING_CONFIRMATION = "PENDING_CONFIRMATION"
+    CONFIRMED = "CONFIRMED"
+
+
+class StoredDocumentExtraction(BaseModel):
+    """Private storage metadata for a pending or confirmed document extraction."""
+
+    document_id: str
+    uploaded_by: str
+    filename: str
+    content_type: str
+    object_key: str
+    extracted_at: datetime
+    expires_at: datetime
+    candidates: DocumentFinancialCandidates
+    status: DocumentExtractionStatus = DocumentExtractionStatus.PENDING_CONFIRMATION
+    decision_id: str | None = None
+
+
+class DocumentExtractionResponse(BaseModel):
+    """Safe API representation of an extraction; excludes storage keys and uploader identity."""
+
+    document_id: str
+    filename: str
+    content_type: str
+    extracted_at: datetime
+    expires_at: datetime
+    candidates: DocumentFinancialCandidates
+    status: DocumentExtractionStatus
+
+
+class DocumentUnderwriteConfirmation(BaseModel):
+    """Underwriter-confirmed application values linked to a prior document extraction."""
+
+    document_id: str = Field(..., pattern=r"^[a-f0-9-]{36}$")
+    application: UnderwriteRequest
+
+
 class LLMAdvisoryStatus(str, Enum):
     COMPLETED = "COMPLETED"
     DISABLED = "DISABLED"
@@ -227,6 +319,7 @@ class DecisionRecord(BaseModel):
     memo: UnderwritingMemo
     llm_advisory: LLMAdvisory
     source_document: str | None = None
+    source_document_id: str | None = None
 
 
 class DecisionPage(BaseModel):

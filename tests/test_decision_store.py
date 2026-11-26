@@ -5,12 +5,13 @@ TEST_DATABASE_URL is set, e.g.
     docker compose up -d
     TEST_DATABASE_URL=postgresql://aegis:aegis_local_dev@localhost:5433/aegis pytest tests/test_decision_store.py
 
-WARNING: point TEST_DATABASE_URL at a throwaway database. These tests empty the `decisions` table.
+WARNING: point TEST_DATABASE_URL at a throwaway database. These tests truncate ledger tables.
 """
 
 import asyncio
 import os
 import sqlite3
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
@@ -20,12 +21,18 @@ from pydantic import SecretStr
 from src.common.config import AppSettings
 from src.common.schemas import (
     DecisionRecord,
+    DocumentExtractionStatus,
+    DocumentFinancialCandidates,
+    FinancialFigureCandidate,
     LLMAdvisory,
     LLMAdvisoryStatus,
+    StoredDocumentExtraction,
     UnderwritingDecision,
     UnderwritingMemo,
 )
 from src.engine.decision_store import (
+    DocumentExtractionForbiddenError,
+    DocumentExtractionNotConfirmableError,
     PostgresDecisionStore,
     SQLiteDecisionStore,
     create_decision_store,
@@ -66,7 +73,7 @@ async def store(request):
     else:
         s = PostgresDecisionStore(PG_URL, min_size=1, max_size=3)
         await s.aopen()
-        await s.pool.execute("TRUNCATE decisions")
+        await s.pool.execute("TRUNCATE decisions, document_extractions")
     yield s
     await s.aclose()
 
@@ -111,6 +118,75 @@ async def test_list_filters(store):
 
 async def test_ping(store):
     assert await store.aping() is True
+
+
+def _document_record(*, expires_at: datetime | None = None) -> StoredDocumentExtraction:
+    now = datetime.now(timezone.utc)
+    return StoredDocumentExtraction(
+        document_id=str(uuid.uuid4()),
+        uploaded_by="underwriter-svc",
+        filename="statement.png",
+        content_type="image/png",
+        object_key=f"underwriting-documents/{uuid.uuid4()}/statement.png",
+        extracted_at=now,
+        expires_at=expires_at or now + timedelta(days=90),
+        candidates=DocumentFinancialCandidates(
+            monthly_income=FinancialFigureCandidate(
+                value=9500.0,
+                currency="USD",
+                period="monthly",
+                confidence=0.8,
+                page_number=1,
+                evidence="Monthly income: $9,500",
+            )
+        ),
+    )
+
+
+async def test_document_extraction_confirmation_is_atomic(store):
+    extraction = _document_record()
+    await store.save_document_extraction(extraction)
+    assert await store.get_document_extraction(extraction.document_id) == extraction
+
+    decision = _record(1).model_copy(update={"source_document_id": extraction.document_id})
+    await store.save_confirmed_document_decision(
+        decision, extraction.document_id, "underwriter-svc"
+    )
+    saved_extraction = await store.get_document_extraction(extraction.document_id)
+    assert saved_extraction.status == DocumentExtractionStatus.CONFIRMED
+    assert saved_extraction.decision_id == decision.decision_id
+    assert await store.get(decision.decision_id) == decision
+
+    with pytest.raises(DocumentExtractionNotConfirmableError):
+        await store.save_confirmed_document_decision(
+            _record(2).model_copy(update={"source_document_id": extraction.document_id}),
+            extraction.document_id,
+            "underwriter-svc",
+        )
+
+
+async def test_document_extraction_confirmation_checks_owner(store):
+    extraction = _document_record()
+    await store.save_document_extraction(extraction)
+    with pytest.raises(DocumentExtractionForbiddenError):
+        await store.save_confirmed_document_decision(
+            _record(1).model_copy(update={"source_document_id": extraction.document_id}),
+            extraction.document_id,
+            "other-underwriter",
+        )
+    assert (await store.get_document_extraction(extraction.document_id)).status == (
+        DocumentExtractionStatus.PENDING_CONFIRMATION
+    )
+
+
+async def test_expired_document_extractions_are_deletable(store):
+    now = datetime.now(timezone.utc)
+    extraction = _document_record(expires_at=now - timedelta(seconds=1))
+    await store.save_document_extraction(extraction)
+    expired = await store.list_expired_document_extractions(now)
+    assert [item.document_id for item in expired] == [extraction.document_id]
+    assert await store.delete_expired_document_extraction(extraction.document_id, now)
+    assert await store.get_document_extraction(extraction.document_id) is None
 
 
 @pytest.mark.skipif(not PG_URL, reason="TEST_DATABASE_URL not set")

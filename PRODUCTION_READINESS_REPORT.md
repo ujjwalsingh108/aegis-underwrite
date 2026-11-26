@@ -140,7 +140,7 @@ audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"
             "applicant_id":"APP-SMOKE-1","decision":"APPROVE","decision_rule":"R7_ALL_POLICIES_PASSED",…}
 ```
 
-**Not verified here:** `modal deploy` / `modal run` (needs Modal credentials and a GPU), the LoRA training job, the Gradio UI, and graceful shutdown on SIGTERM (Windows `kill` hard-terminates; lifespan shutdown is exercised by the test client).
+**Not verified here:** `modal deploy`, the Qwen2-VL synthetic GPU smoke test (M3), the LoRA training job, the Gradio UI, and graceful shutdown on SIGTERM (Windows `kill` hard-terminates; lifespan shutdown is exercised by the test client). The M2 text-inference smoke test passed separately on Modal.
 
 ## 7. Remaining manual decisions
 
@@ -148,7 +148,7 @@ audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"
 |---|---|---|
 | M1 | **Durable decision database. Code done (26 Nov 2026), infrastructure pending.** `PostgresDecisionStore` (asyncpg) is used when `DATABASE_URL` is set, and production refuses to start without it. Remaining: provision a managed Postgres reachable from Modal, create the `aegis-database` Modal secret, set backup/retention, and decide on a pooled endpoint if many containers are expected. | Infra/compliance; record-retention rules |
 | M2 | **Complete: Modal GPU text-inference smoke test passed (26 Nov 2026).** After upgrading to vLLM 0.8.5.post1 / PyTorch 2.6.0 with a matching FlashAttention wheel and removing the `torch.load` safety bypass, `generate_memo` logged `smoke_test_ok`; the Modal dashboard confirms the call succeeded on A10G (2m32s cold start, 7.43s execution). This resolves the original Punica failure for the 8960-wide Qwen2.5-1.5B MLP projection. Vision/PDF/image extraction remains out of scope here and is tracked under M3. | GPU smoke verified |
-| M3 | **Document → figures extraction** (Qwen2-VL vision agent) is not implemented. `/underwrite/document` currently uses request figures and passes the PDF text only to the advisor. | Model/product scope |
+| M3 | **Implemented; deployment verification pending.** `POST /documents/extract` accepts PDF/PNG/JPEG and returns evidence-backed, explicitly unverified Qwen2-VL candidates without making a decision. `POST /underwrite/document/confirm` uses only the underwriter-submitted figures and atomically links the final decision to the source document. Neon Object Storage is private; source files and extraction candidates are configured for 90-day retention with a daily Modal cleanup job. Before marking M3 production-verified: create the private Neon bucket and scoped storage credential, add the `aegis-document-storage` Modal secret, deploy, and pass the synthetic `vision_smoke_test` on GPU. | Model, storage setup and GPU verification |
 | M4 | **API contract change.** `/underwrite` now requires `requested_loan_amount`, `kyc_confidence_score` and `document_tampering_score`, and returns a `DecisionRecord` envelope (memo under `memo`). The bundled dashboard is updated; any external callers must migrate. | Client coordination |
 | M5 | **Credit-policy sign-off** on behaviour introduced or made explicit: conservative qualifying figures; corporate-without-financials → MANUAL_REVIEW; LLM may only escalate to MANUAL_REVIEW; LLM failure keeps the deterministic decision. Whether to add a composite numeric risk score (none exists; inventing weights is a policy call). Whether CONDITIONAL with an LTV breach should cap the amount at `collateral × max LTV`. Whether MANUAL_REVIEW should show `approved_loan_amount=0`. | Credit risk |
 | M6 | Premium/pricing engine: not part of this product. Confirm it is out of scope. | Product |
@@ -169,6 +169,8 @@ audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"
 | Config | Central validated config, no scattered env reads (UI client excepted) | PASS | `config.py` |
 | DB | Transaction per decision, indexes, schema auto-created | PASS: Postgres backend with advisory-locked schema creation; needs a provisioned database (M1) | `decision_store.py` |
 | API | Pagination, consistent envelope, OpenAPI | PASS | `main.py` |
-| Testing | Tests exist and pass | PASS (54) | `tests/` |
+| Testing | Tests exist and pass | PASS (78 passed, 10 skipped; PostgreSQL integration skipped without `TEST_DATABASE_URL`) | `tests/` |
 | Performance | No blocking I/O on the event loop; LLM timeout | PASS | `orchestrator.py`, `decision_store.py` |
 | GPU text inference on Modal | Smoke test returns a schema-valid memo | **PASS** (M2, 26 Nov 2026; A10G) | `vllm_engine.py` |
+| Vision document extraction | Evidence-backed candidate extraction and 90-day source retention | **IMPLEMENTED; GPU/storage setup pending** (M3) | `vision_engine.py`, `document_service.py` |
+| Vision document extraction | Evidence-backed candidate extraction and 90-day source retention | **IMPLEMENTED; GPU/storage setup pending** (M3) | `vision_engine.py`, `document_service.py` |
