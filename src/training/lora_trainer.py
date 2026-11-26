@@ -166,12 +166,6 @@ class UnderwritingLoRATrainer:
         )
         logger.info("training_started", extra={"resume_from": last_checkpoint})
 
-        if last_checkpoint:
-            # The GPU image pins torch 2.3, which transformers refuses for torch.load (CVE-2025-32434).
-            # Checkpoints are only ever read from our own Modal volume, so the check is bypassed
-            # for resume. Remove this once the image moves to torch>=2.6.
-            import transformers.trainer
-            transformers.trainer.check_torch_load_is_safe = lambda: None    # type: ignore
         trainer.train(resume_from_checkpoint=last_checkpoint)
 
         logger.info("training_complete", extra={"output_dir": self.output_dir})

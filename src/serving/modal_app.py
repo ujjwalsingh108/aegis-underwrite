@@ -33,10 +33,9 @@ gateway_image = (
 gpu_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
-        "vllm==0.4.2",
-        "outlines",
-        "torch==2.3.0",  # <--- Bumped to 2.3.0 to satisfy vLLM
-        "transformers>=4.48.2,<4.54.0",
+        "vllm==0.8.5.post1",
+        "torch==2.6.0",
+        "transformers>=4.51.1,<4.54.0",
         "accelerate>=0.33.0",
         "peft>=0.10.0",
         "datasets>=2.18.0",
@@ -47,9 +46,10 @@ gpu_image = (
         "pydantic>=2.7.0",          
         "pydantic-settings>=2.2.0"  
     )
-    # The pre-compiled wheel for PyTorch 2.3.0 and CUDA 12.2
+    # Matching Python 3.11 / PyTorch 2.6 / CUDA 12 FlashAttention wheel.
     .pip_install(
-        "https://github.com/Dao-AILab/flash-attention/releases/download/v2.5.8/flash_attn-2.5.8+cu122torch2.3cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
+        "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/"
+        "flash_attn-2.7.4.post1%2Bcu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
     )
     .add_local_python_source("src")
 )
