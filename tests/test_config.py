@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from src.common.config import AppSettings
 
+PG = "postgresql://aegis:secret-password@db.example.com:5432/aegis?sslmode=require"
 STRONG = {
     "master_api_key": "m" * 20,
     "underwriter_api_key": "u" * 20,
@@ -22,14 +23,35 @@ def test_production_rejects_placeholder_keys():
         "underwriter_api_key": "UNDERWRITER_API_KEY",
         "auditor_api_key": "short",
     }
-    with pytest.raises(ValidationError, match="Insecure API keys"):
-        _settings(environment="production", **placeholders)
+    with pytest.raises(ValidationError, match="Insecure API keys") as exc:
+        _settings(environment="production", database_url=PG, **placeholders)
+    assert "short" not in str(exc.value)  # key values never appear in the error
 
 
 def test_production_accepts_strong_keys_and_disables_docs():
-    settings = _settings(environment="prod", **STRONG)
+    settings = _settings(environment="prod", database_url=PG, **STRONG)
     assert settings.environment == "production"
     assert settings.docs_enabled is False
+
+
+def test_production_requires_database_url():
+    with pytest.raises(ValidationError, match="DATABASE_URL is required in production"):
+        _settings(environment="production", **STRONG)
+
+
+def test_database_url_scheme_checked_without_leaking_password():
+    with pytest.raises(ValidationError) as exc:
+        _settings(database_url="mysql://u:secret-password@h/db", **STRONG)
+    assert "postgresql://" in str(exc.value)
+    assert "secret-password" not in str(exc.value)
+
+
+def test_blank_database_url_means_sqlite():
+    assert _settings(database_url="  ", **STRONG).database_url is None
+
+
+def test_database_url_hidden_in_repr():
+    assert "secret-password" not in repr(_settings(database_url=PG, **STRONG))
 
 
 def test_duplicate_keys_rejected_everywhere():

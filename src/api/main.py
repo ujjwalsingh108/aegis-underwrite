@@ -25,7 +25,7 @@ from src.common.schemas import (
     UnderwriteRequest,
     UnderwritingDecision,
 )
-from src.engine.decision_store import DecisionStore
+from src.engine.decision_store import DecisionRepository, create_decision_store
 from src.engine.orchestrator import PipelineOrchestrator
 
 logger = get_logger("api")
@@ -33,19 +33,24 @@ logger = get_logger("api")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    store = DecisionStore(settings.decision_store_path)
-    store.open()
+    # Postgres when DATABASE_URL is set, SQLite otherwise. Fails fast if the database is unreachable.
+    store = create_decision_store()
+    await store.aopen()
     app.state.store = store
     app.state.orchestrator = PipelineOrchestrator(store=store)
     logger.info(
         "startup",
-        extra={"environment": settings.environment, "llm_review": settings.llm_review_enabled},
+        extra={
+            "environment": settings.environment,
+            "llm_review": settings.llm_review_enabled,
+            "decision_store": store.backend,
+        },
     )
     try:
         yield
     finally:
         # Graceful shutdown: uvicorn drains in-flight requests on SIGTERM, then we close the DB.
-        store.close()
+        await store.aclose()
         logger.info("shutdown")
 
 
@@ -97,7 +102,7 @@ def get_orchestrator(request: Request) -> PipelineOrchestrator:
     return request.app.state.orchestrator
 
 
-def get_store(request: Request) -> DecisionStore:
+def get_store(request: Request) -> DecisionRepository:
     return request.app.state.store
 
 
@@ -109,7 +114,7 @@ async def health_check() -> dict:
 
 
 @app.get("/ready", tags=["ops"])
-async def readiness_check(store: DecisionStore = Depends(get_store)) -> JSONResponse:
+async def readiness_check(store: DecisionRepository = Depends(get_store)) -> JSONResponse:
     """Readiness: the decision ledger is reachable. Does not wake the GPU worker."""
     try:
         await store.aping()
@@ -191,7 +196,7 @@ async def list_decisions(
     application_id: str | None = Query(None, max_length=64),
     decision: UnderwritingDecision | None = None,
     _: AuthenticatedUser = Depends(allow_audit_read),
-    store: DecisionStore = Depends(get_store),
+    store: DecisionRepository = Depends(get_store),
 ) -> DecisionPage:
     """Paginated decision history, newest first. Readable by auditors."""
     return await store.list(
@@ -203,7 +208,7 @@ async def list_decisions(
 async def get_decision(
     decision_id: str,
     _: AuthenticatedUser = Depends(allow_audit_read),
-    store: DecisionStore = Depends(get_store),
+    store: DecisionRepository = Depends(get_store),
 ) -> DecisionRecord:
     record = await store.get(decision_id)
     if record is None:

@@ -146,7 +146,7 @@ audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"
 
 | # | Decision | Why it needs an owner |
 |---|---|---|
-| M1 | **Durable decision database.** SQLite is fine locally, but on Modal the gateway filesystem is ephemeral and SQLite must not be shared across containers via a Volume. Pick Postgres (or Modal Dict for low volume) and implement it behind `DecisionStore`. Until then the JSON audit log is the durable record. | Infra/compliance; record-retention rules |
+| M1 | **Durable decision database. Code done (26 Nov 2026), infrastructure pending.** `PostgresDecisionStore` (asyncpg) is used when `DATABASE_URL` is set, and production refuses to start without it. Remaining: provision a managed Postgres reachable from Modal, create the `aegis-database` Modal secret, set backup/retention, and decide on a pooled endpoint if many containers are expected. | Infra/compliance; record-retention rules |
 | M2 | **Verify the GPU path on Modal** (`modal run src/serving/vllm_engine.py`). Consider upgrading the GPU image (vLLM 0.4.2 / torch 2.3) to get constrained JSON decoding and drop the `torch.load` safety bypass in `lora_trainer.py`. | Needs GPU and credentials |
 | M3 | **Document → figures extraction** (Qwen2-VL vision agent) is not implemented. `/underwrite/document` currently uses request figures and passes the PDF text only to the advisor. | Model/product scope |
 | M4 | **API contract change.** `/underwrite` now requires `requested_loan_amount`, `kyc_confidence_score` and `document_tampering_score`, and returns a `DecisionRecord` envelope (memo under `memo`). The bundled dashboard is updated; any external callers must migrate. | Client coordination |
@@ -167,7 +167,7 @@ audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"
 | Explainability | Rule ID + reasons + audit trail on every decision | PASS | `pipeline.py`, `guardrails.py` |
 | Logging | Structured JSON, request ID, audit event per decision | PASS | `logger.py`, `orchestrator.py` |
 | Config | Central validated config, no scattered env reads (UI client excepted) | PASS | `config.py` |
-| DB | Transaction per decision, indexes, schema auto-created | PASS locally / **FAIL for prod durability** (M1) | `decision_store.py` |
+| DB | Transaction per decision, indexes, schema auto-created | PASS: Postgres backend with advisory-locked schema creation; needs a provisioned database (M1) | `decision_store.py` |
 | API | Pagination, consistent envelope, OpenAPI | PASS | `main.py` |
 | Testing | Tests exist and pass | PASS (54) | `tests/` |
 | Performance | No blocking I/O on the event loop; LLM timeout | PASS | `orchestrator.py`, `decision_store.py` |

@@ -24,6 +24,7 @@ gateway_image = (
         "python-multipart==0.0.9",  # REQUIRED for FastAPI UploadFile (PDFs)
         "pypdf>=4.2.0",             # /underwrite/document text extraction
         "pdfplumber>=0.11.0",       # /underwrite/document table extraction
+        "asyncpg==0.30.0",          # PostgreSQL decision ledger (DATABASE_URL)
     )
     .add_local_python_source("src")
 )
@@ -61,6 +62,10 @@ app = modal.App(name=settings.app_name)
     secrets=[
         modal.Secret.from_name("underwriting_hf_token"),
         modal.Secret.from_name("aegis-rbac-keys"),
+        # Managed PostgreSQL for the decision ledger. Create it once with:
+        #   modal secret create aegis-database DATABASE_URL='postgresql://...?sslmode=require'
+        # The container filesystem is ephemeral, so decisions must not live in local SQLite here.
+        modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
     ],
 )
 @asgi_app()

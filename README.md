@@ -92,6 +92,24 @@ copy .env.example .env                                   # then set the three AP
 All configuration lives in `src/common/config.py` and is documented in `.env.example`. In
 `staging`/`production` the app refuses to start with placeholder, short, or duplicate API keys.
 
+### Decision database (PostgreSQL)
+
+Decisions go to PostgreSQL whenever `DATABASE_URL` is set, and to a local SQLite file otherwise.
+`production` refuses to start without `DATABASE_URL`, because SQLite is not durable on Modal. The
+table and indexes are created on first start-up; no migration step is needed.
+
+| Where | How |
+|---|---|
+| Local dev | `docker compose up -d`, then in `.env`: `DATABASE_URL=postgresql://aegis:aegis_local_dev@localhost:5433/aegis` |
+| Modal | Create a managed Postgres reachable from the internet, then `modal secret create aegis-database DATABASE_URL='postgresql://USER:PASSWORD@HOST:5432/DB?sslmode=require'` and redeploy. `web_endpoint` reads it from that secret. |
+| Postgres tests | `TEST_DATABASE_URL=postgresql://aegis:aegis_local_dev@localhost:5433/aegis pytest tests/test_decision_store.py` (empties the `decisions` table, so use a throwaway database) |
+
+Modal containers cannot reach a database running in Docker on your own machine, so production
+needs a hosted Postgres (Neon, Supabase, AWS RDS, Google Cloud SQL, ...). Each gateway container
+opens up to `DB_POOL_MAX_SIZE` (default 5) connections. If you expect many containers, use your
+provider's pooled connection string (PgBouncer); the store already disables prepared-statement
+caching so it works behind one.
+
 ### Endpoints
 
 | Method | Path | Roles | Purpose |

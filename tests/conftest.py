@@ -11,6 +11,9 @@ os.environ.update(
         "UNDERWRITER_API_KEY": "test-underwriter-key-000000",
         "AUDITOR_API_KEY": "test-auditor-key-0000000000",
         "DECISION_STORE_PATH": ":memory:",
+        # Blank = SQLite, even if a developer's .env points at a real Postgres.
+        # Postgres tests use TEST_DATABASE_URL instead (tests/test_decision_store.py).
+        "DATABASE_URL": "",
         "LLM_REVIEW_ENABLED": "false",
         "RATE_LIMIT_PER_MINUTE": "1000",
     }

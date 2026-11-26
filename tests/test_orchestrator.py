@@ -8,13 +8,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.common.schemas import DecisionRecord, UnderwriteRequest
-from src.engine.decision_store import DecisionStore
+from src.engine.decision_store import SQLiteDecisionStore
 from src.engine.orchestrator import PipelineOrchestrator
 
 
 @pytest.fixture
 def store():
-    s = DecisionStore(":memory:")
+    s = SQLiteDecisionStore(":memory:")
     s.open()
     yield s
     s.close()

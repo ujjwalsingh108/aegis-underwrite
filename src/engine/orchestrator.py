@@ -26,7 +26,7 @@ from src.common.schemas import (
     UnderwriteRequest,
     UnderwritingMemo,
 )
-from src.engine.decision_store import DecisionStore
+from src.engine.decision_store import DecisionRepository
 from src.engine.guardrails import ESCALATION_RULE, reconcile_with_advisory
 from src.engine.pipeline import UnderwritingPipeline
 from src.engine.verification import build_verified_metrics
@@ -51,7 +51,7 @@ def _parse_pdf(path: str) -> tuple[str, int]:
 class PipelineOrchestrator:
     def __init__(
         self,
-        store: DecisionStore,
+        store: DecisionRepository,
         llm: Any | None = None,
         pipeline: UnderwritingPipeline | None = None,
         llm_enabled: bool | None = None,

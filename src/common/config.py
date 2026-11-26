@@ -52,8 +52,20 @@ class AppSettings(BaseSettings):
     max_upload_mb: float = Field(default=10.0, gt=0, le=50, description="Max PDF upload size")
 
     # Decision persistence (audit ledger)
+    database_url: SecretStr | None = Field(
+        default=None,
+        description=(
+            "PostgreSQL DSN, e.g. postgresql://user:pass@host:5432/db?sslmode=require. "
+            "When set, decisions are stored in Postgres; otherwise in SQLite at DECISION_STORE_PATH. "
+            "Required in production."
+        ),
+    )
+    db_pool_min_size: int = Field(default=1, ge=0, le=20, description="Connections kept open per container")
+    db_pool_max_size: int = Field(default=5, ge=1, le=50, description="Max connections per container")
+    db_command_timeout_seconds: float = Field(default=10.0, gt=0, description="Per-query timeout")
     decision_store_path: str = Field(
-        default="data/decisions.db", description="SQLite file holding the decision ledger"
+        default="data/decisions.db",
+        description="SQLite file for local development, used only when DATABASE_URL is unset",
     )
 
     # LLM advisory review
@@ -101,6 +113,8 @@ class AppSettings(BaseSettings):
         env_file_encoding="utf-8",
         # Unknown keys (e.g. HF_TOKEN in .env) are ignored instead of silently attached.
         extra="ignore",
+        # Validation errors must never echo raw inputs: they include API keys and DATABASE_URL.
+        hide_input_in_errors=True,
     )
 
     @field_validator("environment", mode="before")
@@ -110,6 +124,28 @@ class AppSettings(BaseSettings):
             lowered = value.strip().lower()
             return _ENV_ALIASES.get(lowered, lowered)
         return value
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _blank_database_url_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_database(self) -> "AppSettings":
+        if self.database_url is not None:
+            dsn = self.database_url.get_secret_value()
+            if not dsn.startswith(("postgresql://", "postgres://")):
+                # Do not echo the DSN: it contains the password.
+                raise ValueError("DATABASE_URL must start with postgresql:// or postgres://.")
+        elif self.is_production:
+            raise ValueError(
+                "DATABASE_URL is required in production: the SQLite ledger is not durable on Modal."
+            )
+        if self.db_pool_min_size > self.db_pool_max_size:
+            raise ValueError("DB_POOL_MIN_SIZE must not exceed DB_POOL_MAX_SIZE.")
+        return self
 
     @model_validator(mode="after")
     def _validate_security(self) -> "AppSettings":
