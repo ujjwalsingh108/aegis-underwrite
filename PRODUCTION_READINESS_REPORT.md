@@ -2,6 +2,12 @@
 
 Audit date: 2026-11-20 · Scope: every file in the repository (21 source modules, 9 test modules, config, dataset)
 
+> Update, 27 Nov 2026: the original direct-decision routes described in this historical audit
+> are disabled. The API now uses reviewed, income-policy-checked cases with a separate
+> evaluation and finalization step. The Gradio dashboard does not yet support this workflow.
+> Production deployment, individual reviewer identity, external KYC/sanctions verification,
+> vision GPU, object storage, and the INR-labelled advisory prompt remain to be verified.
+
 ## Verdict
 
 **Before this work, the repository would not have worked in production.** The gateway booted and `/health` returned 200. But on the deployed GPU image every `/underwrite` call failed: the vLLM worker imported an API that does not exist in the pinned `vllm==0.4.2`. Even with that fixed, the binding decision came from the LLM. It was prompted in a format different from the one it was trained on, and the real rules engine was never called at serve time.
@@ -148,8 +154,8 @@ audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"
 |---|---|---|
 | M1 | **Durable decision database. Code done (26 Nov 2026), infrastructure pending.** `PostgresDecisionStore` (asyncpg) is used when `DATABASE_URL` is set, and production refuses to start without it. Remaining: provision a managed Postgres reachable from Modal, create the `aegis-database` Modal secret, set backup/retention, and decide on a pooled endpoint if many containers are expected. | Infra/compliance; record-retention rules |
 | M2 | **Complete: Modal GPU text-inference smoke test passed (26 Nov 2026).** After upgrading to vLLM 0.8.5.post1 / PyTorch 2.6.0 with a matching FlashAttention wheel and removing the `torch.load` safety bypass, `generate_memo` logged `smoke_test_ok`; the Modal dashboard confirms the call succeeded on A10G (2m32s cold start, 7.43s execution). This resolves the original Punica failure for the 8960-wide Qwen2.5-1.5B MLP projection. Vision/PDF/image extraction remains out of scope here and is tracked under M3. | GPU smoke verified |
-| M3 | **Implemented; deployment verification pending.** `POST /documents/extract` accepts PDF/PNG/JPEG and returns evidence-backed, explicitly unverified Qwen2-VL candidates without making a decision. `POST /underwrite/document/confirm` uses only the underwriter-submitted figures and atomically links the final decision to the source document. Neon Object Storage is private; source files and extraction candidates are configured for 90-day retention with a daily Modal cleanup job. Before marking M3 production-verified: create the private Neon bucket and scoped storage credential, add the `aegis-document-storage` Modal secret, deploy, and pass the synthetic `vision_smoke_test` on GPU. | Model, storage setup and GPU verification |
-| M4 | **API contract change.** `/underwrite` now requires `requested_loan_amount`, `kyc_confidence_score` and `document_tampering_score`, and returns a `DecisionRecord` envelope (memo under `memo`). The bundled dashboard is updated; any external callers must migrate. | Client coordination |
+| M3 | **Implemented; deployment verification pending.** PDF/PNG/JPEG extraction returns unverified Qwen2-VL candidates; the case workflow requires reviewer-confirmed evidence before policy evaluation and finalization. Private source files, candidates, and case snapshots are configured for at most 90-day retention with a daily Modal cleanup job. Before marking M3 production-verified: create the private Neon bucket and scoped storage credential, add the `aegis-document-storage` Modal secret, deploy, and pass the synthetic `vision_smoke_test` on GPU. | Model, storage setup and GPU verification |
+| M4 | **API contract change.** Direct-decision routes now return HTTP 410; clients must migrate to the multi-document case workflow. The bundled dashboard cannot yet submit cases. | Client coordination |
 | M5 | **Credit-policy sign-off** on behaviour introduced or made explicit: conservative qualifying figures; corporate-without-financials → MANUAL_REVIEW; LLM may only escalate to MANUAL_REVIEW; LLM failure keeps the deterministic decision. Whether to add a composite numeric risk score (none exists; inventing weights is a policy call). Whether CONDITIONAL with an LTV breach should cap the amount at `collateral × max LTV`. Whether MANUAL_REVIEW should show `approved_loan_amount=0`. | Credit risk |
 | M6 | Premium/pricing engine: not part of this product. Confirm it is out of scope. | Product |
 | M7 | Rate limits are per container. For a hard global cap use a shared store or Modal concurrency limits. | Infra |

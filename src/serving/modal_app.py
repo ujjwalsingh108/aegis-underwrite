@@ -100,29 +100,31 @@ def web_endpoint():
     memory=1024,
 )
 def cleanup_expired_documents():
-    """Delete private source documents and extraction candidates after their retention period."""
+    """Delete expired snapshots and private source documents after their retention period."""
     import asyncio
     from datetime import datetime, timezone
 
     from src.engine.decision_store import create_decision_store
     from src.vision.document_service import create_document_storage, purge_expired_documents
 
-    async def run_cleanup() -> int:
+    async def run_cleanup() -> tuple[int, int]:
         store = create_decision_store()
         await store.aopen()
         try:
+            deleted_snapshots = await store.delete_expired_case_snapshots(datetime.now(timezone.utc))
             storage = create_document_storage()
             if storage is None:
                 raise RuntimeError("Neon Object Storage is not configured.")
-            return await purge_expired_documents(store, storage)
+            return await purge_expired_documents(store, storage), deleted_snapshots
         finally:
             await store.aclose()
 
-    deleted = asyncio.run(run_cleanup())
+    deleted, deleted_snapshots = asyncio.run(run_cleanup())
     print(
         {
             "event": "document_retention_cleanup_complete",
             "deleted_documents": deleted,
+            "deleted_snapshots": deleted_snapshots,
             "ran_at": datetime.now(timezone.utc).isoformat(),
         }
     )

@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from PIL import Image
@@ -98,3 +99,19 @@ async def test_retention_cleanup_removes_object_and_extraction_record():
     assert storage.deleted == [record.object_key]
     assert await store.get_document_extraction(record.document_id) is None
     await store.aclose()
+
+
+def test_scheduled_cleanup_purges_snapshots_even_if_storage_is_unconfigured(monkeypatch):
+    from src.serving.modal_app import cleanup_expired_documents
+
+    store = MagicMock()
+    store.aopen = AsyncMock()
+    store.aclose = AsyncMock()
+    store.delete_expired_case_snapshots = AsyncMock(return_value=1)
+    monkeypatch.setattr("src.engine.decision_store.create_decision_store", lambda: store)
+    monkeypatch.setattr("src.vision.document_service.create_document_storage", lambda: None)
+
+    with pytest.raises(RuntimeError, match="Object Storage is not configured"):
+        cleanup_expired_documents.local()
+    store.delete_expired_case_snapshots.assert_awaited_once()
+    store.aclose.assert_awaited_once()

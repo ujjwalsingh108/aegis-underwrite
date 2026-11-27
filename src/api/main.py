@@ -13,10 +13,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, Field
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response, StreamingResponse
 
@@ -25,23 +25,34 @@ from src.api.middleware import RequestContextMiddleware, enforce_rate_limit
 from src.common.config import settings
 from src.common.logger import get_logger, request_id_ctx
 from src.common.schemas import (
+    ApplicationCase,
+    ApplicationCaseState,
+    CaseEvaluation,
+    ConfirmCaseRequest,
+    ConfirmedInputSnapshot,
+    CreateCaseRequest,
     DecisionPage,
     DecisionRecord,
     DocumentExtractionResponse,
-    DocumentExtractionStatus,
-    DocumentUnderwriteConfirmation,
+    FinalizeCaseRequest,
     StoredDocumentExtraction,
-    UnderwriteRequest,
     UnderwritingDecision,
 )
 from src.engine.decision_store import (
+    ApplicationCaseEvidenceError,
+    ApplicationCaseNotFoundError,
+    ApplicationCaseStateError,
     DecisionRepository,
     DocumentExtractionForbiddenError,
     DocumentExtractionNotConfirmableError,
     DocumentExtractionNotFoundError,
     create_decision_store,
 )
-from src.engine.orchestrator import PipelineOrchestrator
+from src.engine.orchestrator import (
+    CaseAuthorizationError,
+    PipelineOrchestrator,
+    income_evidence_references,
+)
 from src.vision.document_service import (
     DocumentObjectStorage,
     DocumentPageLimitExceededError,
@@ -114,7 +125,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["X-API-Key", "Content-Type", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
 )
@@ -123,6 +134,25 @@ app.add_middleware(
 # --- RBAC Role Guards ---
 allow_underwriting = RoleChecker([UserRole.ADMIN, UserRole.UNDERWRITER])
 allow_audit_read = RoleChecker([UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.AUDITOR])
+
+
+@app.exception_handler(ApplicationCaseNotFoundError)
+@app.exception_handler(DocumentExtractionNotFoundError)
+async def not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "Case or document not found."})
+
+
+@app.exception_handler(ApplicationCaseStateError)
+@app.exception_handler(ApplicationCaseEvidenceError)
+@app.exception_handler(DocumentExtractionNotConfirmableError)
+async def case_conflict_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(CaseAuthorizationError)
+@app.exception_handler(DocumentExtractionForbiddenError)
+async def case_forbidden_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=403, content={"detail": "Not authorized for this operation."})
 
 
 def get_orchestrator(request: Request) -> PipelineOrchestrator:
@@ -154,6 +184,28 @@ def _can_read_document(user: AuthenticatedUser, record: StoredDocumentExtraction
     )
 
 
+async def _stream_document(
+    extraction: StoredDocumentExtraction, storage: DocumentObjectStorage | None,
+) -> StreamingResponse:
+    if extraction.expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=410, detail="Document retention period has expired.")
+    if storage is None:
+        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
+    try:
+        content = await asyncio.to_thread(storage.get_document, extraction.object_key)
+    except Exception as exc:
+        logger.error("document_storage_download_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Private document storage is unavailable.") from None
+    return StreamingResponse(
+        io.BytesIO(content),
+        media_type=extraction.content_type,
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{extraction.filename}"',
+        },
+    )
+
+
 # --- Probes ---
 @app.get("/health", tags=["ops"])
 async def health_check() -> dict:
@@ -181,21 +233,14 @@ async def read_current_user(
 
 
 # --- Underwriting ---
-@app.post(
-    "/underwrite",
-    response_model=DecisionRecord,
-    tags=["underwriting"],
-    dependencies=[Depends(enforce_rate_limit)],
-)
-async def process_underwriting(
-    request: UnderwriteRequest,
-    current_user: AuthenticatedUser = Depends(allow_underwriting),
-    orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
-) -> DecisionRecord:
-    """Underwrites an application and returns the persisted, explainable decision."""
-    return await orchestrator.underwrite(
-        request, decided_by=current_user.user_id, decided_by_role=current_user.role.value
-    )
+@app.post("/underwrite", tags=["underwriting"], deprecated=True)
+@app.post("/underwrite/pdf", tags=["underwriting"], deprecated=True)
+@app.post("/underwrite/document", tags=["underwriting"], deprecated=True)
+@app.post("/underwrite/document/confirm", tags=["underwriting"], deprecated=True)
+async def disabled_direct_underwriting(
+    _: AuthenticatedUser = Depends(allow_underwriting),
+) -> None:
+    raise HTTPException(status_code=410, detail="Direct underwriting is disabled; use the case workflow.")
 
 
 @app.post(
@@ -304,86 +349,216 @@ async def get_document_extraction(
     return _document_response(record)
 
 
-@app.post(
-    "/underwrite/document/confirm",
-    response_model=DecisionRecord,
-    tags=["underwriting"],
-    dependencies=[Depends(enforce_rate_limit)],
-)
-async def confirm_document_underwriting(
-    request: DocumentUnderwriteConfirmation,
-    current_user: AuthenticatedUser = Depends(allow_underwriting),
-    orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+class LinkCaseDocumentRequest(BaseModel):
+    document_id: str = Field(..., min_length=1, max_length=64)
+
+
+async def _authorized_case(
+    case_id: str, user: AuthenticatedUser, store: DecisionRepository, *, write: bool = True,
+) -> ApplicationCase:
+    case = await store.get_application_case(case_id)
+    if case is None:
+        raise ApplicationCaseNotFoundError(case_id)
+    if user.role != UserRole.ADMIN and not (not write and user.role == UserRole.AUDITOR):
+        if case.created_by != user.user_id:
+            raise CaseAuthorizationError()
+    return case
+
+
+@app.post("/cases", response_model=ApplicationCase, tags=["cases"],
+          dependencies=[Depends(enforce_rate_limit)])
+async def create_case(
+    request: CreateCaseRequest,
+    user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
-) -> DecisionRecord:
-    """Underwrite only the figures explicitly supplied and confirmed by the underwriter."""
-    extraction = await store.get_document_extraction(request.document_id)
-    if extraction is None:
-        raise HTTPException(status_code=404, detail="Document extraction not found.")
-    if (
-        current_user.role != UserRole.ADMIN
-        and extraction.uploaded_by != current_user.user_id
-    ):
-        raise HTTPException(status_code=403, detail="Not authorized to confirm this document.")
-    if extraction.expires_at <= datetime.now(timezone.utc):
-        raise HTTPException(status_code=410, detail="Document retention period has expired.")
-    if extraction.status != DocumentExtractionStatus.PENDING_CONFIRMATION:
-        raise HTTPException(status_code=409, detail="Document extraction is already confirmed.")
-
-    try:
-        return await orchestrator.underwrite(
-            request.application,
-            decided_by=current_user.user_id,
-            decided_by_role=current_user.role.value,
-            source_document=extraction.filename,
-            source_document_id=extraction.document_id,
-            allow_other_uploader=current_user.role == UserRole.ADMIN,
-        )
-    except DocumentExtractionNotFoundError:
-        raise HTTPException(status_code=404, detail="Document extraction not found.") from None
-    except DocumentExtractionForbiddenError:
-        raise HTTPException(status_code=403, detail="Not authorized to confirm this document.") from None
-    except DocumentExtractionNotConfirmableError:
-        raise HTTPException(status_code=409, detail="Document extraction is no longer pending.") from None
+) -> ApplicationCase:
+    now = datetime.now(timezone.utc)
+    case = ApplicationCase(
+        case_id=str(uuid.uuid4()), applicant_id=request.applicant_id,
+        created_by=user.user_id, created_at=now, updated_at=now,
+    )
+    await store.create_application_case(case)
+    return case
 
 
-@app.post(
-    "/underwrite/document",
-    response_model=DecisionRecord,
-    tags=["underwriting"],
-    deprecated=True,
-    dependencies=[Depends(enforce_rate_limit)],
-)
-async def process_underwriting_document(
-    application: str = Form(..., description="UnderwriteRequest as a JSON string"),
-    file: UploadFile = File(..., description="Supporting financial PDF"),
-    current_user: AuthenticatedUser = Depends(allow_underwriting),
+@app.get("/cases/{case_id}", response_model=ApplicationCase, tags=["cases"])
+async def get_case(
+    case_id: str, user: AuthenticatedUser = Depends(allow_audit_read),
+    store: DecisionRepository = Depends(get_store),
+) -> ApplicationCase:
+    return await _authorized_case(case_id, user, store, write=False)
+
+
+@app.get("/cases/{case_id}/documents", response_model=list[DocumentExtractionResponse], tags=["cases"])
+async def list_case_documents(
+    case_id: str, user: AuthenticatedUser = Depends(allow_audit_read),
+    store: DecisionRepository = Depends(get_store),
+) -> list[DocumentExtractionResponse]:
+    await _authorized_case(case_id, user, store, write=False)
+    return [_document_response(item.document) for item in await store.list_case_documents(case_id)]
+
+
+@app.get("/cases/{case_id}/documents/{document_id}/content", tags=["cases"])
+async def get_case_document_content(
+    case_id: str, document_id: str, user: AuthenticatedUser = Depends(allow_audit_read),
+    store: DecisionRepository = Depends(get_store),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+) -> StreamingResponse:
+    await _authorized_case(case_id, user, store, write=False)
+    documents = await store.list_case_documents(case_id)
+    for item in documents:
+        if item.document.document_id == document_id:
+            return await _stream_document(item.document, storage)
+    raise DocumentExtractionNotFoundError(document_id)
+
+
+@app.post("/cases/{case_id}/documents/link", response_model=ApplicationCase, tags=["cases"])
+async def link_case_document(
+    case_id: str, request: LinkCaseDocumentRequest,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+) -> ApplicationCase:
+    await _authorized_case(case_id, user, store)
+    await store.link_case_document(
+        case_id, request.document_id, allow_other_uploader=user.role == UserRole.ADMIN
+    )
+    return await _authorized_case(case_id, user, store)
+
+
+@app.delete("/cases/{case_id}/documents/{document_id}", response_model=ApplicationCase, tags=["cases"])
+async def unlink_case_document(
+    case_id: str, document_id: str, user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+) -> ApplicationCase:
+    await _authorized_case(case_id, user, store)
+    await store.unlink_case_document(case_id, document_id)
+    return await _authorized_case(case_id, user, store)
+
+
+@app.post("/cases/{case_id}/documents", response_model=DocumentExtractionResponse, tags=["cases"],
+          dependencies=[Depends(enforce_rate_limit)])
+async def upload_case_document(
+    case_id: str, file: UploadFile = File(...),
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+) -> DocumentExtractionResponse:
+    case = await _authorized_case(case_id, user, store)
+    if case.state not in {ApplicationCaseState.DRAFT, ApplicationCaseState.EVIDENCE_UPLOADED}:
+        raise ApplicationCaseStateError("Reopen the case before uploading evidence.")
+    extraction = await extract_document(file=file, current_user=user, store=store, storage=storage)
+    await store.link_case_document(
+        case_id, extraction.document_id, allow_other_uploader=user.role == UserRole.ADMIN
+    )
+    return extraction
+
+
+async def _reference_errors(
+    request: ConfirmCaseRequest, documents: list[StoredDocumentExtraction],
+    storage: DocumentObjectStorage | None,
+) -> list[str]:
+    references = income_evidence_references(request.income_evidence)
+    by_id = {document.document_id: document for document in documents}
+    errors = []
+    counts: dict[str, int] = {}
+    for reference in references:
+        document = by_id.get(reference.document_id)
+        if document is None:
+            errors.append(f"Income source {reference.document_id} is not linked to this case.")
+            continue
+        if reference.document_id not in counts:
+            if storage is None:
+                raise HTTPException(status_code=503, detail="Private document storage is not configured.")
+            try:
+                content = await asyncio.to_thread(storage.get_document, document.object_key)
+                _, pages = await asyncio.to_thread(
+                    render_document_pages, content, max_pages=settings.max_document_pages
+                )
+            except Exception as exc:
+                logger.error("document_source_validation_failed", extra={"error_type": type(exc).__name__})
+                raise HTTPException(status_code=503, detail="Document source could not be verified.") from None
+            counts[reference.document_id] = len(pages)
+        if reference.page_number > counts[reference.document_id]:
+            errors.append(f"Income source {reference.document_id} page {reference.page_number} does not exist.")
+    return list(dict.fromkeys(errors))
+
+
+@app.post("/cases/{case_id}/confirm", response_model=ConfirmedInputSnapshot, tags=["cases"],
+          dependencies=[Depends(enforce_rate_limit)])
+async def confirm_case(
+    case_id: str, request: ConfirmCaseRequest,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+) -> ConfirmedInputSnapshot:
+    await _authorized_case(case_id, user, store)
+    if request.income_override is not None and user.role != UserRole.ADMIN:
+        raise CaseAuthorizationError()
+    documents = [item.document for item in await store.list_case_documents(case_id)]
+    errors = await _reference_errors(request, documents, storage)
+    return await orchestrator.confirm_case(
+        case_id, request, confirmed_by=user.user_id, role=user.role.value,
+        document_ids=[document.document_id for document in documents], reference_errors=errors,
+    )
+
+
+@app.get("/cases/{case_id}/snapshot", response_model=ConfirmedInputSnapshot, tags=["cases"])
+async def get_case_snapshot(
+    case_id: str, user: AuthenticatedUser = Depends(allow_audit_read),
+    store: DecisionRepository = Depends(get_store),
+) -> ConfirmedInputSnapshot:
+    await _authorized_case(case_id, user, store, write=False)
+    snapshot = await store.get_case_snapshot(case_id)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Current confirmed snapshot not found.")
+    return snapshot
+
+
+@app.post("/cases/{case_id}/evaluate", response_model=CaseEvaluation, tags=["cases"],
+          dependencies=[Depends(enforce_rate_limit)])
+async def evaluate_case(
+    case_id: str, user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+    orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+) -> CaseEvaluation:
+    await _authorized_case(case_id, user, store)
+    return await orchestrator.evaluate_case(case_id, evaluated_by=user.user_id, role=user.role.value)
+
+
+@app.get("/cases/{case_id}/evaluation", response_model=CaseEvaluation, tags=["cases"])
+async def get_case_evaluation(
+    case_id: str, user: AuthenticatedUser = Depends(allow_audit_read),
+    store: DecisionRepository = Depends(get_store),
+) -> CaseEvaluation:
+    await _authorized_case(case_id, user, store, write=False)
+    evaluation = await store.get_case_evaluation(case_id)
+    if evaluation is None:
+        raise HTTPException(status_code=404, detail="Current case evaluation not found.")
+    return evaluation
+
+
+@app.post("/cases/{case_id}/finalize", response_model=DecisionRecord, tags=["cases"])
+async def finalize_case(
+    case_id: str, request: FinalizeCaseRequest,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
     orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
 ) -> DecisionRecord:
-    """Underwrites an application with a supporting PDF (bank statement, financials)."""
-    try:
-        request = UnderwriteRequest.model_validate_json(application)
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=exc.errors(include_url=False, include_context=False, include_input=False),
-        ) from None
-
-    max_bytes = int(settings.max_upload_mb * 1024 * 1024)
-    content = await file.read(max_bytes + 1)
-    if len(content) > max_bytes:
-        raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB.")
-    if not content.startswith(b"%PDF-"):
-        raise HTTPException(status_code=415, detail="Only PDF documents are accepted.")
-
-    filename = (file.filename or "document.pdf")[:255]
-    return await orchestrator.process_application(
-        request,
-        content,
-        filename,
-        decided_by=current_user.user_id,
-        decided_by_role=current_user.role.value,
+    await _authorized_case(case_id, user, store)
+    return await orchestrator.finalize_case(
+        case_id, request, reviewed_by=user.user_id, role=user.role.value
     )
+
+
+@app.post("/cases/{case_id}/reopen", response_model=ApplicationCase, tags=["cases"])
+async def reopen_case(
+    case_id: str, user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+) -> ApplicationCase:
+    await _authorized_case(case_id, user, store)
+    await store.reopen_application_case(case_id)
+    return await _authorized_case(case_id, user, store)
 
 
 # --- Decision ledger (audit) ---
@@ -431,22 +606,4 @@ async def get_decision_document(
     extraction = await store.get_document_extraction(decision.source_document_id)
     if extraction is None or extraction.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Document retention period has expired.")
-    if storage is None:
-        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
-    try:
-        content = await asyncio.to_thread(storage.get_document, extraction.object_key)
-    except Exception as exc:
-        logger.error(
-            "document_storage_download_failed",
-            extra={"error_type": type(exc).__name__},
-        )
-        raise HTTPException(status_code=503, detail="Private document storage is unavailable.") from None
-
-    return StreamingResponse(
-        io.BytesIO(content),
-        media_type=extraction.content_type,
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Disposition": f'attachment; filename="{extraction.filename}"',
-        },
-    )
+    return await _stream_document(extraction, storage)

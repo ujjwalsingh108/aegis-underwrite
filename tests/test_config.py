@@ -64,6 +64,12 @@ def test_document_storage_requires_https_endpoint():
         )
 
 
+def test_document_retention_cannot_exceed_90_days():
+    assert _settings(document_retention_days=90).document_retention_days == 90
+    with pytest.raises(ValidationError):
+        _settings(document_retention_days=91)
+
+
 def test_database_url_scheme_checked_without_leaking_password():
     with pytest.raises(ValidationError) as exc:
         _settings(database_url="mysql://u:secret-password@h/db", **STRONG)

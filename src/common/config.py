@@ -54,7 +54,8 @@ class AppSettings(BaseSettings):
         default=10, ge=1, le=20, description="Maximum rendered pages per vision extraction"
     )
     document_retention_days: int = Field(
-        default=90, ge=1, description="Days to retain source documents and extraction candidates"
+        default=90, ge=1, le=90,
+        description="Days to retain source documents and extraction candidates (maximum 90)",
     )
     vision_timeout_seconds: float = Field(
         default=540.0, gt=0, description="Vision extraction timeout, including Modal cold start"

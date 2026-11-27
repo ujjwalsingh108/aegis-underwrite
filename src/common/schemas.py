@@ -6,13 +6,20 @@ This is the single home for every data contract: engine inputs/outputs, API DTOs
 the persisted decision record, and the LoRA training sample.
 """
 
-from datetime import datetime
+import math
+from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from src.common.config import settings
+from src.engine.income_policy import (
+    BusinessIncomeEvidence,
+    IncomePolicyResult,
+    SalaryIncomeEvidence,
+)
 
 ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,63}$"
 
@@ -292,6 +299,103 @@ class DocumentUnderwriteConfirmation(BaseModel):
     application: UnderwriteRequest
 
 
+CASE_RETENTION_DAYS = 90
+
+
+class ApplicationCaseState(str, Enum):
+    DRAFT = "DRAFT"
+    EVIDENCE_UPLOADED = "EVIDENCE_UPLOADED"
+    CONFIRMED = "CONFIRMED"
+    EVALUATED = "EVALUATED"
+    FINALIZED = "FINALIZED"
+
+
+class ApplicationCase(BaseModel):
+    """Case identity and lifecycle; sensitive application inputs live in expiring snapshots."""
+
+    case_id: str = Field(..., min_length=1, max_length=64)
+    applicant_id: str = Field(..., pattern=ID_PATTERN)
+    created_by: str = Field(..., min_length=1, max_length=128)
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    state: ApplicationCaseState = ApplicationCaseState.DRAFT
+    active_snapshot_id: str | None = None
+    final_decision_id: str | None = None
+
+
+class CreateCaseRequest(BaseModel):
+    applicant_id: str = Field(..., pattern=ID_PATTERN)
+
+
+class IncomeOverride(BaseModel):
+    monthly_income: Decimal = Field(..., gt=0, allow_inf_nan=False)
+    reason: str = Field(..., min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def require_written_reason(self) -> "IncomeOverride":
+        if not self.reason.strip():
+            raise ValueError("An override requires a written reason.")
+        return self
+
+
+class ConfirmCaseRequest(BaseModel):
+    currency: Literal["INR"]
+    application: UnderwriteRequest
+    income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None
+    income_override: IncomeOverride | None = None
+
+    @model_validator(mode="after")
+    def require_finite_application_values(self) -> "ConfirmCaseRequest":
+        for name, value in self.application:
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"Confirmed input {name} must be finite.")
+        return self
+
+
+class FinalizeCaseRequest(BaseModel):
+    decision: UnderwritingDecision | None = None
+    reason: str | None = Field(default=None, max_length=2000)
+    approved_loan_amount: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
+class CaseDocument(BaseModel):
+    """Association to an existing document and its unverified extraction candidates."""
+
+    case_id: str
+    document: StoredDocumentExtraction
+    linked_at: AwareDatetime
+
+
+class ConfirmedInputSnapshot(BaseModel):
+    """INR-denominated inputs explicitly confirmed by a human; expires after 90 days."""
+
+    snapshot_id: str = Field(..., min_length=1, max_length=64)
+    case_id: str = Field(..., min_length=1, max_length=64)
+    currency: Literal["INR"]
+    application: UnderwriteRequest
+    document_ids: list[str]
+    confirmed_by: str = Field(..., min_length=1, max_length=128)
+    confirmed_by_role: Literal["ADMIN", "UNDERWRITER"] | None = None
+    confirmed_at: AwareDatetime
+    expires_at: AwareDatetime
+    income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None
+    income_result: IncomePolicyResult | None = None
+    income_override: IncomeOverride | None = None
+
+    @model_validator(mode="after")
+    def validate_retention(self) -> "ConfirmedInputSnapshot":
+        if self.expires_at != self.confirmed_at + timedelta(days=CASE_RETENTION_DAYS):
+            raise ValueError("Confirmed input snapshots must expire 90 days after confirmation.")
+        if len(set(self.document_ids)) != len(self.document_ids):
+            raise ValueError("Confirmed document references must be unique.")
+        if not self.document_ids and self.income_override is None:
+            raise ValueError("A case without documents requires an income override.")
+        for name, value in self.application:
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"Confirmed input {name} must be finite.")
+        return self
+
+
 class LLMAdvisoryStatus(str, Enum):
     COMPLETED = "COMPLETED"
     DISABLED = "DISABLED"
@@ -320,6 +424,12 @@ class DecisionRecord(BaseModel):
     llm_advisory: LLMAdvisory
     source_document: str | None = None
     source_document_id: str | None = None
+
+
+class CaseEvaluation(BaseModel):
+    evaluation_id: str
+    snapshot_id: str
+    record: DecisionRecord
 
 
 class DecisionPage(BaseModel):

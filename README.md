@@ -88,7 +88,7 @@ copy .env.example .env                                   # then set the three AP
 | Vision GPU smoke test (synthetic statement) | `modal run src/serving/vision_engine.py::vision_smoke_test` |
 | LoRA training | `modal run src/training/modal_train.py` |
 | Generate teacher dataset | `pip install -e ".[data]"; python -m src.training.dataset_generator` |
-| Underwriter console | `pip install -e ".[ui]"; $env:AEGIS_API_URL="..."; $env:AEGIS_API_KEY="..."; python -m src.ui.dashboard` |
+| Legacy console (read-only placeholder) | `pip install -e ".[ui]"; $env:AEGIS_API_URL="..."; python -m src.ui.dashboard` |
 
 All configuration lives in `src/common/config.py` and is documented in `.env.example`. In
 `staging`/`production` the app refuses to start with placeholder, short, or duplicate API keys.
@@ -113,16 +113,10 @@ caching so it works behind one.
 
 ### Document extraction and private retention
 
-The document flow is explicitly two-stage: `POST /documents/extract` returns unverified figure
-candidates with page evidence, and creates no underwriting decision. An authorized underwriter
-reviews the source and submits corrected/confirmed values to `POST /underwrite/document/confirm`.
-Vision candidates never set verified financial figures, KYC confidence, or tampering scores by
-themselves. PDF, PNG and JPEG are accepted, up to `MAX_UPLOAD_MB` and `MAX_DOCUMENT_PAGES`.
-
-An Indian income-policy calculation module is under development. It is not connected to the API,
-dashboard, document extraction, or decision engine and must not be used as evidence that the
-multi-document underwriting workflow is complete. Its inputs require human review and callers
-must validate source references.
+Upload PDF, PNG or JPEG files (within `MAX_UPLOAD_MB` and `MAX_DOCUMENT_PAGES`) to a case.
+Vision output is **unverified**: the reviewer must inspect the originals and explicitly submit
+the evidence and application values. Candidates never set verified financial figures, KYC,
+sanctions, or tampering scores automatically.
 
 Create a **private** Neon Object Storage bucket, then create a credential scoped to
 `storage:read` and `storage:write`. Copy the bucket name, S3 endpoint, access key, secret key and
@@ -133,10 +127,62 @@ keys `NEON_STORAGE_BUCKET`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`,
 control. The gateway and Qwen2-VL worker use the credentials server-side only.
 
 The original file and extraction candidates expire after `DOCUMENT_RETENTION_DAYS` (90 by
-default). Deploying the Modal app also deploys a daily 02:00 UTC cleanup job. It removes the
-private object and its candidate metadata from PostgreSQL; the final decision record remains in
-the decision ledger. The synthetic vision smoke test checks GPU/model/schema readiness and does
-not upload real applicant data.
+default and maximum; shorter periods are allowed). Deploying the Modal app also deploys a daily
+02:00 UTC cleanup job. It removes the private object and its candidate metadata from PostgreSQL
+and deletes expired case-input snapshots; the final decision record remains in the decision
+ledger. Case evaluations are deleted with their expiring snapshots. Cleanup requires the deployed job to run successfully; deletion may occur after the
+expiry time. The synthetic vision smoke test checks GPU/model/schema readiness and does not
+upload real applicant data.
+
+The API provides a multi-document case lifecycle: a draft can link multiple unexpired documents,
+then be confirmed with an INR-only input snapshot, evaluated, and finalized by a reviewer.
+Confirmed or evaluated cases may be reopened to change evidence and reconfirm; finalized cases and
+cases with an evaluated fraud/sanctions rejection cannot be reopened.
+The per-case fraud/sanctions lock is retained even after the supporting snapshot expires.
+Each confirmed snapshot expires 90 days after confirmation, including snapshots from earlier
+revisions. Evaluation and finalization require the active snapshot and all its linked documents
+to remain available and unexpired. Existing documents with retention exceeding 90 days cannot
+be linked; their previous expiry metadata is not migrated.
+
+### Case workflow and controls
+
+1. `POST /cases` with `{"applicant_id":"APP-111"}`. Upload documents individually with
+   `POST /cases/{id}/documents`, or use `/documents/extract` and link each returned ID through
+   `POST /cases/{id}/documents/link` (`{"document_id":"..."}`). Inspect candidates and download
+   the original through the case document endpoints. Uploading or linking does not make a decision.
+2. `POST /cases/{id}/confirm` with `currency: "INR"`, an `application` matching
+   `UnderwriteRequest`, and `income_evidence` matching either `SalaryIncomeEvidence` or
+   `BusinessIncomeEvidence` in the OpenAPI schema. Every income source needs a linked
+   `document_id` and a real 1-based `page_number`. These references establish provenance, not
+   automatic verification of the figures; the reviewer must check them against the originals.
+   The submitted `verified_monthly_income` is replaced by the income-policy result; amounts are
+   interpreted as INR, and no currency conversion is performed.
+3. Missing or conflicting income evidence blocks confirmation. Only an ADMIN can provide
+   `income_override: {"monthly_income": 9500, "reason": "written explanation"}` for blocked
+   evidence, including when no documents exist. The amount must be positive and the reason
+   nonblank. An override is not accepted for an otherwise passing evidence set.
+4. `POST /cases/{id}/evaluate` runs the deterministic engine followed by the optional LLM
+   advisory on the same confirmed inputs. The recommendation is saved against the snapshot, not
+   yet in the final decision ledger. Evidence overrides and policy warnings requiring review
+   route to `MANUAL_REVIEW`; a deterministic sanctions/PEP or fraud rejection takes precedence.
+5. `POST /cases/{id}/finalize` with `{}` accepts a non-review recommendation. A recommendation
+   of `MANUAL_REVIEW` must first be resolved by an ADMIN: submit
+   `{"decision":"CONDITIONAL_APPROVAL","approved_loan_amount":100000,"reason":"written explanation"}`
+   or `{"decision":"REJECT_CREDIT","reason":"written explanation"}`. The ADMIN may similarly
+   override another non-fraud recommendation. Conditional amounts must be positive and no
+   greater than the requested loan. Clean approval is not an allowed override; sanctions/PEP and
+   fraud rejections cannot be overridden. Reasons, actors, evidence sources, and the final
+   review are recorded in the decision's `audit_trail`.
+
+The current API keys identify shared roles, not individual human reviewers. KYC, sanctions,
+tampering scores, and the correspondence between confirmed figures and document contents still
+depend on trustworthy human or upstream verification; vision output is not proof. The Gradio
+dashboard cannot yet perform this case workflow, and its old direct-decision button is disabled.
+The fraud/sanctions lock is per case; independent cases require authoritative screening and
+identity matching to prevent an applicant from being resubmitted with altered data.
+The case LLM prompt labels amounts INR, unlike the adapter's existing dollar-labelled training
+format; validate model behavior before production. Modal deployment, vision GPU and object-storage
+integration remain to be verified in the target environment.
 
 ### Endpoints
 
@@ -145,11 +191,22 @@ not upload real applicant data.
 | GET | `/health` | public | Liveness |
 | GET | `/ready` | public | Readiness (decision ledger reachable) |
 | GET | `/auth/me` | all | Caller identity / role |
-| POST | `/underwrite` | ADMIN, UNDERWRITER | Underwrite a JSON application |
-| POST | `/underwrite/document` | ADMIN, UNDERWRITER | Legacy direct-underwrite path using supplied figures; multipart PDF |
+| POST | `/cases` | ADMIN, UNDERWRITER | Create a draft case |
+| GET | `/cases/{id}` | case owner, ADMIN, AUDITOR | Read case state |
+| POST | `/cases/{id}/documents` | case owner, ADMIN | Upload, extract and link one document |
+| POST | `/cases/{id}/documents/link` | case owner, ADMIN | Link a previously extracted document |
+| GET | `/cases/{id}/documents` | case owner, ADMIN, AUDITOR | List unverified candidates |
+| GET | `/cases/{id}/documents/{document_id}/content` | case owner, ADMIN, AUDITOR | Download original for review |
+| DELETE | `/cases/{id}/documents/{document_id}` | case owner, ADMIN | Unlink evidence from a draft |
+| POST | `/cases/{id}/confirm` | case owner, ADMIN | Confirm application and income evidence |
+| GET | `/cases/{id}/snapshot` | case owner, ADMIN, AUDITOR | Read the active confirmed snapshot |
+| POST | `/cases/{id}/evaluate` | case owner, ADMIN | Evaluate confirmed inputs and obtain a recommendation |
+| GET | `/cases/{id}/evaluation` | case owner, ADMIN, AUDITOR | Read current evaluation |
+| POST | `/cases/{id}/reopen` | case owner, ADMIN | Reopen a confirmed or evaluated case |
+| POST | `/cases/{id}/finalize` | case owner, ADMIN | Finalize a reviewed recommendation |
 | POST | `/documents/extract` | ADMIN, UNDERWRITER | Upload PDF/PNG/JPEG and receive unverified candidates; no decision is made |
 | GET | `/documents/{document_id}` | uploader, ADMIN, AUDITOR | Read extraction candidates and evidence |
-| POST | `/underwrite/document/confirm` | ADMIN, UNDERWRITER | Submit underwriter-confirmed application values linked to an extraction |
+| POST | `/underwrite`, `/underwrite/pdf`, `/underwrite/document`, `/underwrite/document/confirm` | ADMIN, UNDERWRITER | Disabled (HTTP 410); use the case workflow |
 | GET | `/decisions` | all | Paginated decision ledger (`limit`, `offset`, `application_id`, `decision`) |
 | GET | `/decisions/{decision_id}` | all | One decision record |
 | GET | `/decisions/{decision_id}/document` | all | Download the retained private source document |

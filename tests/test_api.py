@@ -3,7 +3,8 @@ API integration tests: auth/RBAC, validation, the end-to-end decision flow, the 
 document upload and error sanitisation.
 """
 
-import json
+import os
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,30 +18,36 @@ from src.common.config import settings
 from src.common.schemas import (
     DocumentFinancialCandidates,
     FinancialFigureCandidate,
-    UnderwritingDecision,
     UnderwritingMemo,
 )
+from src.engine.decision_store import PostgresDecisionStore
 
 ADMIN = {"X-API-Key": settings.master_api_key.get_secret_value()}
 UNDERWRITER = {"X-API-Key": settings.underwriter_api_key.get_secret_value()}
 AUDITOR = {"X-API-Key": settings.auditor_api_key.get_secret_value()}
 
 
-@pytest.fixture
-def client():
+@pytest.fixture(params=[
+    "sqlite",
+    pytest.param("postgres", marks=pytest.mark.skipif(
+        not os.environ.get("TEST_DATABASE_URL"), reason="TEST_DATABASE_URL not set"
+    )),
+])
+def client(request, monkeypatch):
     underwriting_limiter.reset()
-    with TestClient(app) as c:  # runs lifespan (opens the in-memory decision store)
+    if request.param == "postgres":
+        monkeypatch.setattr(
+            "src.api.main.create_decision_store",
+            lambda: PostgresDecisionStore(os.environ["TEST_DATABASE_URL"], min_size=1, max_size=3),
+        )
+    with TestClient(app) as c:
+        if request.param == "postgres":
+            c.portal.call(
+                app.state.store.pool.execute,
+                "TRUNCATE application_cases, case_documents, case_protected_rejections, case_evaluations, "
+                "case_input_snapshots, decisions, document_extractions",
+            )
         yield c
-
-
-def _mock_llm(decision: str = "APPROVE") -> MagicMock:
-    memo = UnderwritingMemo(
-        application_id="APP-111", decision=decision, liquidity_runway_months=12,
-        risk_factors=["LLM noted thin credit file"],
-    )
-    llm = MagicMock()
-    llm.generate_memo.remote.aio = AsyncMock(return_value=memo)
-    return llm
 
 
 class _FakeDocumentStorage:
@@ -94,126 +101,21 @@ def test_request_id_is_propagated(client):
 
 
 def test_underwrite_requires_valid_key(client, underwrite_payload):
-    assert client.post("/underwrite", json=underwrite_payload).status_code in (401, 403)
-    bad = client.post("/underwrite", json=underwrite_payload, headers={"X-API-Key": "nope"})
+    assert client.post("/cases", json=underwrite_payload).status_code in (401, 403)
+    bad = client.post("/cases", json=underwrite_payload, headers={"X-API-Key": "nope"})
     assert bad.status_code == 401
 
 
 def test_auditor_cannot_underwrite(client, underwrite_payload):
-    response = client.post("/underwrite", json=underwrite_payload, headers=AUDITOR)
+    response = client.post("/cases", json=underwrite_payload, headers=AUDITOR)
     assert response.status_code == 403
 
 
-def test_underwrite_end_to_end_deterministic(client, underwrite_payload):
-    """Happy path without the GPU: real rules engine, persisted, retrievable, explainable."""
-    response = client.post("/underwrite", json=underwrite_payload, headers=UNDERWRITER)
-    assert response.status_code == 200, response.text
-    record = response.json()
-
-    assert record["memo"]["decision"] == "APPROVE"
-    assert record["decision_rule"] == "R7_ALL_POLICIES_PASSED"
-    assert record["decision_reasons"]
-    assert record["memo"]["calculated_dti"] == round(3000 / 9500, 4)  # verified income
-    assert record["memo"]["approved_loan_amount"] == 150000.0
-    assert record["llm_advisory"]["status"] == "DISABLED"
-    assert record["decided_by"] == "underwriter-svc"
-
-    fetched = client.get(f"/decisions/{record['decision_id']}", headers=AUDITOR)
-    assert fetched.status_code == 200
-    assert fetched.json()["memo"]["decision"] == "APPROVE"
-
-    page = client.get("/decisions", params={"application_id": "APP-111"}, headers=AUDITOR).json()
-    assert page["total"] >= 1 and page["items"][0]["decision_id"] == record["decision_id"]
-
-
-def test_underwrite_rejects_on_breaches(client, underwrite_payload):
-    payload = {**underwrite_payload, "total_monthly_debt": 6000.0, "liquid_reserves": 1000.0}
-    record = client.post("/underwrite", json=payload, headers=UNDERWRITER).json()
-    assert record["memo"]["decision"] == "REJECT_CREDIT"
-    assert record["memo"]["approved_loan_amount"] == 0.0
-    assert len(record["memo"]["breached_policies"]) == 2
-
-
-def test_zero_debt_infinite_runway_round_trips(client, underwrite_payload):
-    payload = {**underwrite_payload, "total_monthly_debt": 0.0}
-    record = client.post("/underwrite", json=payload, headers=UNDERWRITER).json()
-    assert record["memo"]["liquidity_runway_months"] == "Infinity"
-    fetched = client.get(f"/decisions/{record['decision_id']}", headers=AUDITOR)
-    assert fetched.status_code == 200
-
-
-def test_llm_can_escalate_but_never_relax(client, underwrite_payload):
-    orchestrator = app.state.orchestrator
-    orchestrator.llm_enabled, orchestrator._llm = True, _mock_llm("REJECT_CREDIT")
-    try:
-        record = client.post("/underwrite", json=underwrite_payload, headers=UNDERWRITER).json()
-        assert record["memo"]["decision"] == UnderwritingDecision.MANUAL_REVIEW.value
-        assert record["decision_rule"] == "G1_LLM_ADVISORY_ESCALATION"
-        assert record["llm_advisory"]["escalated"] is True
-
-        # LLM says APPROVE for an applicant the rules engine rejects -> rejection stands.
-        orchestrator._llm = _mock_llm("APPROVE")
-        bad = {**underwrite_payload, "total_monthly_debt": 6000.0, "liquid_reserves": 1000.0}
-        record = client.post("/underwrite", json=bad, headers=UNDERWRITER).json()
-        assert record["memo"]["decision"] == "REJECT_CREDIT"
-        assert record["llm_advisory"]["escalated"] is False
-    finally:
-        orchestrator.llm_enabled, orchestrator._llm = False, None
-
-
-def test_llm_failure_degrades_gracefully(client, underwrite_payload):
-    orchestrator = app.state.orchestrator
-    failing = MagicMock()
-    failing.generate_memo.remote.aio = AsyncMock(side_effect=RuntimeError("GPU unavailable"))
-    orchestrator.llm_enabled, orchestrator._llm = True, failing
-    try:
-        response = client.post("/underwrite", json=underwrite_payload, headers=UNDERWRITER)
-        assert response.status_code == 200
-        assert response.json()["llm_advisory"]["status"] == "FAILED"
-        assert "GPU unavailable" not in response.text
-    finally:
-        orchestrator.llm_enabled, orchestrator._llm = False, None
-
-
-def test_underwrite_endpoint_missing_fields(client):
-    response = client.post("/underwrite", json={"applicant_id": "APP-111"}, headers=ADMIN)
-    assert response.status_code == 422
-
-
 @pytest.mark.parametrize(
-    "override",
-    [
-        {"stated_monthly_income": -1},
-        {"requested_loan_amount": 0},
-        {"kyc_confidence_score": 1.5},
-        {"applicant_id": "bad id with spaces"},
-        {"anomaly_flags": ["x" * 201]},
-    ],
+    "path", ["/underwrite", "/underwrite/pdf", "/underwrite/document", "/underwrite/document/confirm"]
 )
-def test_underwrite_rejects_invalid_values(client, underwrite_payload, override):
-    response = client.post("/underwrite", json={**underwrite_payload, **override}, headers=ADMIN)
-    assert response.status_code == 422
-
-
-def test_document_endpoint(client, underwrite_payload, blank_pdf_bytes):
-    response = client.post(
-        "/underwrite/document",
-        data={"application": json.dumps(underwrite_payload)},
-        files={"file": ("statement.pdf", blank_pdf_bytes, "application/pdf")},
-        headers=UNDERWRITER,
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["source_document"] == "statement.pdf"
-
-
-def test_document_endpoint_rejects_non_pdf(client, underwrite_payload):
-    response = client.post(
-        "/underwrite/document",
-        data={"application": json.dumps(underwrite_payload)},
-        files={"file": ("x.pdf", b"not a pdf", "application/pdf")},
-        headers=UNDERWRITER,
-    )
-    assert response.status_code == 415
+def test_direct_decision_routes_are_disabled(client, underwrite_payload, path):
+    assert client.post(path, json=underwrite_payload, headers=ADMIN).status_code == 410
 
 
 def test_document_extraction_requires_configured_storage(client):
@@ -298,27 +200,10 @@ def test_document_candidates_require_confirmation_before_underwriting(
         json={"document_id": document_id, "application": underwrite_payload},
         headers=UNDERWRITER,
     )
-    assert confirmed.status_code == 200, confirmed.text
-    decision = confirmed.json()
-    assert decision["source_document_id"] == document_id
-    assert decision["memo"]["calculated_dti"] == round(3000 / 9500, 4)
-    assert decision["memo"]["audit_trail"][-1]["step_name"] == "document_figure_confirmation"
+    assert confirmed.status_code == 410, confirmed.text
     assert client.get(f"/documents/{document_id}", headers=UNDERWRITER).json()["status"] == (
-        "CONFIRMED"
+        "PENDING_CONFIRMATION"
     )
-
-    original = client.get(
-        f"/decisions/{decision['decision_id']}/document", headers=AUDITOR
-    )
-    assert original.status_code == 200
-    assert original.content == uploaded
-
-    duplicate = client.post(
-        "/underwrite/document/confirm",
-        json={"document_id": document_id, "application": underwrite_payload},
-        headers=UNDERWRITER,
-    )
-    assert duplicate.status_code == 409
 
 
 def test_unknown_decision_is_404(client):
@@ -329,8 +214,8 @@ def test_unhandled_errors_are_sanitized(client, underwrite_payload, monkeypatch)
     async def boom(*args, **kwargs):
         raise RuntimeError("secret internal detail")
 
-    monkeypatch.setattr(app.state.orchestrator, "underwrite", boom)
-    response = client.post("/underwrite", json=underwrite_payload, headers=UNDERWRITER)
+    monkeypatch.setattr(app.state.store, "create_application_case", boom)
+    response = client.post("/cases", json=underwrite_payload, headers=UNDERWRITER)
     assert response.status_code == 500
     assert "secret internal detail" not in response.text
     assert response.json()["request_id"]
@@ -339,7 +224,319 @@ def test_unhandled_errors_are_sanitized(client, underwrite_payload, monkeypatch)
 def test_rate_limit(client, underwrite_payload, monkeypatch):
     monkeypatch.setattr(underwriting_limiter, "limit", 2)
     codes = [
-        client.post("/underwrite", json=underwrite_payload, headers=UNDERWRITER).status_code
+        client.post("/cases", json=underwrite_payload, headers=UNDERWRITER).status_code
         for _ in range(3)
     ]
     assert codes == [200, 200, 429]
+
+
+def _months(count):
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().replace(day=1)
+    result = []
+    for _ in range(count):
+        today = (today - timedelta(days=1)).replace(day=1)
+        result.append(today.isoformat())
+    return result
+
+
+def _salary_evidence(payslip_id, bank_id):
+    source = lambda document_id: {"document_id": document_id, "page_number": 1}  # noqa: E731
+    months = _months(6)
+    return {
+        "months": [
+            {
+                "month": month,
+                "payslip_net": "9500",
+                "payslip_variable_net": "0",
+                "payslip_source": source(payslip_id),
+                "bank_salary_credit": "9500",
+                "bank_variable_net": "0",
+                "bank_source": source(bank_id),
+                "is_employer_transfer": True,
+                "unexplained_gap_over_30_days": False,
+            }
+            for month in months[:3]
+        ],
+        "bank_statement_months": [
+            {"month": month, "source": source(bank_id)} for month in months
+        ],
+    }
+
+
+def _case_with_documents(client, monkeypatch):
+    app.state.document_storage = _FakeDocumentStorage()
+    monkeypatch.setattr(
+        "src.api.main.extract_document_candidates",
+        AsyncMock(return_value=DocumentFinancialCandidates(
+            monthly_income=FinancialFigureCandidate(
+                value=999999, currency="USD", page_number=1, evidence="unverified amount"
+            )
+        )),
+    )
+    response = client.post("/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER)
+    assert response.status_code == 200, response.text
+    case_id = response.json()["case_id"]
+    documents = []
+    for filename in ("payslip.png", "bank.png"):
+        response = client.post(
+            f"/cases/{case_id}/documents",
+            files={"file": (filename, _png_bytes(), "image/png")},
+            headers=UNDERWRITER,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "PENDING_CONFIRMATION"
+        documents.append(response.json()["document_id"])
+    return case_id, documents
+
+
+def _confirm(client, case_id, application, evidence, *, headers=UNDERWRITER, override=None):
+    return client.post(
+        f"/cases/{case_id}/confirm",
+        json={
+            "currency": "INR", "application": application,
+            "income_evidence": evidence, "income_override": override,
+        },
+        headers=headers,
+    )
+
+
+def test_case_happy_path_uses_reviewed_income_and_persists_only_after_finalization(
+    client, monkeypatch, underwrite_payload
+):
+    case_id, documents = _case_with_documents(client, monkeypatch)
+    original = client.get(f"/cases/{case_id}/documents/{documents[0]}/content", headers=UNDERWRITER)
+    assert original.status_code == 200 and original.content == _png_bytes()
+    assert original.headers["cache-control"] == "no-store"
+    assert "object_key" not in client.get(f"/cases/{case_id}/documents", headers=AUDITOR).text
+    evidence = _salary_evidence(*documents)
+    confirmed = _confirm(client, case_id, {**underwrite_payload, "verified_monthly_income": 1}, evidence)
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["application"]["verified_monthly_income"] == 9500
+    assert set(confirmed.json()["document_ids"]) == set(documents)
+    assert client.get(f"/cases/{case_id}/snapshot", headers=AUDITOR).status_code == 200
+    assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
+
+    llm = MagicMock()
+    llm.generate_memo.remote.aio = AsyncMock(return_value=UnderwritingMemo(
+        application_id="APP-111", decision="APPROVE", liquidity_runway_months=12
+    ))
+    app.state.orchestrator.llm_enabled, app.state.orchestrator._llm = True, llm
+    evaluated = client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER)
+    assert evaluated.status_code == 200, evaluated.text
+    record = evaluated.json()["record"]
+    assert record["memo"]["decision"] == "APPROVE"
+    assert record["memo"]["calculated_dti"] == round(3000 / 9500, 4)
+    assert "Verified Monthly Income: INR 9,500.00" in llm.generate_memo.remote.aio.call_args.args[0]
+    assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
+    assert client.get(f"/cases/{case_id}/evaluation", headers=AUDITOR).status_code == 200
+    final = client.post(f"/cases/{case_id}/finalize", json={}, headers=UNDERWRITER)
+    assert final.status_code == 200, final.text
+    assert final.json()["decision_id"] == record["decision_id"]
+    assert client.get(f"/decisions/{record['decision_id']}", headers=AUDITOR).status_code == 200
+    assert client.get(f"/cases/{case_id}", headers=UNDERWRITER).json()["state"] == "FINALIZED"
+    assert all(
+        client.get(f"/documents/{doc}", headers=UNDERWRITER).json()["status"] == "CONFIRMED"
+        for doc in documents
+    )
+    assert client.post(f"/cases/{case_id}/finalize", json={}, headers=ADMIN).status_code == 409
+
+
+def test_income_missing_conflicts_and_invalid_sources_block_confirmation(
+    client, monkeypatch, underwrite_payload
+):
+    case_id, docs = _case_with_documents(client, monkeypatch)
+    assert _confirm(client, case_id, underwrite_payload, None).status_code == 409
+    evidence = _salary_evidence(*docs)
+    for month in evidence["months"]:
+        month["bank_salary_credit"] = "7000"
+    blocked = _confirm(client, case_id, underwrite_payload, evidence)
+    assert blocked.status_code == 409
+    assert "25%" in blocked.json()["detail"]
+    evidence = _salary_evidence(*docs)
+    evidence["months"][0]["payslip_source"]["page_number"] = 2
+    assert "does not exist" in _confirm(client, case_id, underwrite_payload, evidence).json()["detail"]
+    evidence["months"][0]["payslip_source"]["document_id"] = "unlinked"
+    assert "not linked" in _confirm(client, case_id, underwrite_payload, evidence).json()["detail"]
+    assert client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER).status_code == 409
+    assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
+
+
+def test_admin_income_override_is_audited_and_requires_later_admin_review(client, underwrite_payload):
+    case = client.post("/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER).json()["case_id"]
+    override = {"monthly_income": "9500", "reason": "Reviewed alternative evidence"}
+    assert _confirm(client, case, underwrite_payload, None, override=override).status_code == 403
+    assert _confirm(client, case, underwrite_payload, None, headers=ADMIN,
+                    override={**override, "reason": "  "}).status_code == 422
+    assert _confirm(client, case, underwrite_payload, None, headers=ADMIN,
+                    override={**override, "monthly_income": 0}).status_code == 422
+    confirmed = _confirm(client, case, underwrite_payload, None, headers=ADMIN, override=override)
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["document_ids"] == []
+    evaluated = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).json()["record"]
+    assert evaluated["memo"]["decision"] == "MANUAL_REVIEW"
+    assert evaluated["memo"]["approved_loan_amount"] == 0
+    assert any("Reviewed alternative evidence" in item["details"] for item in evaluated["memo"]["audit_trail"])
+    assert client.post(f"/cases/{case}/finalize", json={}, headers=ADMIN).status_code == 409
+    review = {"decision": "CONDITIONAL_APPROVAL", "approved_loan_amount": 100000, "reason": "Reviewed"}
+    assert client.post(f"/cases/{case}/finalize", json=review, headers=UNDERWRITER).status_code == 403
+    assert client.post(f"/cases/{case}/finalize", json={**review, "reason": " "}, headers=ADMIN).status_code == 409
+    assert client.post(f"/cases/{case}/finalize", json={**review, "decision": "APPROVE"},
+                       headers=ADMIN).status_code == 409
+    assert client.post(
+        f"/cases/{case}/finalize",
+        json={**review, "approved_loan_amount": 200000}, headers=ADMIN,
+    ).status_code == 409
+    final = client.post(f"/cases/{case}/finalize", json=review, headers=ADMIN)
+    assert final.status_code == 200, final.text
+    assert final.json()["memo"]["decision"] == "CONDITIONAL_APPROVAL"
+    assert any(item["step_name"] == "reviewer_decision_override"
+               for item in final.json()["memo"]["audit_trail"])
+
+
+@pytest.mark.parametrize("fraud", [{"pep_or_sanctions_hit": True}, {"document_tampering_score": 0.99}])
+def test_fraud_and_sanctions_cannot_be_overridden_even_with_income_override(
+    client, underwrite_payload, fraud
+):
+    case = client.post("/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER).json()["case_id"]
+    confirmation = _confirm(
+        client, case, {**underwrite_payload, **fraud}, None, headers=ADMIN,
+        override={"monthly_income": "9500", "reason": "Income documents unavailable"},
+    )
+    assert confirmation.status_code == 200, confirmation.text
+    evaluated = client.post(f"/cases/{case}/evaluate", headers=ADMIN).json()["record"]
+    assert evaluated["memo"]["decision"] == "REJECT_FRAUD"
+    assert client.post(f"/cases/{case}/reopen", headers=ADMIN).status_code == 409
+    response = client.post(
+        f"/cases/{case}/finalize",
+        json={"decision": "CONDITIONAL_APPROVAL", "approved_loan_amount": 100, "reason": "test"},
+        headers=ADMIN,
+    )
+    assert response.status_code == 409
+    assert client.post(f"/cases/{case}/finalize", json={}, headers=ADMIN).json()["memo"]["decision"] == (
+        "REJECT_FRAUD"
+    )
+
+
+def test_case_reopen_requires_new_confirmation_and_evaluation(client, monkeypatch, underwrite_payload):
+    case, docs = _case_with_documents(client, monkeypatch)
+    evidence = _salary_evidence(*docs)
+    assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
+    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 200
+    assert client.post(f"/cases/{case}/reopen", headers=UNDERWRITER).status_code == 200
+    assert client.get(f"/cases/{case}/evaluation", headers=UNDERWRITER).status_code == 404
+    assert client.post(f"/cases/{case}/finalize", json={}, headers=ADMIN).status_code == 409
+    assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
+    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 200
+
+
+def test_business_income_and_short_bank_history_route_to_manual_review(
+    client, monkeypatch, underwrite_payload
+):
+    case, docs = _case_with_documents(client, monkeypatch)
+    months = _months(3)
+    current = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    latest = current.year if (current.month, current.day) > (3, 31) else current.year - 1
+    source = {"document_id": docs[0], "page_number": 1}
+    evidence = {
+        "years": [
+            {"period_end": f"{year}-03-31", "profit_after_tax": "114000", "depreciation": "0",
+             "itr_source": source, "computation_source": source}
+            for year in (latest - 1, latest)
+        ],
+        "bank_statement_months": [
+            {"month": month, "source": {"document_id": docs[1], "page_number": 1}}
+            for month in months
+        ],
+        "bank_reconciliation_confirmed": True,
+        "latest_returns_confirmed": True,
+    }
+    confirmed = _confirm(client, case, underwrite_payload, evidence)
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["application"]["verified_monthly_income"] == 9500
+    evaluated = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER)
+    assert evaluated.status_code == 200, evaluated.text
+    assert evaluated.json()["record"]["memo"]["decision"] == "MANUAL_REVIEW"
+    assert evaluated.json()["record"]["memo"]["approved_loan_amount"] == 0
+
+
+def test_llm_escalation_is_not_finalized_without_reviewer(
+    client, monkeypatch, underwrite_payload
+):
+    case, docs = _case_with_documents(client, monkeypatch)
+    assert _confirm(client, case, underwrite_payload, _salary_evidence(*docs)).status_code == 200
+    llm = MagicMock()
+    llm.generate_memo.remote.aio = AsyncMock(return_value=UnderwritingMemo(
+        application_id="APP-111", decision="REJECT_CREDIT", liquidity_runway_months=12,
+    ))
+    app.state.orchestrator.llm_enabled, app.state.orchestrator._llm = True, llm
+    record = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).json()["record"]
+    assert record["memo"]["decision"] == "MANUAL_REVIEW"
+    assert record["memo"]["approved_loan_amount"] == 0
+    assert record["llm_advisory"]["escalated"] is True
+    assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
+
+
+def test_llm_failure_is_visible_and_does_not_change_deterministic_result(
+    client, monkeypatch, underwrite_payload
+):
+    case, docs = _case_with_documents(client, monkeypatch)
+    assert _confirm(client, case, underwrite_payload, _salary_evidence(*docs)).status_code == 200
+    llm = MagicMock()
+    llm.generate_memo.remote.aio = AsyncMock(side_effect=RuntimeError("private worker detail"))
+    app.state.orchestrator.llm_enabled, app.state.orchestrator._llm = True, llm
+    response = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER)
+    assert response.status_code == 200, response.text
+    assert response.json()["record"]["llm_advisory"]["status"] == "FAILED"
+    assert response.json()["record"]["memo"]["decision"] == "APPROVE"
+    assert "private worker detail" not in response.text
+
+
+def test_client_cannot_inject_nonfinite_values_or_income_results(client, monkeypatch, underwrite_payload):
+    case, docs = _case_with_documents(client, monkeypatch)
+    bad = {**underwrite_payload, "requested_loan_amount": "Infinity"}
+    assert _confirm(client, case, bad, _salary_evidence(*docs)).status_code == 422
+    evidence = _salary_evidence(*docs)
+    for month in evidence["months"]:
+        month["bank_salary_credit"] = "7000"
+    response = client.post(
+        f"/cases/{case}/confirm",
+        json={"currency": "INR", "application": underwrite_payload, "income_evidence": evidence,
+              "income_result": {"monthly_income": "9500", "blocked_reasons": []}},
+        headers=UNDERWRITER,
+    )
+    assert response.status_code == 409
+
+
+def test_link_existing_document_and_case_ownership(client, monkeypatch):
+    app.state.document_storage = _FakeDocumentStorage()
+    monkeypatch.setattr(
+        "src.api.main.extract_document_candidates",
+        AsyncMock(return_value=DocumentFinancialCandidates()),
+    )
+    document = client.post(
+        "/documents/extract", files={"file": ("file.png", _png_bytes(), "image/png")},
+        headers=UNDERWRITER,
+    ).json()["document_id"]
+    case = client.post("/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER).json()["case_id"]
+    link = {"document_id": document}
+    assert client.post(f"/cases/{case}/documents/link", json=link, headers=AUDITOR).status_code == 403
+    assert client.post(f"/cases/{case}/documents/link", json=link, headers=UNDERWRITER).status_code == 200
+    assert client.post(f"/cases/{case}/documents/link", json=link, headers=UNDERWRITER).status_code == 409
+    assert client.delete(f"/cases/{case}/documents/{document}", headers=UNDERWRITER).json()["state"] == "DRAFT"
+    admin_case = client.post("/cases", json={"applicant_id": "APP-111"}, headers=ADMIN).json()["case_id"]
+    assert client.get(f"/cases/{admin_case}", headers=UNDERWRITER).status_code == 403
+    assert client.get(f"/cases/{admin_case}", headers=AUDITOR).status_code == 200
+
+
+def test_admin_can_conditionally_override_credit_rejection(client, monkeypatch, underwrite_payload):
+    case, docs = _case_with_documents(client, monkeypatch)
+    application = {**underwrite_payload, "total_monthly_debt": 6000, "liquid_reserves": 1000}
+    assert _confirm(client, case, application, _salary_evidence(*docs)).status_code == 200
+    evaluated = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).json()["record"]
+    assert evaluated["memo"]["decision"] == "REJECT_CREDIT"
+    review = {"decision": "CONDITIONAL_APPROVAL", "approved_loan_amount": 50000, "reason": "Mitigants"}
+    assert client.post(f"/cases/{case}/finalize", json=review, headers=UNDERWRITER).status_code == 403
+    final = client.post(f"/cases/{case}/finalize", json=review, headers=ADMIN)
+    assert final.status_code == 200, final.text
+    assert final.json()["memo"]["breached_policies"]
+    assert final.json()["memo"]["approved_loan_amount"] == 50000

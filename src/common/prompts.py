@@ -17,15 +17,17 @@ SYSTEM_INSTRUCTION = (
 MAX_DOCUMENT_EXCERPT_CHARS = 2000
 
 
-def build_input_context(profile: ApplicantProfile, metrics: ExtractedFinancialMetrics) -> str:
+def build_input_context(
+    profile: ApplicantProfile, metrics: ExtractedFinancialMetrics, *, currency: str = "$"
+) -> str:
     """User-turn content. Byte-for-byte identical to the format used in the training set."""
     return (
         f"Applicant ID: {profile.applicant_id}\n"
         f"Entity Type: {profile.entity_type.value}\n"
-        f"Stated Monthly Income: ${profile.stated_monthly_income:,.2f}\n"
-        f"Verified Monthly Income: ${metrics.verified_monthly_income:,.2f}\n"
-        f"Total Monthly Debt Obligations: ${profile.total_monthly_debt:,.2f}\n"
-        f"Liquid Reserves: ${profile.liquid_assets:,.2f}\n"
+        f"Stated Monthly Income: {currency}{profile.stated_monthly_income:,.2f}\n"
+        f"Verified Monthly Income: {currency}{metrics.verified_monthly_income:,.2f}\n"
+        f"Total Monthly Debt Obligations: {currency}{profile.total_monthly_debt:,.2f}\n"
+        f"Liquid Reserves: {currency}{profile.liquid_assets:,.2f}\n"
         f"Anomaly Flags: {metrics.anomaly_flags}"
     )
 
@@ -46,8 +48,10 @@ def build_inference_prompt(
     profile: ApplicantProfile,
     metrics: ExtractedFinancialMetrics,
     document_excerpt: str | None = None,
+    *,
+    currency: str = "$",
 ) -> str:
-    context = build_input_context(profile, metrics)
+    context = build_input_context(profile, metrics, currency=currency)
     if document_excerpt:
         # Not present in the training set; appended last so the trained prefix is unchanged.
         context += f"\nDocument Excerpt:\n{document_excerpt[:MAX_DOCUMENT_EXCERPT_CHARS]}"
