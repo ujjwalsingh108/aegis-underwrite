@@ -119,6 +119,11 @@ reviews the source and submits corrected/confirmed values to `POST /underwrite/d
 Vision candidates never set verified financial figures, KYC confidence, or tampering scores by
 themselves. PDF, PNG and JPEG are accepted, up to `MAX_UPLOAD_MB` and `MAX_DOCUMENT_PAGES`.
 
+An Indian income-policy calculation module is under development. It is not connected to the API,
+dashboard, document extraction, or decision engine and must not be used as evidence that the
+multi-document underwriting workflow is complete. Its inputs require human review and callers
+must validate source references.
+
 Create a **private** Neon Object Storage bucket, then create a credential scoped to
 `storage:read` and `storage:write`. Copy the bucket name, S3 endpoint, access key, secret key and
 region from Neon Console > Connect > Storage into the local `.env` settings shown in
