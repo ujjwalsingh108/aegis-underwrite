@@ -58,10 +58,23 @@ gpu_image = (
     # "Cannot re-initialize CUDA in forked subprocess" once CUDA was touched in the parent
     # (seen live in VisionDocumentExtractor). "spawn" starts a clean process instead.
     .env({"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
+    # Model settings read inside the GPU containers, copied from the deploying machine's .env so
+    # that .env controls them. GPU containers deliberately get no aegis-app-config: with
+    # ENVIRONMENT=production, settings validation would demand API keys and DATABASE_URL there.
+    .env({
+        "BASE_MODEL_NAME": settings.base_model_name,
+        "VISION_MODEL_NAME": settings.vision_model_name,
+        "LORA_OUTPUT_DIR": settings.lora_output_dir,
+        "MAX_DOCUMENT_PAGES": str(settings.max_document_pages),
+    })
     .add_local_python_source("src")
 )
 
 app = modal.App(name=settings.app_name)
+
+# Non-secret runtime settings (ENVIRONMENT, ALLOWED_ORIGINS, limits, timeouts, policy thresholds)
+# for the gateway and cleanup job. Recreate it from .env after edits, then redeploy.
+app_config_secret = modal.Secret.from_name("aegis-app-config", required_keys=["ENVIRONMENT"])
 
 def _document_storage_secrets() -> list[modal.Secret]:
     """Attach `aegis-document-storage` when it exists.
@@ -98,6 +111,7 @@ document_storage_secrets = _document_storage_secrets()
     image=gateway_image,
     # The gateway needs no model weights; it only calls the GPU class remotely.
     secrets=[
+        app_config_secret,
         modal.Secret.from_name("underwriting_hf_token"),
         modal.Secret.from_name("aegis-rbac-keys"),
         # Managed PostgreSQL for the decision ledger. Create it once with:
@@ -121,6 +135,9 @@ def web_endpoint():
     image=gateway_image,
     schedule=modal.Cron("0 2 * * *"),
     secrets=[
+        app_config_secret,
+        # Not used by the job, but settings validation in staging/production requires real keys.
+        modal.Secret.from_name("aegis-rbac-keys"),
         modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
         *document_storage_secrets,
     ],
