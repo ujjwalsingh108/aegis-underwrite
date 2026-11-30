@@ -159,23 +159,32 @@ def vision_smoke_test() -> None:
     """Verify Qwen2-VL using synthetic statement content, without sending applicant data."""
     from io import BytesIO
 
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFont
 
-    canvas = Image.new("RGB", (1200, 900), "white")
+    canvas = Image.new("RGB", (1600, 1000), "white")
     draw = ImageDraw.Draw(canvas)
-    draw.text((60, 80), "SAMPLE BANK STATEMENT", fill="black")
-    draw.text((60, 180), "Monthly income: USD 9,500", fill="black")
-    draw.text((60, 240), "Monthly liabilities: USD 3,000", fill="black")
-    draw.text((60, 300), "Liquid account balance: USD 50,000", fill="black")
-    draw.text((60, 360), "Statement date: 2026-01-31", fill="black")
+    font = ImageFont.load_default(size=48)
+    draw.text((80, 80), "SAMPLE BANK STATEMENT", fill="black", font=font)
+    examples = (
+        ("monthly_income", 9500, "Monthly income: INR 9500"),
+        ("monthly_liabilities", 3000, "Monthly liabilities: INR 3000"),
+        ("liquid_reserves", 50000, "Liquid account balance: INR 50000"),
+    )
+    for index, (_, _, text) in enumerate(examples):
+        draw.text((80, 200 + index * 100), text, fill="black", font=font)
     buffer = BytesIO()
-    canvas.save(buffer, format="JPEG", quality=95)
+    canvas.save(buffer, format="PNG")
 
     candidates = VisionDocumentExtractor().extract_candidates.remote([buffer.getvalue()])
-    logger.info(
-        "vision_smoke_test_ok",
-        extra={
-            "document_type_detected": candidates.document_type is not None,
-            "monthly_income_detected": candidates.monthly_income.value is not None,
-        },
-    )
+    for field, expected, text in examples:
+        candidate = getattr(candidates, field)
+        if (
+            candidate.value != expected
+            or candidate.page_number != 1
+            or (candidate.currency or "").upper() != "INR"
+            or not candidate.evidence
+            or candidate.evidence not in text
+            or str(expected) not in candidate.evidence
+        ):
+            raise RuntimeError(f"Synthetic vision extraction failed for {field}.")
+    logger.info("vision_smoke_test_ok")

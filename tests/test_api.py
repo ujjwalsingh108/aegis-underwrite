@@ -9,9 +9,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
-from src.api.main import app
+from src.api.main import app, get_orchestrator, get_store
 from src.api.middleware import underwriting_limiter
 from src.common.config import settings
 from src.common.schemas import (
@@ -19,6 +20,7 @@ from src.common.schemas import (
     FinancialFigureCandidate,
     UnderwritingMemo,
 )
+from src.engine.orchestrator import PipelineOrchestrator
 from tests.conftest import LEDGER_TABLES, PG_URL, requires_db
 
 ADMIN = {"X-API-Key": settings.master_api_key.get_secret_value()}
@@ -26,10 +28,53 @@ UNDERWRITER = {"X-API-Key": settings.underwriter_api_key.get_secret_value()}
 AUDITOR = {"X-API-Key": settings.auditor_api_key.get_secret_value()}
 
 
+@pytest.mark.asyncio
+async def test_unverified_case_cannot_be_evaluated_or_finalized():
+    store = MagicMock()
+    store.aping = AsyncMock()
+    store.get_application_case = AsyncMock(return_value=MagicMock(created_by="underwriter-svc"))
+    snapshot = MagicMock(snapshot_id="snapshot-1", income_result=MagicMock())
+    store.get_case_snapshot = AsyncMock(return_value=snapshot)
+    store.get_case_evaluation = AsyncMock(return_value=MagicMock(snapshot_id="snapshot-1"))
+    store.save_case_evaluation = AsyncMock()
+    store.finalize_application_case = AsyncMock()
+    app.dependency_overrides[get_store] = lambda: store
+    app.dependency_overrides[get_orchestrator] = lambda: PipelineOrchestrator(store, llm_enabled=False)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            ready = await client.get("/ready")
+            assert ready.json()["independent_verification"] == "unavailable"
+            for role in (UNDERWRITER, ADMIN):
+                evaluated = await client.post("/cases/case-1/evaluate", headers=role)
+                finalized = await client.post("/cases/case-1/finalize", json={}, headers=role)
+                assert evaluated.status_code == finalized.status_code == 503
+                assert "Independent KYC" in evaluated.json()["detail"]
+            override = await client.post(
+                "/cases/case-1/finalize",
+                json={
+                    "decision": "CONDITIONAL_APPROVAL",
+                    "approved_loan_amount": 1000,
+                    "reason": "reviewed",
+                },
+                headers=ADMIN,
+            )
+            assert override.status_code == 503
+    finally:
+        app.dependency_overrides.pop(get_store, None)
+        app.dependency_overrides.pop(get_orchestrator, None)
+    store.save_case_evaluation.assert_not_awaited()
+    store.finalize_application_case.assert_not_awaited()
+
+
 @pytest.fixture
-def client():
+def client(monkeypatch):
     if not PG_URL:
         pytest.skip(requires_db.kwargs["reason"])
+    # Test the pre-existing downstream rules independently of the verification gate.
+    monkeypatch.setattr(
+        "src.engine.orchestrator.PipelineOrchestrator._require_independent_verification",
+        staticmethod(lambda: None),
+    )
     underwriting_limiter.reset()
     with TestClient(app) as c:
         c.portal.call(app.state.store.pool.execute, f"TRUNCATE {LEDGER_TABLES}")

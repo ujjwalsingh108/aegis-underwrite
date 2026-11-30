@@ -128,7 +128,8 @@ default and maximum; shorter periods are allowed). Deploying the Modal app also 
 02:00 UTC cleanup job. It removes the private object and its candidate metadata from PostgreSQL
 and deletes expired case-input snapshots; the final decision record remains in the decision
 ledger. Case evaluations are deleted with their expiring snapshots. Cleanup requires the deployed job to run successfully; deletion may occur after the
-expiry time. The synthetic vision smoke test checks GPU/model/schema readiness and does not
+expiry time. If object storage is not configured, the job still removes expired snapshots but
+fails visibly rather than reporting successful document cleanup. The synthetic vision smoke test checks GPU/model/schema readiness and does not
 upload real applicant data.
 
 The API provides a multi-document case lifecycle: a draft can link multiple unexpired documents,
@@ -142,6 +143,12 @@ to remain available and unexpired. Existing documents with retention exceeding 9
 be linked; their previous expiry metadata is not migrated.
 
 ### Case workflow and controls
+
+**Blocked:** Independent KYC, sanctions/PEP, fraud and UBO verification is not integrated.
+Evaluation and finalization of otherwise eligible cases return HTTP 503 for all roles, including
+existing evaluations and income overrides. Caller-provided scores and flags are not independently verified. `/ready`
+reports database connectivity, not overall workflow readiness. See
+[frontend integration](FRONTEND_INTEGRATION_PROMPT.md) for the current client contract.
 
 1. `POST /cases` with `{"applicant_id":"APP-111"}`. Upload documents individually with
    `POST /cases/{id}/documents`, or use `/documents/extract` and link each returned ID through
@@ -158,11 +165,11 @@ be linked; their previous expiry metadata is not migrated.
    `income_override: {"monthly_income": 9500, "reason": "written explanation"}` for blocked
    evidence, including when no documents exist. The amount must be positive and the reason
    nonblank. An override is not accepted for an otherwise passing evidence set.
-4. `POST /cases/{id}/evaluate` runs the deterministic engine followed by the optional LLM
+4. Once independent verification is implemented, `POST /cases/{id}/evaluate` is intended to run the deterministic engine followed by the optional LLM
    advisory on the same confirmed inputs. The recommendation is saved against the snapshot, not
    yet in the final decision ledger. Evidence overrides and policy warnings requiring review
    route to `MANUAL_REVIEW`; a deterministic sanctions/PEP or fraud rejection takes precedence.
-5. `POST /cases/{id}/finalize` with `{}` accepts a non-review recommendation. A recommendation
+5. Once verification is implemented, `POST /cases/{id}/finalize` with `{}` is intended to accept a non-review recommendation. A recommendation
    of `MANUAL_REVIEW` must first be resolved by an ADMIN: submit
    `{"decision":"CONDITIONAL_APPROVAL","approved_loan_amount":100000,"reason":"written explanation"}`
    or `{"decision":"REJECT_CREDIT","reason":"written explanation"}`. The ADMIN may similarly
@@ -173,7 +180,7 @@ be linked; their previous expiry metadata is not migrated.
 
 The current API keys identify shared roles, not individual human reviewers. KYC, sanctions,
 tampering scores, and the correspondence between confirmed figures and document contents still
-depend on trustworthy human or upstream verification; vision output is not proof. The Gradio
+are caller assertions, not independently verified; vision output is not proof. The Gradio
 dashboard cannot yet perform this case workflow, and its old direct-decision button is disabled.
 The fraud/sanctions lock is per case; independent cases require authoritative screening and
 identity matching to prevent an applicant from being resubmitted with altered data.

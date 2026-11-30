@@ -54,21 +54,45 @@ gpu_image = (
         "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/"
         "flash_attn-2.7.4.post1%2Bcu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
     )
+    # vLLM's V1 engine core runs in a child process. With the default "fork" it fails with
+    # "Cannot re-initialize CUDA in forked subprocess" once CUDA was touched in the parent
+    # (seen live in VisionDocumentExtractor). "spawn" starts a clean process instead.
+    .env({"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
     .add_local_python_source("src")
 )
 
 app = modal.App(name=settings.app_name)
 
-document_storage_secret = modal.Secret.from_name(
-    "aegis-document-storage",
-    required_keys=[
-        "NEON_STORAGE_BUCKET",
-        "AWS_ENDPOINT_URL_S3",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_REGION",
-    ],
-)
+def _document_storage_secrets() -> list[modal.Secret]:
+    """Attach `aegis-document-storage` when it exists.
+
+    Without it the gateway still serves cases and decisions; document uploads return 503 and the
+    cleanup job purges expired snapshots but fails until document storage is configured. Create it once with:
+      modal secret create aegis-document-storage NEON_STORAGE_BUCKET=... AWS_ENDPOINT_URL_S3=... \
+        AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=...
+    then redeploy.
+    """
+    secret = modal.Secret.from_name(
+        "aegis-document-storage",
+        required_keys=[
+            "NEON_STORAGE_BUCKET",
+            "AWS_ENDPOINT_URL_S3",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_REGION",
+        ],
+    )
+    if modal.is_local():  # only the deploying machine decides what gets attached
+        try:
+            secret.hydrate()
+        except modal.exception.NotFoundError:
+            print("WARNING: Modal secret 'aegis-document-storage' not found; "
+                  "deploying without document storage (uploads will return 503).")
+            return []
+    return [secret]
+
+
+document_storage_secrets = _document_storage_secrets()
 
 @app.function(
     image=gateway_image,
@@ -80,7 +104,7 @@ document_storage_secret = modal.Secret.from_name(
         #   modal secret create aegis-database DATABASE_URL='postgresql://...?sslmode=require'
         # The decision ledger is PostgreSQL only (Neon); the gateway refuses to start without it.
         modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
-        document_storage_secret,
+        *document_storage_secrets,
     ],
 )
 @asgi_app()
@@ -94,7 +118,7 @@ def web_endpoint():
     schedule=modal.Cron("0 2 * * *"),
     secrets=[
         modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
-        document_storage_secret,
+        *document_storage_secrets,
     ],
     timeout=3600,
     memory=1024,

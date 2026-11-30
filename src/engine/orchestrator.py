@@ -55,6 +55,10 @@ class CaseAuthorizationError(Exception):
     """The reviewer is not permitted to perform the requested override."""
 
 
+class IndependentVerificationUnavailableError(Exception):
+    """No independent KYC, sanctions, and fraud verification integration is available."""
+
+
 def income_evidence_references(
     evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None,
 ) -> list[IncomeEvidenceReference]:
@@ -104,6 +108,13 @@ class PipelineOrchestrator:
         if self._llm is None:
             self._llm = _default_llm()
         return self._llm
+
+    @staticmethod
+    def _require_independent_verification() -> None:
+        raise IndependentVerificationUnavailableError(
+            "Independent KYC, sanctions, fraud, and UBO verification is not implemented; "
+            "evaluation and finalization are unavailable."
+        )
 
     # ----------------------------------------------------------------------------------
     @staticmethod
@@ -203,6 +214,7 @@ class PipelineOrchestrator:
         snapshot = await self.store.get_case_snapshot(case_id)
         if snapshot is None or snapshot.income_result is None:
             raise ApplicationCaseEvidenceError("A confirmed income-policy snapshot is required.")
+        self._require_independent_verification()
         profile = snapshot.application.to_profile()
         metrics = self.build_metrics(snapshot.application)
         result = self.pipeline.evaluate(profile, metrics)
@@ -275,6 +287,7 @@ class PipelineOrchestrator:
         snapshot = await self.store.get_case_snapshot(case_id)
         if evaluation is None or snapshot is None or evaluation.snapshot_id != snapshot.snapshot_id:
             raise ApplicationCaseStateError("An active case evaluation is required.")
+        self._require_independent_verification()
         record = evaluation.record
         original = record.memo.decision
         target = request.decision or original

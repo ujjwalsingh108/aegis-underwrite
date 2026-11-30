@@ -5,14 +5,25 @@ Audit date: 2026-11-20 · Scope: every file in the repository (21 source modules
 > Update, 27 Nov 2026: the original direct-decision routes described in this historical audit
 > are disabled. The API now uses reviewed, income-policy-checked cases with a separate
 > evaluation and finalization step. The Gradio dashboard does not yet support this workflow.
-> Production deployment, individual reviewer identity, external KYC/sanctions verification,
-> vision GPU, object storage, and the INR-labelled advisory prompt remain to be verified.
+> Current local changes block eligible case evaluation and finalization with HTTP 503 until independent
+> KYC, sanctions/PEP, fraud and UBO verification is implemented. No ADMIN override bypasses
+> this block. Existing deployed code is not proven to contain this change. Individual reviewer
+> identity, deployed vision GPU, object storage, and the INR-labelled advisory prompt remain
+> unverified. Audio transcription is not implemented.
+>
+> Synthetic deployed-vision check: the existing Modal `VisionDocumentExtractor` returned
+> evidence text and currency for three visible INR amounts, but all three values and page
+> numbers were null in two calls. This is a failed extraction check, not production
+> verification. The local changes have not been deployed.
 
 ## Verdict
 
 **Before this work, the repository would not have worked in production.** The gateway booted and `/health` returned 200. But on the deployed GPU image every `/underwrite` call failed: the vLLM worker imported an API that does not exist in the pinned `vllm==0.4.2`. Even with that fixed, the binding decision came from the LLM. It was prompted in a format different from the one it was trained on, and the real rules engine was never called at serve time.
 
-**After this work**, the gateway runs end to end locally. A deterministic, explainable, persisted decision is produced for every application. The full test suite, lint and typecheck pass. The service is **ready for a staging deployment**. It is **not yet production-ready** until the items in "Remaining manual decisions" are resolved, chiefly a durable managed database and a GPU-path verification run on Modal.
+**Current verdict:** Not production-ready. The historical results below describe earlier versions,
+not the current end-to-end deployment. Case evaluation and finalization are deliberately blocked
+without independent verification; the bundled dashboard cannot operate the case workflow.
+Deployed vision, storage, and the full workflow still need verification.
 
 > What is this system? It is a **loan/credit underwriting engine** (DTI, DSCR, LTV, liquidity, KYC/fraud, sanctions), not an insurance policy system. There is no premium/rating engine and no "list policies" concept. "Policy" here means credit policy. Domain checklist items for insurance pricing are marked N/A below rather than invented.
 
@@ -154,7 +165,7 @@ audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"
 |---|---|---|
 | M1 | **Durable decision database. Code done (26 Nov 2026), infrastructure pending.** `PostgresDecisionStore` (asyncpg) is used when `DATABASE_URL` is set, and production refuses to start without it. Remaining: provision a managed Postgres reachable from Modal, create the `aegis-database` Modal secret, set backup/retention, and decide on a pooled endpoint if many containers are expected. | Infra/compliance; record-retention rules |
 | M2 | **Complete: Modal GPU text-inference smoke test passed (26 Nov 2026).** After upgrading to vLLM 0.8.5.post1 / PyTorch 2.6.0 with a matching FlashAttention wheel and removing the `torch.load` safety bypass, `generate_memo` logged `smoke_test_ok`; the Modal dashboard confirms the call succeeded on A10G (2m32s cold start, 7.43s execution). This resolves the original Punica failure for the 8960-wide Qwen2.5-1.5B MLP projection. Vision/PDF/image extraction remains out of scope here and is tracked under M3. | GPU smoke verified |
-| M3 | **Implemented; deployment verification pending.** PDF/PNG/JPEG extraction returns unverified Qwen2-VL candidates; the case workflow requires reviewer-confirmed evidence before policy evaluation and finalization. Private source files, candidates, and case snapshots are configured for at most 90-day retention with a daily Modal cleanup job. Before marking M3 production-verified: create the private Neon bucket and scoped storage credential, add the `aegis-document-storage` Modal secret, deploy, and pass the synthetic `vision_smoke_test` on GPU. | Model, storage setup and GPU verification |
+| M3 | **Implemented; deployed extraction check failed.** The deployed worker returned null amounts and page numbers for a synthetic image despite quoting the visible figures. PDF/PNG/JPEG extraction returns unverified Qwen2-VL candidates; the case workflow requires reviewer-confirmed evidence. Source files, candidates and snapshots have retention metadata and a daily cleanup job, but deployed storage, cleanup and end-to-end operation have not been verified. A successful synthetic test must check actual amounts and page references, not just worker invocation. | Model, storage and deployed workflow verification |
 | M4 | **API contract change.** Direct-decision routes now return HTTP 410; clients must migrate to the multi-document case workflow. The bundled dashboard cannot yet submit cases. | Client coordination |
 | M5 | **Credit-policy sign-off** on behaviour introduced or made explicit: conservative qualifying figures; corporate-without-financials → MANUAL_REVIEW; LLM may only escalate to MANUAL_REVIEW; LLM failure keeps the deterministic decision. Whether to add a composite numeric risk score (none exists; inventing weights is a policy call). Whether CONDITIONAL with an LTV breach should cap the amount at `collateral × max LTV`. Whether MANUAL_REVIEW should show `approved_loan_amount=0`. | Credit risk |
 | M6 | Premium/pricing engine: not part of this product. Confirm it is out of scope. | Product |
@@ -178,5 +189,4 @@ audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"
 | Testing | Tests exist and pass | PASS (78 passed, 10 skipped; PostgreSQL integration skipped without `TEST_DATABASE_URL`) | `tests/` |
 | Performance | No blocking I/O on the event loop; LLM timeout | PASS | `orchestrator.py`, `decision_store.py` |
 | GPU text inference on Modal | Smoke test returns a schema-valid memo | **PASS** (M2, 26 Nov 2026; A10G) | `vllm_engine.py` |
-| Vision document extraction | Evidence-backed candidate extraction and 90-day source retention | **IMPLEMENTED; GPU/storage setup pending** (M3) | `vision_engine.py`, `document_service.py` |
-| Vision document extraction | Evidence-backed candidate extraction and 90-day source retention | **IMPLEMENTED; GPU/storage setup pending** (M3) | `vision_engine.py`, `document_service.py` |
+| Vision document extraction | Evidence-backed candidate extraction and 90-day source retention | **IMPLEMENTED; deployed synthetic extraction failed, storage unverified** (M3) | `vision_engine.py`, `document_service.py` |

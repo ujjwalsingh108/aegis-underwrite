@@ -1,339 +1,383 @@
-# Frontend Integration Prompt — Aegis Underwriting API
+# Frontend integration: case workflow
 
-> Paste this whole file into your frontend coding assistant (or hand it to a developer) as the
-> source of truth for the backend. Everything below is taken from the backend code as of
-> API version 1.1.0 (`src/api/main.py`, `src/common/schemas.py`, `src/api/auth.py`,
-> `src/common/config.py`). If the backend changes, regenerate this from those files.
+This describes the current backend contract, not a production-readiness certification.
+The existing Gradio dashboard does not implement this workflow. Use the generated OpenAPI
+schema (`/openapi.json`, where enabled) and `src/common/schemas.py` for exact types and validation.
 
----
+## Backend connection and configuration
 
-## Your task
+### Where the backend runs
 
-Build a frontend for the Aegis loan-underwriting backend. It must:
+The whole backend is one Modal app (`aegis-underwrite`). There is no other server to deploy.
 
-1. Submit loan applications (JSON-only, or JSON + a supporting PDF) and display the decision.
-2. Show *why* the decision was made (rule ID, reasons, ratios, audit trail, LLM advisory).
-3. Browse and filter the decision history (audit ledger) and open a single decision.
-4. Respect role-based access (ADMIN / UNDERWRITER / AUDITOR).
+| Part | Where |
+|---|---|
+| FastAPI gateway (all endpoints below) | Modal web endpoint |
+| Text LLM advisory (Qwen2.5-1.5B + LoRA, vLLM) | Modal GPU container, scales to zero |
+| Vision extraction (Qwen2-VL-2B, vLLM) | Modal GPU container, scales to zero |
+| Nightly retention cleanup (02:00 UTC) | Modal cron |
+| Cases, snapshots, evaluations, decisions | Neon PostgreSQL |
+| Uploaded PDF/PNG/JPEG originals | Private Neon Object Storage bucket |
 
-Do not invent endpoints, fields or enum values. Use only what is specified here.
-
----
-
-## 1. Deployment topology (what talks to what)
+Base URL:
 
 ```
-Browser ──► Frontend server (BFF: Next.js route handlers / Express)  ──►  FastAPI gateway on Modal (CPU)
-                     holds the API key                                    │
-                                                                          ├──► vLLM worker on Modal (GPU, advisory only)
-                                                                          └──► Decision ledger (database)
+https://usingh2051--aegis-underwrite-web-endpoint.us-east.modal.run
 ```
 
-- **The frontend calls ONLY the FastAPI gateway.** It never calls the vLLM/Modal GPU worker and never
-  connects to the database (Postgres or otherwise). The gateway does both on the server side.
-- **Base URL** comes from an env var, never hardcoded:
-  - Deployed: `https://<modal-workspace>--aegis-underwrite-web-endpoint.modal.run`
-    (printed by `modal deploy src/serving/vllm_engine.py`, which deploys the gateway and the GPU worker together).
-  - Local: `http://localhost:8000` (`uvicorn src.api.main:app --port 8000`).
-- **Keep the API key on the server.** The backend authenticates with a static `X-API-Key` header.
-  Anything shipped to the browser is public, so put the key in a server-only env var
-  (e.g. `AEGIS_API_KEY`, NOT `NEXT_PUBLIC_*`) and proxy requests through server-side route handlers
-  that add the header. The browser talks to your BFF; the BFF talks to the gateway.
-- **CORS**: if you ever call the gateway straight from the browser, the backend only allows origins listed in its
-  `ALLOWED_ORIGINS` env var (default `["http://localhost:3000"]`), methods `GET, POST, OPTIONS`, and
-  request headers `X-API-Key, Content-Type, X-Request-ID`. It exposes the `X-Request-ID` response header.
-  With a BFF, CORS does not apply.
+The backend is redeployed with `modal deploy src/serving/vllm_engine.py`; the URL stays the same.
+Interactive docs are at `{BASE}/docs` and the schema at `{BASE}/openapi.json` while the backend's
+`ENVIRONMENT` is not `production` (set `ENABLE_DOCS` to override).
 
-### Frontend env vars
+### Required frontend architecture: backend-for-frontend (BFF)
 
-| Variable | Where | Example |
+```
+Browser ──(your session/cookie)──> Frontend server (e.g. Next.js route handlers / server actions)
+                                      └──(X-API-Key, server-side only)──> Modal base URL
+```
+
+- The API authenticates with a static role key in the `X-API-Key` header. Anything in browser
+  JavaScript is public, so the browser must never see a key and must never call Modal directly.
+- The frontend owns user login, maps each signed-in user to a role, and calls the API with that
+  role's key from the server.
+- Because calls are server-to-server, CORS does not apply. If you ever call the API from a browser,
+  the origin must be in the backend's `ALLOWED_ORIGINS` (allowed headers: `X-API-Key`,
+  `Content-Type`, `X-Request-ID`; methods: GET, POST, DELETE).
+
+Frontend server environment variables (never prefix them with `NEXT_PUBLIC_` or similar):
+
+```env
+AEGIS_API_BASE_URL=https://usingh2051--aegis-underwrite-web-endpoint.us-east.modal.run
+AEGIS_ADMIN_API_KEY=        # backend MASTER_API_KEY      -> role ADMIN
+AEGIS_UNDERWRITER_API_KEY=  # backend UNDERWRITER_API_KEY -> role UNDERWRITER
+AEGIS_AUDITOR_API_KEY=      # backend AUDITOR_API_KEY     -> role AUDITOR
+```
+
+The key values come from the backend's `aegis-rbac-keys` Modal secret; get them from the backend
+owner. `GET /auth/me` returns `{"user_id": "...", "role": "ADMIN" | "UNDERWRITER" | "AUDITOR"}`
+for a key; call it at BFF startup to check the configuration.
+
+### Timeouts, cold starts and redirects
+
+The GPU containers scale to zero. The first request after an idle period has to start a GPU.
+
+| Call | Warm | Cold (first call after idle) |
 |---|---|---|
-| `AEGIS_API_URL` | server only | `https://<workspace>--aegis-underwrite-web-endpoint.modal.run` |
-| `AEGIS_API_KEY` | server only | the underwriter key, or one key per logged-in user's role |
+| Upload a document (vision) | ~5-10 s | ~2-3 min |
+| Evaluate (LLM advisory) | seconds | ~3 min |
+| Everything else | < 1 s | < 5 s (gateway start) |
 
----
+- Modal answers any request still running after **150 s** with `303 See Other` pointing at a URL
+  that returns the result when it is ready. Your HTTP client must follow redirects (`fetch` and
+  undici do by default; set `follow_redirects=True` in httpx, `maxRedirects` in axios).
+- Use a request timeout of **at least 300 s** for uploads and evaluation, and make sure your
+  hosting allows server functions to run that long, or run these calls as background jobs and poll.
+- Show a "processing, this can take a few minutes" state; don't let users double-submit.
 
-## 2. Authentication & roles
+### Limits
 
-Header on every request except `/health` and `/ready`:
-
-```
-X-API-Key: <key>
-```
-
-The backend maps each key to one identity:
-
-| Key (backend env var) | `user_id` | `role` |
+| Limit | Value | Error |
 |---|---|---|
-| `MASTER_API_KEY` | `system-admin` | `ADMIN` |
-| `UNDERWRITER_API_KEY` | `underwriter-svc` | `UNDERWRITER` |
-| `AUDITOR_API_KEY` | `compliance-auditor` | `AUDITOR` |
+| Upload size | 10 MB (`MAX_UPLOAD_MB`) | 413 |
+| Pages per PDF | 10 (`MAX_DOCUMENT_PAGES`) | 413 |
+| File types | PDF, PNG, JPEG | 415 |
+| Rate limit | 30 requests/min per API key (`RATE_LIMIT_PER_MINUTE`) on `POST /cases`, `POST /cases/{id}/documents`, `POST /documents/extract`, `POST /cases/{id}/confirm`, `POST /cases/{id}/evaluate` | 429 with `Retry-After` (seconds) |
 
-Permissions:
+All users behind the BFF share one rate-limit bucket per role key; queue or throttle on the server.
 
-| Endpoint | ADMIN | UNDERWRITER | AUDITOR |
-|---|---|---|---|
-| `GET /auth/me` | ✅ | ✅ | ✅ |
-| `POST /underwrite`, `POST /underwrite/document` | ✅ | ✅ | ❌ 403 |
-| `GET /decisions`, `GET /decisions/{id}` | ✅ | ✅ | ✅ |
+### Request IDs
 
-On load, call `GET /auth/me` and use `role` to show or hide the "New application" UI. Hide it for AUDITOR.
-The backend still enforces the rule, so treat a 403 as possible anyway.
+Send an optional `X-Request-ID` header; the response echoes it in `X-Request-ID`. Log it with
+errors so backend logs can be matched to frontend reports.
 
-There are no user accounts, sessions, cookies or JWTs on the backend. If your app has its own login,
-map each logged-in user to one of the three keys **on your server**.
+## Important limitation
 
----
+Independent KYC, sanctions/PEP, fraud and UBO verification is not integrated. Caller-supplied
+scores and flags are **unverified assertions**, not evidence of successful screening. The backend
+currently returns HTTP 503 for evaluation and finalization of otherwise eligible cases, including
+previously evaluated cases and ADMIN users; invalid case states may instead return 409.
+Do not present an approval, fabricate verification scores, offer a bypass,
+or claim the application can be finalized. `/ready` reports ledger connectivity and
+`independent_verification: "unavailable"`; it does not certify end-to-end readiness.
 
-## 3. Endpoints
+Vision results are unverified candidates; a reviewer must inspect the original documents and
+manually confirm financial evidence. Audio transcription is not implemented. Full PDF table
+data is not automatically persisted as structured case evidence.
 
-### `GET /health` — public
-`200 {"status": "ok", "environment": "development" | "test" | "staging" | "production"}`
+## Authentication and access
 
-### `GET /ready` — public
-`200 {"status": "ready", "llm_review": boolean}` or `503 {"status": "unavailable"}`.
-Use this for a status badge. It does **not** wake the GPU.
+Send `X-API-Key` from a trusted backend-for-frontend, never from browser code. Keys represent
+shared roles, not individual reviewers; production needs individual authentication and audit
+identity. `GET /auth/me` returns the configured identity and role. ADMIN and UNDERWRITER can
+create and modify cases; an underwriter's access is limited to their service identity's cases.
+AUDITOR has read access, including to cases and decision history. Existing API role keys alone
+are not a replacement for frontend authentication and authorization.
 
-### `GET /auth/me`
-`200 {"user_id": string, "role": "ADMIN" | "UNDERWRITER" | "AUDITOR"}`
+## Workflow
 
-### `POST /underwrite` — JSON application
-- `Content-Type: application/json`, body = `UnderwriteRequest` (section 4).
-- `200` → `DecisionRecord` (section 5).
+1. `POST /cases` with `{"applicant_id":"APP-111"}`. Save the returned `case_id`.
+   The initial state is `DRAFT`.
+2. Upload each PDF, PNG or JPEG with `POST /cases/{case_id}/documents` as multipart form
+   field `file`. Each response includes `document_id`, `filename`, `content_type`,
+   `extracted_at`, `expires_at`, `status`, and `candidates`. Uploading or linking evidence
+   moves the case to `EVIDENCE_UPLOADED`; it does not verify its contents or make a decision.
+   Alternatively, `POST /documents/extract` and then `POST /cases/{case_id}/documents/link`
+   with `{"document_id":"..."}`. List with `GET /cases/{case_id}/documents`, inspect the
+   original with `GET /cases/{case_id}/documents/{document_id}/content`, and unlink with
+   `DELETE /cases/{case_id}/documents/{document_id}` when the case is editable.
+3. Have the reviewer compare candidates against originals and enter the actual application and
+   structured income evidence. `POST /cases/{case_id}/confirm` accepts `currency: "INR"`,
+   `application` (`UnderwriteRequest`), and `income_evidence` (`SalaryIncomeEvidence` or
+   `BusinessIncomeEvidence`). Income evidence references use a linked `document_id` and a
+   1-based `page_number`. Sources and pages are checked, but their values are not automatically
+   cross-checked against the file. The policy computes eligible income and replaces the
+   application's `verified_monthly_income`. The snapshot has an expiry and is returned by
+   `GET /cases/{case_id}/snapshot`.
 
-### `POST /underwrite/document` — application + PDF
-- `multipart/form-data` with exactly two parts:
-  - `application`: **a string** containing the `UnderwriteRequest` JSON (`JSON.stringify(payload)`).
-  - `file`: the PDF (`File` / `Blob`, filename preserved).
-- The file must start with `%PDF-` (otherwise `415`) and be ≤ 10 MB (backend `MAX_UPLOAD_MB`; otherwise `413`).
-  Validate both client-side before uploading.
-- Do **not** set `Content-Type` manually. Let `fetch`/`FormData` set the multipart boundary.
-- `200` → `DecisionRecord` with `source_document` = the filename.
-- Note: the numbers (income, debt, scores) still come from the JSON. The PDF text is only given to the
-  LLM reviewer as context. Label the upload "Supporting document", not "Auto-fill from PDF".
+   The current application schema still requires `kyc_confidence_score` and
+   `document_tampering_score`, and defaults `pep_or_sanctions_hit` and `ubo_verified`. These
+   fields do not establish independent verification, regardless of values. Do not invent values
+   to satisfy the schema. Without genuine inputs the confirmation step cannot be completed;
+   the verification gate still blocks all evaluations even if values are supplied.
 
-```ts
-const form = new FormData();
-form.append("application", JSON.stringify(payload));
-form.append("file", pdfFile, pdfFile.name);
-await fetch(`${AEGIS_API_URL}/underwrite/document`, {
-  method: "POST",
-  headers: { "X-API-Key": AEGIS_API_KEY },
-  body: form,
-});
-```
+   Salary evidence requires three latest completed months and sufficient matching bank
+   statements; business evidence requires two tax years and bank statements. See
+   `src/engine/income_policy.py` and the schema for all fields and policy checks.
+   Invalid or conflicting evidence returns 409. An ADMIN may confirm a blocked income case with
+   `income_override: {"monthly_income": 9500, "reason": "written explanation"}`; this does not
+   bypass independent verification. An override is rejected if the evidence is not blocked.
+4. `POST /cases/{case_id}/evaluate` and `POST /cases/{case_id}/finalize` are currently blocked
+   with HTTP 503 pending a real independent verification integration. If verification is added
+   in future, evaluation is intended to run deterministic policy followed by optional LLM
+   advisory using the same snapshot. The recommendation is not a final decision.
+5. The intended review step is `POST /cases/{case_id}/finalize`. ADMIN-only decision changes
+   require a reason and are limited to conditional approval or credit rejection; fraud and
+   sanctions rejections cannot be overridden. These controls do not bypass the current 503.
 
-### `GET /decisions` — ledger, newest first
-Query params (all optional):
+`GET /cases/{case_id}` returns state and IDs. `GET /cases/{case_id}/evaluation` reads an existing
+evaluation, which may predate the verification gate and must not be presented as verified.
+`POST /cases/{case_id}/reopen` reopens an eligible confirmed/evaluated case for evidence changes.
+The states are `DRAFT`, `EVIDENCE_UPLOADED`, `CONFIRMED`, `EVALUATED`, and `FINALIZED`.
+Finalized cases cannot be reopened.
 
-| Param | Type | Rules |
-|---|---|---|
-| `limit` | int | 1–200, default 50 |
-| `offset` | int | ≥ 0, default 0 |
-| `application_id` | string | ≤ 64 chars, exact match |
-| `decision` | `UnderwritingDecision` | one enum value |
+## Decisions, failures and retention
 
-`200` → `DecisionPage` `{ items: DecisionRecord[], total: number, limit: number, offset: number }`.
-Paginate with `offset += limit` and stop when `offset >= total`.
+`GET /decisions` supports `limit`, `offset`, `application_id`, and `decision`; its response has
+`items`, `total`, `limit`, and `offset`. `GET /decisions/{decision_id}` returns a record containing
+`decision_rule`, `decision_reasons`, `memo`, and `llm_advisory`. Existing records may predate
+independent verification and should not be represented as verified. The optional
+`GET /decisions/{decision_id}/document` requires a retained source document.
 
-### `GET /decisions/{decision_id}`
-`200` → `DecisionRecord`, `404 {"detail": "Decision not found."}`.
+Handle 401/403 for authentication/authorization, 404 for missing or expired resources, 409 for
+state or evidence conflicts, 413/415/422 for invalid uploads or inputs, and 502/503/504 for
+service failures. Show the API's safe `detail`, not a fabricated success. Rate limits can return
+429. `/underwrite`, `/underwrite/pdf`, `/underwrite/document`, and
+`/underwrite/document/confirm` return 410 and must not be used.
 
-Docs: `/docs` and `/openapi.json` exist outside production only. You may generate TS types from
-`/openapi.json` in dev, but the types below are authoritative.
+Source documents and candidates expire no later than 90 days after upload; confirmed snapshots
+expire 90 days after confirmation. A scheduled job must run successfully for physical deletion;
+case evaluations expire with snapshots, while final decision records are retained indefinitely.
+Do not promise immediate deletion at expiry. `GET /health` is liveness; `/ready` checks the
+database, not vision, storage, verification, or GPU readiness.
 
----
+## Endpoint reference
 
-## 4. Request contract — `UnderwriteRequest`
+Roles: **W** = ADMIN or UNDERWRITER (write); **R** = ADMIN, UNDERWRITER or AUDITOR (read).
+An UNDERWRITER only sees cases created under its own identity; ADMIN sees all.
 
-```ts
-type EntityType = "INDIVIDUAL" | "LLC" | "CORP" | "TRUST";
+| Method | Path | Role | Request | Response |
+|---|---|---|---|---|
+| GET | `/health` | none | | `{"status":"ok","environment":"..."}` |
+| GET | `/ready` | none | | `{"status":"ready","llm_review":bool,"independent_verification":"unavailable"}` or 503 |
+| GET | `/auth/me` | R | | `{"user_id","role"}` |
+| POST | `/cases` | W | `{"applicant_id"}` | `ApplicationCase` |
+| GET | `/cases/{case_id}` | R | | `ApplicationCase` |
+| POST | `/cases/{case_id}/documents` | W | multipart, field `file` | `DocumentExtractionResponse` |
+| GET | `/cases/{case_id}/documents` | R | | `DocumentExtractionResponse[]` |
+| GET | `/cases/{case_id}/documents/{document_id}/content` | R | | original file bytes (`Cache-Control: no-store`) |
+| POST | `/cases/{case_id}/documents/link` | W | `{"document_id"}` | `ApplicationCase` |
+| DELETE | `/cases/{case_id}/documents/{document_id}` | W | | `ApplicationCase` |
+| POST | `/documents/extract` | W | multipart, field `file` | `DocumentExtractionResponse` (not linked to a case) |
+| GET | `/documents/{document_id}` | R | | `DocumentExtractionResponse` |
+| POST | `/cases/{case_id}/confirm` | W | `ConfirmCaseRequest` | `ConfirmedInputSnapshot` |
+| GET | `/cases/{case_id}/snapshot` | R | | `ConfirmedInputSnapshot` |
+| POST | `/cases/{case_id}/evaluate` | W | none | `CaseEvaluation` (currently 503, see above) |
+| GET | `/cases/{case_id}/evaluation` | R | | `CaseEvaluation` |
+| POST | `/cases/{case_id}/finalize` | W | `FinalizeCaseRequest` | `DecisionRecord` (currently 503, see above) |
+| POST | `/cases/{case_id}/reopen` | W | none | `ApplicationCase` |
+| GET | `/decisions?limit=50&offset=0&application_id=&decision=` | R | | `DecisionPage` (`limit` 1-200, newest first) |
+| GET | `/decisions/{decision_id}` | R | | `DecisionRecord` |
+| GET | `/decisions/{decision_id}/document` | R | | original file bytes |
+| POST | `/underwrite`, `/underwrite/pdf`, `/underwrite/document`, `/underwrite/document/confirm` | W | | always 410; do not use |
 
-interface UnderwriteRequest {
-  applicant_id: string;                 // REQUIRED. /^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,63}$/
-  entity_type?: EntityType;             // default "INDIVIDUAL"
-  requested_loan_amount: number;        // REQUIRED, > 0
+### Enums
 
-  stated_monthly_income: number;        // REQUIRED, >= 0  (what the applicant claims)
-  verified_monthly_income: number;      // REQUIRED, >= 0  (from statements / verification)
-  total_monthly_debt: number;           // REQUIRED, >= 0  (stated)
-  detected_monthly_liabilities?: number | null; // >= 0, debts found in documents; default = stated debt
-  liquid_reserves: number;              // REQUIRED, >= 0  (stated liquid assets)
-  verified_liquid_reserves?: number | null;     // >= 0; default = stated
-  stated_collateral_value?: number | null;      // >= 0
-  verified_collateral_value?: number | null;    // >= 0
+- `ApplicationCaseState`: `DRAFT`, `EVIDENCE_UPLOADED`, `CONFIRMED`, `EVALUATED`, `FINALIZED`
+- `UnderwritingDecision`: `APPROVE`, `CONDITIONAL_APPROVAL`, `MANUAL_REVIEW`, `REJECT_CREDIT`, `REJECT_FRAUD`
+- `EntityType`: `INDIVIDUAL` (default), `LLC`, `CORP`, `TRUST`
+- `DocumentExtractionStatus`: `PENDING_CONFIRMATION`, `CONFIRMED`
+- `LLMAdvisoryStatus`: `COMPLETED`, `DISABLED`, `FAILED`
 
-  // Business entities (LLC / CORP / TRUST). Without these the case goes to MANUAL_REVIEW (rule R3).
-  annual_operating_income?: number | null;      // may be negative (losses)
-  annual_debt_service?: number | null;          // >= 0
+IDs (`applicant_id`) must match `^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,63}$`. Timestamps are ISO 8601 UTC.
+Money is INR. Decimal fields in income evidence may be sent as strings (`"95000"`) or numbers.
 
-  kyc_confidence_score: number;         // REQUIRED, 0–1 (1 = perfect identity match)
-  document_tampering_score: number;     // REQUIRED, 0–1 (probability documents were altered)
-  synthetic_voice_probability?: number | null;  // 0–1, only if a voice check was done
-  pep_or_sanctions_hit?: boolean;       // default false
-  ubo_verified?: boolean;               // default true
+### Response shapes
 
-  anomaly_flags?: string[];             // max 25 items, each <= 200 chars
+`ApplicationCase`
+
+```json
+{
+  "case_id": "ecb3bffa-541d-474c-bb68-5eda4a12e3ed",
+  "applicant_id": "APP-111",
+  "created_by": "underwriter-svc",
+  "created_at": "2026-11-30T08:33:22Z",
+  "updated_at": "2026-11-30T08:33:22Z",
+  "state": "DRAFT",
+  "active_snapshot_id": null,
+  "final_decision_id": null
 }
 ```
 
-Form guidance:
-- Show the corporate fields only when `entity_type !== "INDIVIDUAL"`.
-- Enter scores as 0–1 numbers. If you show percentages, divide by 100 before sending.
-- Send `null` or omit optional fields. Don't send `""` or `NaN`. Send money as plain numbers with no currency formatting.
-- Mirror the bounds above in client-side validation. The server returns `422` for anything outside them.
+`DocumentExtractionResponse`: every candidate is **unverified**. `value` may be null even when
+`evidence` shows the text the model read; show both and let the reviewer type the figure.
 
----
-
-## 5. Response contract — `DecisionRecord`
-
-```ts
-type UnderwritingDecision =
-  | "APPROVE" | "CONDITIONAL_APPROVAL" | "MANUAL_REVIEW" | "REJECT_CREDIT" | "REJECT_FRAUD";
-
-type Ratio = number | "Infinity" | null; // "Infinity" when the denominator is 0 (e.g. zero debt)
-
-interface AuditTrailEntry { step_name: string; agent_role: string; status: string; details: string; }
-
-interface UnderwritingMemo {
-  application_id: string;
-  decision: UnderwritingDecision;     // the FINAL decision — display this
-  calculated_dti: Ratio;              // debt-to-income, fraction (0.30 = 30%)
-  calculated_dscr: Ratio;             // debt service coverage, multiple (1.25x); business only
-  calculated_ltv: Ratio;              // loan-to-value, fraction; only with collateral
-  liquidity_runway_months: number | "Infinity";
-  overall_fraud_probability: number;  // 0–1
-  approved_loan_amount: number;       // 0 for rejections / manual review
-  breached_policies: string[];
-  risk_factors: string[];
-  required_covenants: string[];       // conditions attached to CONDITIONAL_APPROVAL
-  audit_trail: AuditTrailEntry[];     // ordered steps, show as a timeline
+```json
+{
+  "document_id": "aae46bb0-8010-4bb8-8364-c4191358a477",
+  "filename": "payslip.png",
+  "content_type": "image/png",
+  "extracted_at": "2026-11-30T08:35:40Z",
+  "expires_at": "2027-02-28T08:35:40Z",
+  "status": "PENDING_CONFIRMATION",
+  "candidates": {
+    "document_type": "payslip",
+    "document_date": "2026-10-31",
+    "monthly_income":          {"value": 95000, "currency": "INR", "period": "2026-10", "confidence": 0.8, "page_number": 1, "evidence": "Net Pay: INR 95,000"},
+    "monthly_liabilities":     {"value": null, "currency": null, "period": null, "confidence": null, "page_number": null, "evidence": null},
+    "liquid_reserves":         {"...": "same shape"},
+    "collateral_value":        {"...": "same shape"},
+    "annual_operating_income": {"...": "same shape; value may be negative"},
+    "annual_debt_service":     {"...": "same shape"}
+  }
 }
-
-type LLMAdvisoryStatus = "COMPLETED" | "DISABLED" | "FAILED";
-interface LLMAdvisory {
-  status: LLMAdvisoryStatus;
-  suggested_decision: UnderwritingDecision | null; // the LLM's opinion (non-binding)
-  risk_factors: string[];
-  escalated: boolean;                 // true = LLM pushed the case to MANUAL_REVIEW
-  detail: string | null;              // e.g. why it failed
-}
-
-interface DecisionRecord {
-  decision_id: string;                // use as the route key: /decisions/:decision_id
-  request_id: string | null;          // show it in error/support views
-  decided_at: string;                 // ISO-8601 datetime (UTC)
-  decided_by: string;                 // user_id
-  decided_by_role: string;            // "ADMIN" | "UNDERWRITER"
-  decision_rule: string;              // see table below
-  decision_reasons: string[];         // plain-language reasons; show prominently
-  memo: UnderwritingMemo;
-  llm_advisory: LLMAdvisory;
-  source_document: string | null;     // PDF filename if uploaded
-}
-
-interface DecisionPage { items: DecisionRecord[]; total: number; limit: number; offset: number; }
 ```
 
-### Ratio display rules
-- **Parse `"Infinity"` explicitly.** It is a string, not a number. Show it as "∞" or "No debt",
-  and never call `.toFixed()` on it.
-- `null` means not applicable. Show "—".
-- DTI and LTV are fractions: show `(x * 100).toFixed(1) + "%"`. DSCR is a multiple: show `x.toFixed(2) + "×"`.
-  Runway is in months.
+`CaseEvaluation` is `{"evaluation_id", "snapshot_id", "record": DecisionRecord}`. `DecisionRecord`:
 
-### How the decision is made (explain it in the UI)
+```json
+{
+  "decision_id": "9a339ad4-...",
+  "request_id": "3dbcfaea...",
+  "decided_at": "2026-11-30T08:39:01Z",
+  "decided_by": "underwriter-svc",
+  "decided_by_role": "UNDERWRITER",
+  "decision_rule": "G1_LLM_ADVISORY_ESCALATION",
+  "decision_reasons": ["All credit, liquidity, collateral and fraud policies passed.", "..."],
+  "llm_advisory": {"status": "COMPLETED", "suggested_decision": "CONDITIONAL_APPROVAL", "risk_factors": [], "escalated": true, "detail": null},
+  "memo": {
+    "application_id": "APP-111",
+    "decision": "MANUAL_REVIEW",
+    "calculated_dti": 0.2632, "calculated_dscr": null, "calculated_ltv": null,
+    "liquidity_runway_months": 20.0, "overall_fraud_probability": 0.03,
+    "approved_loan_amount": 0.0,
+    "breached_policies": [], "risk_factors": ["..."], "required_covenants": [],
+    "audit_trail": [{"step_name": "RatioEvaluation", "agent_role": "Deterministic_Math_Engine", "status": "PASS", "details": "..."}]
+  },
+  "source_document": null,
+  "source_document_id": null
+}
+```
 
-A deterministic rules engine makes the **binding** decision. The first rule that matches wins:
+Ratios can be the string `"Infinity"` for zero-debt or zero-income edge cases; render them as "n/a".
+`DecisionPage` is `{"items": DecisionRecord[], "total", "limit", "offset"}`.
 
-| `decision_rule` | Decision | Meaning |
-|---|---|---|
-| `R1_SANCTIONS_HIT` | REJECT_FRAUD | PEP / sanctions match |
-| `R2_FRAUD_PROBABILITY` | REJECT_FRAUD | Fraud probability above 0.15 |
-| `R3_INCOMPLETE_CORPORATE_FINANCIALS` | MANUAL_REVIEW | Business entity without operating income / debt service |
-| `R4_UBO_UNVERIFIED` | MANUAL_REVIEW | Beneficial owners not verified |
-| `R5_MULTIPLE_BREACHES_OR_INCOME_SHORTFALL` | REJECT_CREDIT | 2+ policy breaches, or verified income < 75% of stated |
-| `R6_SINGLE_BREACH_OR_RISK_FACTORS` | CONDITIONAL_APPROVAL | One breach or risk factors, so covenants are attached |
-| `R7_ALL_POLICIES_PASSED` | APPROVE | Clean |
-| `G1_LLM_ADVISORY_ESCALATION` | MANUAL_REVIEW | The LLM reviewer flagged an APPROVE/CONDITIONAL case for a human |
+### Request bodies
 
-Policy thresholds (for labels and tooltips, server-configurable): DTI ≤ 43%, DSCR ≥ 1.25×,
-LTV ≤ 80%, liquidity runway ≥ 6 months, fraud probability ≤ 15%.
+`POST /cases/{case_id}/confirm` with salary evidence (exactly the 3 latest completed months, plus
+1-6 bank statement months). Every `document_id` must be linked to the case and every
+`page_number` must exist in that document.
 
-The LLM (Qwen 2.5 + LoRA, served by vLLM on a Modal GPU) is **advisory only**. It can escalate to
-MANUAL_REVIEW but can never approve, relax or reject. In the UI:
-- Always show `memo.decision` as the decision. Show `llm_advisory.suggested_decision` separately,
-  labelled "AI reviewer opinion".
-- `status: "FAILED"` or `"DISABLED"` is **not an error**. The decision is still valid. Show a muted
-  "AI review unavailable" note.
+```json
+{
+  "currency": "INR",
+  "application": {
+    "applicant_id": "APP-111",
+    "entity_type": "INDIVIDUAL",
+    "requested_loan_amount": 1500000,
+    "stated_monthly_income": 95000,
+    "verified_monthly_income": 95000,
+    "total_monthly_debt": 25000,
+    "detected_monthly_liabilities": null,
+    "liquid_reserves": 500000,
+    "verified_liquid_reserves": null,
+    "stated_collateral_value": null,
+    "verified_collateral_value": null,
+    "annual_operating_income": null,
+    "annual_debt_service": null,
+    "kyc_confidence_score": 0.97,
+    "document_tampering_score": 0.02,
+    "synthetic_voice_probability": null,
+    "pep_or_sanctions_hit": false,
+    "ubo_verified": true,
+    "anomaly_flags": []
+  },
+  "income_evidence": {
+    "months": [
+      {
+        "month": "2026-10-01",
+        "payslip_net": "95000",
+        "payslip_variable_net": "0",
+        "payslip_source": {"document_id": "<payslip id>", "page_number": 1},
+        "bank_salary_credit": "95000",
+        "bank_variable_net": "0",
+        "bank_source": {"document_id": "<bank statement id>", "page_number": 1},
+        "is_employer_transfer": true,
+        "unexplained_gap_over_30_days": false
+      }
+    ],
+    "bank_statement_months": [
+      {"month": "2026-10-01", "source": {"document_id": "<bank statement id>", "page_number": 1}}
+    ],
+    "variable_incentives_monthly": [],
+    "variable_consistency_confirmed": false
+  },
+  "income_override": null
+}
+```
 
-Suggested decision colours: APPROVE green, CONDITIONAL_APPROVAL amber, MANUAL_REVIEW blue,
-REJECT_CREDIT red, REJECT_FRAUD dark red.
+(`months` above is shortened to one entry; send three.) `month` is the first day of the month.
+`verified_monthly_income` is replaced by the policy-computed income. The KYC/tampering scores
+must be genuine inputs from a real source (see "Important limitation"); the values above are
+placeholders that show the format only.
 
----
+Business evidence (`LLC`, `CORP`, `TRUST`): replace `income_evidence` with
 
-## 6. Latency, timeouts and retries
+```json
+{
+  "years": [
+    {"period_end": "2026-03-31", "profit_after_tax": "1200000", "depreciation": "80000",
+     "itr_source": {"document_id": "...", "page_number": 1},
+     "computation_source": {"document_id": "...", "page_number": 2}}
+  ],
+  "bank_statement_months": [{"month": "2026-10-01", "source": {"document_id": "...", "page_number": 1}}],
+  "bank_reconciliation_confirmed": true,
+  "latest_returns_confirmed": true
+}
+```
 
-- With LLM review on, the first request after the service has been idle wakes a GPU (cold start).
-  It can take **up to ~5 minutes**: the backend waits up to 300 s for the LLM, then decides without it.
-  Warm requests take seconds.
-- Set the client/BFF request timeout to **≥ 330 s** for both `POST /underwrite*` endpoints. On
-  Vercel or similar, raise the serverless function max duration too, or the proxy will cut the request off first.
-- Show an in-progress state ("Running underwriting checks… the AI review can take a few minutes on first use").
-  Disable the submit button while a request is in flight.
-- **Don't retry POSTs automatically.** Every successful POST creates a new ledger record, so retrying creates duplicates.
-  Retry only on `429` (after `Retry-After`) or network errors, and only after the user confirms.
-- `GET` endpoints are fast and safe to retry.
+(`years`: exactly two tax years.) ADMIN-only `income_override`:
+`{"monthly_income": "90000", "reason": "written explanation"}`.
 
----
+`POST /cases/{case_id}/finalize`: `{}` accepts the evaluated decision. An ADMIN change is
+`{"decision": "CONDITIONAL_APPROVAL" | "REJECT_CREDIT", "reason": "...", "approved_loan_amount": 1000000}`
+(`approved_loan_amount` > 0, only meaningful for an approval).
 
-## 7. Errors
+### Error format
 
-Every response includes an `X-Request-ID` header. You may send your own `X-Request-ID`
-(`/^[A-Za-z0-9._-]{1,64}$/`) to correlate frontend and backend logs. Show the ID in error toasts.
-
-| Status | When | Body | UI handling |
-|---|---|---|---|
-| 401 | Missing or wrong API key | `{"detail": "Not authenticated"}` / `{"detail": "Invalid API Key"}` | Config/auth error page |
-| 403 | Role not allowed | `{"detail": "Role 'AUDITOR' is not authorized to access this resource."}` | Hide the action, show the message |
-| 404 | Unknown decision | `{"detail": "Decision not found."}` | Not-found view |
-| 413 | PDF too large | `{"detail": "File exceeds 10.0 MB."}` | Inline file error |
-| 415 | Not a PDF | `{"detail": "Only PDF documents are accepted."}` | Inline file error |
-| 422 | Validation failed | `{"detail": [{ "type", "loc", "msg" }, ...]}` | Map to form fields (below) |
-| 429 | Rate limit (30 underwriting calls/min per key) | `{"detail": ...}` + `Retry-After` header (seconds) | Countdown, then re-enable |
-| 500 | Server bug | `{"detail": "Internal server error", "request_id": "..."}` | Generic error + request id |
-| 503 | `/ready` only | `{"status": "unavailable"}` | Status badge red |
-
-Mapping 422 errors to fields: on `POST /underwrite`, `loc` looks like `["body", "requested_loan_amount"]`.
-On `POST /underwrite/document`, it looks like `["requested_loan_amount"]`. Use the **last** element of `loc` as the field name.
-
----
-
-## 8. Screens to build
-
-1. **Status bar**: `/ready` badge, environment from `/health`, current role from `/auth/me`.
-2. **New application** (ADMIN/UNDERWRITER): the form from section 4, with an optional PDF drop zone. Submit to
-   `/underwrite` (no file) or `/underwrite/document` (with file). Validate client-side.
-3. **Decision result** (shared with the detail view):
-   - A decision banner with `decision_rule`.
-   - A `decision_reasons` list.
-   - An approved amount vs requested amount.
-   - Ratio cards (DTI / DSCR / LTV / runway / fraud probability) against the thresholds.
-   - Breached policies, risk factors and covenants.
-   - An AI-reviewer panel (`llm_advisory`).
-   - An audit-trail timeline.
-   - A footer with `decision_id`, `decided_at` (local time), `decided_by` and `source_document`.
-4. **Decision history** (all roles): a table of `decided_at`, `memo.application_id`, `memo.decision`,
-   `decision_rule`, `memo.approved_loan_amount` and `decided_by`. Filters for `application_id` and `decision`;
-   server-side pagination. Clicking a row opens `/decisions/:decision_id`.
-
----
-
-## 9. Backend facts you must not assume otherwise
-
-- No update or delete endpoints exist. Decisions are immutable.
-- No streaming or websockets. Every POST returns one JSON response.
-- No PDF download endpoint. Only the filename is stored.
-- No numeric "credit score" field. Explainability comes from `decision_rule`, `decision_reasons`,
-  the ratios and the audit trail.
-- Monetary values are plain numbers with no currency field. Pick one display currency in the frontend.
+Handled errors return `{"detail": "human-readable message"}`. Request validation errors (422)
+return FastAPI's list form: `{"detail": [{"loc": ["body", "application", "applicant_id"], "msg": "...", "type": "..."}]}`;
+map `loc` to form fields. Unexpected errors return 500 with
+`{"detail": "Internal server error", "request_id": "..."}`; log the `request_id`.
+Status codes: 401 invalid key, 403 missing `X-API-Key` header, wrong role or not your case, 404 not found or expired,
+409 state/evidence conflict, 410 retired endpoint or expired document, 413/415/422 bad upload or input,
+429 rate limit, 502 vision failed, 503 storage/verification unavailable, 504 vision timed out.

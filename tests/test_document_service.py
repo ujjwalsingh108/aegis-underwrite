@@ -112,3 +112,29 @@ def test_scheduled_cleanup_purges_snapshots_even_if_storage_is_unconfigured(monk
         cleanup_expired_documents.local()
     store.delete_expired_case_snapshots.assert_awaited_once()
     store.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_vision_smoke_requires_correct_values_and_page_references(monkeypatch, missing):
+    from src.serving.vision_engine import vision_smoke_test
+
+    def candidate(value, evidence):
+        if missing:
+            return FinancialFigureCandidate(currency="INR", evidence=evidence)
+        return FinancialFigureCandidate(
+            value=value, currency="INR", page_number=1, evidence=evidence,
+        )
+
+    candidates = DocumentFinancialCandidates(
+        monthly_income=candidate(9500, "Monthly income: INR 9500"),
+        monthly_liabilities=candidate(3000, "Monthly liabilities: INR 3000"),
+        liquid_reserves=candidate(50000, "Liquid account balance: INR 50000"),
+    )
+    worker = MagicMock()
+    worker.extract_candidates.remote.return_value = candidates
+    monkeypatch.setattr("src.serving.vision_engine.VisionDocumentExtractor", lambda: worker)
+    if missing:
+        with pytest.raises(RuntimeError, match="monthly_income"):
+            vision_smoke_test()
+    else:
+        vision_smoke_test()

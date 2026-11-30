@@ -50,6 +50,7 @@ from src.engine.decision_store import (
 )
 from src.engine.orchestrator import (
     CaseAuthorizationError,
+    IndependentVerificationUnavailableError,
     PipelineOrchestrator,
     income_evidence_references,
 )
@@ -155,6 +156,11 @@ async def case_forbidden_handler(request: Request, exc: Exception) -> JSONRespon
     return JSONResponse(status_code=403, content={"detail": "Not authorized for this operation."})
 
 
+@app.exception_handler(IndependentVerificationUnavailableError)
+async def verification_unavailable_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
 def get_orchestrator(request: Request) -> PipelineOrchestrator:
     return request.app.state.orchestrator
 
@@ -221,7 +227,10 @@ async def readiness_check(store: DecisionRepository = Depends(get_store)) -> JSO
     except Exception:
         logger.exception("readiness_failed")
         return JSONResponse(status_code=503, content={"status": "unavailable"})
-    return JSONResponse(content={"status": "ready", "llm_review": settings.llm_review_enabled})
+    return JSONResponse(content={
+        "status": "ready", "llm_review": settings.llm_review_enabled,
+        "independent_verification": "unavailable",
+    })
 
 
 @app.get("/auth/me", response_model=AuthenticatedUser, tags=["auth"])
