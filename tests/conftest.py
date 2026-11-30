@@ -10,10 +10,9 @@ os.environ.update(
         "MASTER_API_KEY": "test-master-key-0000000000",
         "UNDERWRITER_API_KEY": "test-underwriter-key-000000",
         "AUDITOR_API_KEY": "test-auditor-key-0000000000",
-        "DECISION_STORE_PATH": ":memory:",
-        # Blank = SQLite, even if a developer's .env points at a real Postgres.
-        # Postgres tests use TEST_DATABASE_URL instead (tests/test_decision_store.py).
-        "DATABASE_URL": "",
+        # The ledger is PostgreSQL only. Tests use TEST_DATABASE_URL (a throwaway database; it is
+        # TRUNCATEd), never a developer's DATABASE_URL from .env. Without it, DB tests are skipped.
+        "DATABASE_URL": os.environ.get("TEST_DATABASE_URL", "").strip(),
         "LLM_REVIEW_ENABLED": "false",
         "RATE_LIMIT_PER_MINUTE": "1000",
     }
@@ -32,6 +31,31 @@ sys.modules["vllm.sampling_params"] = vllm_mock
 import pytest  # noqa: E402
 
 from src.common.schemas import ApplicantProfile, EntityType  # noqa: E402
+
+PG_URL = os.environ["DATABASE_URL"]
+LEDGER_TABLES = (
+    "application_cases, case_documents, case_protected_rejections, case_evaluations, "
+    "case_input_snapshots, decisions, document_extractions"
+)
+requires_db = pytest.mark.skipif(
+    not PG_URL,
+    reason="needs PostgreSQL: set TEST_DATABASE_URL to a throwaway Neon database "
+    "(e.g. the aegis_test database or a Neon branch), never the production database",
+)
+
+
+@pytest.fixture
+async def pg_store():
+    """An empty PostgreSQL ledger, opened and closed around each test."""
+    if not PG_URL:
+        pytest.skip(requires_db.kwargs["reason"])
+    from src.engine.decision_store import PostgresDecisionStore
+
+    store = PostgresDecisionStore(PG_URL, min_size=1, max_size=3)
+    await store.aopen()
+    await store.pool.execute(f"TRUNCATE {LEDGER_TABLES}")
+    yield store
+    await store.aclose()
 
 
 @pytest.fixture

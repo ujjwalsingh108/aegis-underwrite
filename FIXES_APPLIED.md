@@ -9,7 +9,7 @@ See `PRODUCTION_READINESS_REPORT.md` for the findings behind each change.
 |---|---|
 | `src/common/prompts.py` | Canonical ChatML prompt shared by training and serving |
 | `src/engine/verification.py` | Verified-metrics aggregation + income variance (moved from the parser) |
-| `src/engine/decision_store.py` | SQLite decision ledger (async facade, indexed, one transaction per decision) |
+| `src/engine/decision_store.py` | Decision ledger (since replaced: PostgreSQL on Neon only, via `DATABASE_URL`) |
 | `src/api/middleware.py` | Request ID, security headers, access log, rate limiter |
 | `src/ui/__init__.py` | Package marker |
 | `.env.example` | Every supported variable, documented |
@@ -92,4 +92,4 @@ curl -s -X POST localhost:8000/underwrite -H "X-API-Key: $UNDERWRITER_API_KEY" \
   "liquid_reserves":60000,"kyc_confidence_score":0.97,"document_tampering_score":0.02}'
 ```
 
-Required env vars: `MASTER_API_KEY`, `UNDERWRITER_API_KEY`, `AUDITOR_API_KEY` (strictly required in staging/production). Everything else has a safe default; see `.env.example`. On Modal, add any overrides (for example `ENVIRONMENT=production`, `DECISION_STORE_PATH`) to the `aegis-rbac-keys` secret.
+Required env vars: `MASTER_API_KEY`, `UNDERWRITER_API_KEY`, `AUDITOR_API_KEY` (strictly required in staging/production). Everything else has a safe default; see `.env.example`. On Modal, add any overrides (for example `ENVIRONMENT=production`) to the `aegis-rbac-keys` secret; `DATABASE_URL` goes in the `aegis-database` secret.

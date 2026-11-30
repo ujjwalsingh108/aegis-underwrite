@@ -3,7 +3,6 @@ API integration tests: auth/RBAC, validation, the end-to-end decision flow, the 
 document upload and error sanitisation.
 """
 
-import os
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
@@ -20,33 +19,20 @@ from src.common.schemas import (
     FinancialFigureCandidate,
     UnderwritingMemo,
 )
-from src.engine.decision_store import PostgresDecisionStore
+from tests.conftest import LEDGER_TABLES, PG_URL, requires_db
 
 ADMIN = {"X-API-Key": settings.master_api_key.get_secret_value()}
 UNDERWRITER = {"X-API-Key": settings.underwriter_api_key.get_secret_value()}
 AUDITOR = {"X-API-Key": settings.auditor_api_key.get_secret_value()}
 
 
-@pytest.fixture(params=[
-    "sqlite",
-    pytest.param("postgres", marks=pytest.mark.skipif(
-        not os.environ.get("TEST_DATABASE_URL"), reason="TEST_DATABASE_URL not set"
-    )),
-])
-def client(request, monkeypatch):
+@pytest.fixture
+def client():
+    if not PG_URL:
+        pytest.skip(requires_db.kwargs["reason"])
     underwriting_limiter.reset()
-    if request.param == "postgres":
-        monkeypatch.setattr(
-            "src.api.main.create_decision_store",
-            lambda: PostgresDecisionStore(os.environ["TEST_DATABASE_URL"], min_size=1, max_size=3),
-        )
     with TestClient(app) as c:
-        if request.param == "postgres":
-            c.portal.call(
-                app.state.store.pool.execute,
-                "TRUNCATE application_cases, case_documents, case_protected_rejections, case_evaluations, "
-                "case_input_snapshots, decisions, document_extractions",
-            )
+        c.portal.call(app.state.store.pool.execute, f"TRUNCATE {LEDGER_TABLES}")
         yield c
 
 

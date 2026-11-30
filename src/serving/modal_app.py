@@ -78,7 +78,7 @@ document_storage_secret = modal.Secret.from_name(
         modal.Secret.from_name("aegis-rbac-keys"),
         # Managed PostgreSQL for the decision ledger. Create it once with:
         #   modal secret create aegis-database DATABASE_URL='postgresql://...?sslmode=require'
-        # The container filesystem is ephemeral, so decisions must not live in local SQLite here.
+        # The decision ledger is PostgreSQL only (Neon); the gateway refuses to start without it.
         modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
         document_storage_secret,
     ],

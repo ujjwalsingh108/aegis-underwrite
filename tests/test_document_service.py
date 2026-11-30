@@ -13,7 +13,6 @@ from src.common.schemas import (
     SignedFinancialFigureCandidate,
     StoredDocumentExtraction,
 )
-from src.engine.decision_store import SQLiteDecisionStore
 from src.vision.document_service import (
     PDF_CONTENT_TYPE,
     DocumentPageLimitExceededError,
@@ -78,9 +77,8 @@ class _FakeStorage:
 
 
 @pytest.mark.asyncio
-async def test_retention_cleanup_removes_object_and_extraction_record():
-    store = SQLiteDecisionStore(":memory:")
-    await store.aopen()
+async def test_retention_cleanup_removes_object_and_extraction_record(pg_store):
+    store = pg_store
     now = datetime.now(timezone.utc)
     record = StoredDocumentExtraction(
         document_id=str(uuid.uuid4()),
@@ -98,7 +96,6 @@ async def test_retention_cleanup_removes_object_and_extraction_record():
     assert await purge_expired_documents(store, storage) == 1
     assert storage.deleted == [record.object_key]
     assert await store.get_document_extraction(record.document_id) is None
-    await store.aclose()
 
 
 def test_scheduled_cleanup_purges_snapshots_even_if_storage_is_unconfigured(monkeypatch):

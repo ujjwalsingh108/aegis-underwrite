@@ -24,7 +24,7 @@ data/cache/
 *.png
 *.jpg
 
-# Local decision ledger (SQLite)
+# Legacy local SQLite ledger files (no longer used)
 data/*.db
 data/*.db-*
 

@@ -78,18 +78,14 @@ class AppSettings(BaseSettings):
     database_url: SecretStr | None = Field(
         default=None,
         description=(
-            "PostgreSQL DSN, e.g. postgresql://user:pass@host:5432/db?sslmode=require. "
-            "When set, decisions are stored in Postgres; otherwise in SQLite at DECISION_STORE_PATH. "
-            "Required in production."
+            "PostgreSQL DSN (Neon in production), e.g. "
+            "postgresql://user:pass@host/db?sslmode=require. Required by the API gateway; "
+            "optional only for GPU/training containers, which never open the ledger."
         ),
     )
     db_pool_min_size: int = Field(default=1, ge=0, le=20, description="Connections kept open per container")
     db_pool_max_size: int = Field(default=5, ge=1, le=50, description="Max connections per container")
     db_command_timeout_seconds: float = Field(default=10.0, gt=0, description="Per-query timeout")
-    decision_store_path: str = Field(
-        default="data/decisions.db",
-        description="SQLite file for local development, used only when DATABASE_URL is unset",
-    )
 
     # LLM advisory review
     llm_review_enabled: bool = Field(
@@ -183,7 +179,7 @@ class AppSettings(BaseSettings):
                 raise ValueError("DATABASE_URL must start with postgresql:// or postgres://.")
         elif self.is_production:
             raise ValueError(
-                "DATABASE_URL is required in production: the SQLite ledger is not durable on Modal."
+                "DATABASE_URL is required in production: the decision ledger is PostgreSQL only."
             )
         if self.db_pool_min_size > self.db_pool_max_size:
             raise ValueError("DB_POOL_MIN_SIZE must not exceed DB_POOL_MAX_SIZE.")

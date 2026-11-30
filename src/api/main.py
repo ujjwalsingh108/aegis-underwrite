@@ -69,7 +69,7 @@ logger = get_logger("api")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    # Postgres when DATABASE_URL is set, SQLite otherwise. Fails fast if the database is unreachable.
+    # PostgreSQL (DATABASE_URL) is required. Fails fast if it is missing or unreachable.
     store = create_decision_store()
     await store.aopen()
     app.state.store = store

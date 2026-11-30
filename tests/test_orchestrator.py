@@ -8,16 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.common.schemas import DecisionRecord, UnderwriteRequest
-from src.engine.decision_store import SQLiteDecisionStore
 from src.engine.orchestrator import PipelineOrchestrator
 
 
 @pytest.fixture
-def store():
-    s = SQLiteDecisionStore(":memory:")
-    s.open()
-    yield s
-    s.close()
+async def store(pg_store):
+    yield pg_store
 
 
 async def test_orchestrator_document_flow_and_cleanup(store, underwrite_payload, blank_pdf_bytes):

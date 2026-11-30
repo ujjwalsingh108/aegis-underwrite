@@ -36,7 +36,7 @@ def test_production_accepts_strong_keys_and_disables_docs():
 
 def test_production_requires_database_url():
     with pytest.raises(ValidationError, match="DATABASE_URL is required in production"):
-        _settings(environment="production", **STRONG)
+        _settings(environment="production", database_url=None, **STRONG)
 
 
 def test_document_storage_requires_complete_neon_settings():
@@ -77,7 +77,7 @@ def test_database_url_scheme_checked_without_leaking_password():
     assert "secret-password" not in str(exc.value)
 
 
-def test_blank_database_url_means_sqlite():
+def test_blank_database_url_is_unset():
     assert _settings(database_url="  ", **STRONG).database_url is None
 
 

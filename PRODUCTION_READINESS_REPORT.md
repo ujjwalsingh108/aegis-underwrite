@@ -114,7 +114,7 @@ There were no `engine_v2` or `old_engine` folders. The duplication was copy-past
 | Explainability | `decision_rule` (stable IDs R1–R7, G1), `decision_reasons`, audit trail entries, `llm_advisory` block | `src/engine/pipeline.py`, `guardrails.py` |
 | Resilience | LLM call has a timeout; LLM failure never fails the request | `src/engine/orchestrator.py` |
 | vLLM compatibility | Structured-output kwargs resolved for any vLLM version (`StructuredOutputsParams` → `GuidedDecodingParams` → Pydantic-only) | `src/serving/vllm_engine.py` |
-| Non-blocking I/O | SQLite and PDF parsing run in worker threads | `decision_store.py`, `orchestrator.py` |
+| Non-blocking I/O | asyncpg pool for the ledger; PDF parsing runs in worker threads | `decision_store.py`, `orchestrator.py` |
 
 ## 6. Final verification (after)
 

@@ -64,7 +64,7 @@ To install the current folder containing __pyproject.toml__, pass __.__ (the dot
 
 - `Decoupling Code from Parameters:` Hardcoding values like model names (`"Qwen/Qwen2.5-7B-Instruct"`), file paths, or numeric thresholds directly into deep pipeline files makes maintenance brittle. If you decide to evaluate a different model or change a threshold, you only change it in one place.
 
-- `Environment Variable Injection:` Cloud and serverless platforms (like Modal, Docker, or Kubernetes) pass secrets and dynamic configurations via system environment variables. A proper config module reads these variables automatically.
+- `Environment Variable Injection:` Cloud and serverless platforms (like Modal or Kubernetes) pass secrets and dynamic configurations via system environment variables. A proper config module reads these variables automatically.
 
 - `Type Safety & Early Failure:` Using Pydantic for configuration guarantees that if an environment variable is malformed (e.g., passing `"abc"` for a numeric ratio threshold), the application will crash during startup with a descriptive error instead of failing hours into a long GPU workload.
 
@@ -93,23 +93,20 @@ copy .env.example .env                                   # then set the three AP
 All configuration lives in `src/common/config.py` and is documented in `.env.example`. In
 `staging`/`production` the app refuses to start with placeholder, short, or duplicate API keys.
 
-### Decision database (PostgreSQL)
+### Decision database (PostgreSQL on Neon)
 
-Decisions go to PostgreSQL whenever `DATABASE_URL` is set, and to a local SQLite file otherwise.
-`production` refuses to start without `DATABASE_URL`, because SQLite is not durable on Modal. The
-table and indexes are created on first start-up; no migration step is needed.
+PostgreSQL is the only ledger backend; there is no local fallback. The API gateway refuses to
+start without `DATABASE_URL`. Tables and indexes are created on first start-up under an advisory
+lock, so no migration step is needed.
 
 | Where | How |
 |---|---|
-| Local API using Neon | Put the Neon pooled connection string in `.env` as `DATABASE_URL`; the local API then uses the same remote database (no local database required). |
-| Modal | Create a managed Postgres reachable from the internet, then `modal secret create aegis-database DATABASE_URL='postgresql://USER:PASSWORD@HOST:5432/DB?sslmode=require'` and redeploy. `web_endpoint` reads it from that secret. |
-| Postgres integration tests | Set `TEST_DATABASE_URL` only to a throwaway Postgres database before running `pytest tests/test_decision_store.py`; tests truncate ledger rows. |
+| Modal | `modal secret create aegis-database DATABASE_URL='postgresql://USER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require'`, then redeploy. |
+| Local API | Put the same kind of Neon URL in `.env` (ideally a separate Neon database or branch for development). |
+| Tests | `TEST_DATABASE_URL='postgresql://...neon.tech/aegis_test?sslmode=require' pytest`. Tests **empty every ledger table**, so never point this at the production database. Without it, the 51 database tests are skipped. |
 
-Modal containers cannot reach a database running in Docker on your own machine, so production
-needs a hosted Postgres (Neon, Supabase, AWS RDS, Google Cloud SQL, ...). Each gateway container
-opens up to `DB_POOL_MAX_SIZE` (default 5) connections. If you expect many containers, use your
-provider's pooled connection string (PgBouncer); the store already disables prepared-statement
-caching so it works behind one.
+Each gateway container opens up to `DB_POOL_MAX_SIZE` (default 5) connections. Use Neon's pooled
+(`-pooler`) host on Modal; the store disables prepared-statement caching so it works behind it.
 
 ### Document extraction and private retention
 

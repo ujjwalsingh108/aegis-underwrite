@@ -1,16 +1,12 @@
 """
-Decision ledger backends. Every test runs against SQLite, and against PostgreSQL too when
-TEST_DATABASE_URL is set, e.g.
+PostgreSQL decision ledger. Runs against TEST_DATABASE_URL, e.g.
 
-    docker compose up -d
-    TEST_DATABASE_URL=postgresql://aegis:aegis_local_dev@localhost:5433/aegis pytest tests/test_decision_store.py
+    TEST_DATABASE_URL='postgresql://USER:PASSWORD@HOST/aegis_test?sslmode=require' pytest
 
-WARNING: point TEST_DATABASE_URL at a throwaway database. These tests truncate ledger tables.
+WARNING: point TEST_DATABASE_URL at a throwaway database. These tests empty every ledger table.
 """
 
 import asyncio
-import os
-import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -42,13 +38,10 @@ from src.engine.decision_store import (
     DocumentExtractionNotConfirmableError,
     DocumentExtractionNotFoundError,
     PostgresDecisionStore,
-    SQLiteDecisionStore,
     create_decision_store,
 )
+from tests.conftest import PG_URL, requires_db
 
-PG_URL = os.environ.get("TEST_DATABASE_URL", "").strip()
-BACKENDS = ["sqlite", pytest.param("postgres", marks=pytest.mark.skipif(
-    not PG_URL, reason="TEST_DATABASE_URL not set"))]
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
@@ -73,21 +66,9 @@ def _record(n: int, app_id: str = "APP-1", decision=UnderwritingDecision.APPROVE
     )
 
 
-@pytest.fixture(params=BACKENDS)
-async def store(request):
-    if request.param == "sqlite":
-        s = SQLiteDecisionStore(":memory:")
-        await s.aopen()
-    else:
-        s = PostgresDecisionStore(PG_URL, min_size=1, max_size=3)
-        await s.aopen()
-        await s.pool.execute(
-            "TRUNCATE application_cases, case_documents, case_protected_rejections, "
-            "case_evaluations, case_input_snapshots, "
-            "decisions, document_extractions"
-        )
-    yield s
-    await s.aclose()
+@pytest.fixture
+async def store(pg_store):
+    yield pg_store
 
 
 async def test_save_and_get_round_trip(store):
@@ -104,7 +85,7 @@ async def test_get_missing_returns_none(store):
 
 async def test_duplicate_decision_id_is_rejected(store):
     await store.save(_record(1))
-    with pytest.raises((sqlite3.IntegrityError, asyncpg.UniqueViolationError)):
+    with pytest.raises(asyncpg.UniqueViolationError):
         await store.save(_record(1))
 
 
@@ -423,7 +404,7 @@ async def test_case_finalization_is_atomic_when_decision_id_conflicts(store, und
     assert (await store.get_application_case(case.case_id)).state == ApplicationCaseState.EVALUATED
     decision = _record(777, app_id=case.applicant_id)
     await store.save(decision)
-    with pytest.raises((sqlite3.IntegrityError, asyncpg.UniqueViolationError)):
+    with pytest.raises(asyncpg.UniqueViolationError):
         await store.finalize_application_case(case.case_id, decision)
     assert (await store.get_application_case(case.case_id)).state == ApplicationCaseState.EVALUATED
     assert (await store.get_document_extraction(document.document_id)).status == (
@@ -475,7 +456,7 @@ async def test_concurrent_cases_cannot_link_the_same_document(store):
     assert sum(isinstance(result, ApplicationCaseEvidenceError) for result in results) == 1
 
 
-@pytest.mark.skipif(not PG_URL, reason="TEST_DATABASE_URL not set")
+@requires_db
 async def test_concurrent_cold_starts_create_schema_once():
     """Several Modal containers starting together must not race on CREATE TABLE."""
     stores = [PostgresDecisionStore(PG_URL, min_size=0, max_size=1) for _ in range(5)]
@@ -488,8 +469,12 @@ def _settings(**kwargs) -> AppSettings:
     return AppSettings(_env_file=None, **kwargs)  # type: ignore[call-arg]
 
 
-def test_factory_picks_backend_from_settings():
-    assert isinstance(create_decision_store(_settings(database_url=None)), SQLiteDecisionStore)
+def test_factory_requires_database_url():
+    with pytest.raises(RuntimeError, match="DATABASE_URL is not set"):
+        create_decision_store(_settings(database_url=None))
+
+
+def test_factory_builds_postgres_store_from_settings():
     pg = create_decision_store(
         _settings(database_url=SecretStr("postgresql://u:p@db.example.com/aegis"), db_pool_max_size=7)
     )
