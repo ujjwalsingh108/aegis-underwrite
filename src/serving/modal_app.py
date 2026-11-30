@@ -106,6 +106,10 @@ document_storage_secrets = _document_storage_secrets()
         modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
         *document_storage_secrets,
     ],
+    # Uploads wait for the vision worker (VISION_TIMEOUT_SECONDS, 540 s) and evaluation for the
+    # LLM (LLM_TIMEOUT_SECONDS, 300 s), including GPU cold starts. Modal's 300 s default killed
+    # cold-start uploads before the app's own timeout could return a clean 504.
+    timeout=900,
 )
 @asgi_app()
 def web_endpoint():
