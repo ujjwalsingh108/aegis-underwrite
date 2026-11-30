@@ -14,7 +14,7 @@ The whole backend is one Modal app (`aegis-underwrite`). There is no other serve
 |---|---|
 | FastAPI gateway (all endpoints below) | Modal web endpoint |
 | Text LLM advisory (Qwen2.5-1.5B + LoRA, vLLM) | Modal GPU container, scales to zero |
-| Vision extraction (Qwen2-VL-2B, vLLM) | Modal GPU container, scales to zero |
+| Vision extraction (Qwen2-VL-7B, vLLM) | Modal L40S GPU container, scales to zero |
 | Nightly retention cleanup (02:00 UTC) | Modal cron |
 | Cases, snapshots, evaluations, decisions | Neon PostgreSQL |
 | Uploaded PDF/PNG/JPEG originals | Private Neon Object Storage bucket |

@@ -102,8 +102,13 @@ class AppSettings(BaseSettings):
     # Agentic Models & Modalities
     base_model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"
     vision_model_name: str = Field(
-        default="Qwen/Qwen2-VL-2B-Instruct",
+        default="Qwen/Qwen2-VL-7B-Instruct",
         description="Vision-language model used to extract unverified financial figure candidates",
+    )
+    vision_gpu_type: str = Field(
+        default="L40S",
+        description="GPU for the vision worker. Qwen2-VL-7B needs ~16.5 GB for weights alone, so a "
+        "24 GB A10G leaves too little for multi-page image context; L40S has 48 GB.",
     )
     lora_output_dir: str = "/vol/lora_adapters"
 

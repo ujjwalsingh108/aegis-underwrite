@@ -51,10 +51,15 @@ def _structured_output_kwargs(schema: str) -> dict[str, Any]:
         return {"guided_decoding": guided_decoding_params(json=schema)}
 
 
+# Persist downloaded Hugging Face weights (~16 GB for Qwen2-VL-7B) across cold starts.
+hf_cache_volume = modal.Volume.from_name("aegis-hf-cache", create_if_missing=True)
+
+
 @app.cls(
     image=gpu_image,
-    gpu=settings.gpu_type,
+    gpu=settings.vision_gpu_type,
     secrets=[modal.Secret.from_name("underwriting_hf_token")],
+    volumes={"/root/.cache/huggingface": hf_cache_volume},
     timeout=900,
 )
 class VisionDocumentExtractor:
@@ -67,7 +72,7 @@ class VisionDocumentExtractor:
 
         logger.info(
             "initializing_vision_model",
-            extra={"gpu": settings.gpu_type, "model": settings.vision_model_name},
+            extra={"gpu": settings.vision_gpu_type, "model": settings.vision_model_name},
         )
         self.processor = AutoProcessor.from_pretrained(
             settings.vision_model_name, trust_remote_code=True
