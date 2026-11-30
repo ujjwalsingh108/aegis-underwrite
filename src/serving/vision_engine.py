@@ -11,6 +11,7 @@ from src.common.config import settings
 from src.common.logger import get_logger
 from src.common.schemas import DocumentFinancialCandidates
 from src.serving.modal_app import app, gpu_image
+from src.vision.candidate_parsing import decoding_schema, parse_candidates
 
 logger = get_logger("vision")
 
@@ -21,12 +22,17 @@ decisions, verify identity, assess fraud, or infer document tampering."""
 _EXTRACTION_PROMPT = """Extract financial figure candidates from the attached document pages.
 Return only amounts explicitly supported by the pages. Do not calculate totals, annualize or
 monthly-convert amounts, or assume a currency or period. Use null when a field is absent or
-ambiguous. For each non-null value, include its currency and period when visible, a short exact
-evidence quote, the 1-based page number within this upload, and an estimated confidence from 0 to 1.
-Confidence is a model estimate, not a calibrated probability.
+ambiguous. For every field, first write `evidence`: the exact text copied from the page that
+states the amount, including the amount itself (for example "Net Pay: INR 95,000"), or "" if the
+field is absent. Then write
+`value` as a plain number taken from that evidence (95000, not "95,000"), or null if evidence is "".
+For each non-null value also give its currency and period when visible, the 1-based page number
+within this upload, and an estimated confidence from 0 to 1. Confidence is a model estimate, not a
+calibrated probability.
 
 Fields:
-- monthly_income: explicitly stated monthly income
+- monthly_income: on a payslip, the NET pay / take-home amount for the period (never basic, gross,
+  HRA or other components); on a bank statement, one salary credit amount
 - monthly_liabilities: explicitly stated monthly debt or liabilities
 - liquid_reserves: explicitly stated cash, deposit, or liquid account balance
 - collateral_value: explicitly stated collateral or property value
@@ -51,10 +57,15 @@ def _structured_output_kwargs(schema: str) -> dict[str, Any]:
         return {"guided_decoding": guided_decoding_params(json=schema)}
 
 
+# Persist downloaded Hugging Face weights (~16 GB for Qwen2-VL-7B) across cold starts.
+hf_cache_volume = modal.Volume.from_name("aegis-hf-cache", create_if_missing=True)
+
+
 @app.cls(
     image=gpu_image,
-    gpu=settings.gpu_type,
+    gpu=settings.vision_gpu_type,
     secrets=[modal.Secret.from_name("underwriting_hf_token")],
+    volumes={"/root/.cache/huggingface": hf_cache_volume},
     timeout=900,
 )
 class VisionDocumentExtractor:
@@ -67,7 +78,7 @@ class VisionDocumentExtractor:
 
         logger.info(
             "initializing_vision_model",
-            extra={"gpu": settings.gpu_type, "model": settings.vision_model_name},
+            extra={"gpu": settings.vision_gpu_type, "model": settings.vision_model_name},
         )
         self.processor = AutoProcessor.from_pretrained(
             settings.vision_model_name, trust_remote_code=True
@@ -80,6 +91,9 @@ class VisionDocumentExtractor:
                 gpu_memory_utilization=0.88,
                 max_model_len=32768,
                 max_num_seqs=1,
+                # Skip torch.compile and CUDA-graph capture (~90 s of every cold start); with one
+                # sequence and ~500 output tokens, eager decoding costs only a few seconds.
+                enforce_eager=True,
                 limit_mm_per_prompt={"image": settings.max_document_pages},
                 mm_processor_kwargs={"max_pixels": 1280 * 28 * 28},
             )
@@ -109,9 +123,7 @@ class VisionDocumentExtractor:
             sampling_params = SamplingParams(
                 temperature=0.0,
                 max_tokens=1024,
-                **_structured_output_kwargs(
-                    json.dumps(DocumentFinancialCandidates.model_json_schema())
-                ),
+                **_structured_output_kwargs(json.dumps(decoding_schema())),
             )
             outputs = self.engine.generate(
                 {"prompt": prompt, "multi_modal_data": {"image": images}},
@@ -125,24 +137,16 @@ class VisionDocumentExtractor:
                 raise RuntimeError("Vision worker returned no extraction output.")
 
             try:
-                candidates = DocumentFinancialCandidates.model_validate_json(final_output)
-            except Exception as exc:
+                candidates, dropped = parse_candidates(final_output, page_count=len(images))
+            except ValueError as exc:
                 logger.warning(
-                    "document_vision_schema_validation_failed",
-                    extra={"error_type": type(exc).__name__},
+                    "document_vision_output_unparseable",
+                    extra={"reason": str(exc), "output_chars": len(final_output)},
                 )
                 raise ValueError("Vision extraction did not match the candidate schema.") from None
-            for field_name in (
-                "monthly_income",
-                "monthly_liabilities",
-                "liquid_reserves",
-                "collateral_value",
-                "annual_operating_income",
-                "annual_debt_service",
-            ):
-                page_number = getattr(candidates, field_name).page_number
-                if page_number is not None and page_number > len(images):
-                    raise ValueError("Vision extraction referenced a page outside the uploaded document.")
+            if dropped:
+                # Field names only: never log document content or extracted values.
+                logger.warning("document_vision_fields_dropped", extra={"fields": dropped})
             return candidates
         finally:
             for pil_image in images:
