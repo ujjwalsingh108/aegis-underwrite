@@ -23,6 +23,7 @@ from src.common.schemas import (
     DecisionRecord,
     DocumentExtractionStatus,
     DocumentFinancialCandidates,
+    DocumentScanStatus,
     FinancialFigureCandidate,
     IncomeOverride,
     LLMAdvisory,
@@ -137,6 +138,11 @@ def _document_record(*, expires_at: datetime | None = None) -> StoredDocumentExt
                 evidence="Monthly income: $9,500",
             )
         ),
+        sha256_checksum="0" * 64,
+        byte_size=1,
+        scan_status=DocumentScanStatus.CLEAN,
+        scanner_version="test-scanner-1",
+        scanned_at=now,
     )
 
 

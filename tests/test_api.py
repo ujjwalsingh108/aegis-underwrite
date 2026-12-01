@@ -3,6 +3,7 @@ API integration tests: auth/RBAC, validation, the end-to-end decision flow, the 
 document upload and error sanitisation.
 """
 
+import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -21,10 +22,13 @@ from src.api.middleware import underwriting_limiter
 from src.common.config import settings
 from src.common.schemas import (
     DocumentFinancialCandidates,
+    DocumentScanStatus,
     FinancialFigureCandidate,
+    StoredDocumentExtraction,
     UnderwritingMemo,
 )
 from src.engine.orchestrator import PipelineOrchestrator
+from src.vision.scanner import UnavailableMalwareScanner
 from tests.conftest import LEDGER_TABLES, PG_URL, requires_db
 
 _JWT_SECRET = settings.auth_jwt_secret.get_secret_value()
@@ -170,7 +174,10 @@ class _FakeDocumentStorage:
         self.objects: dict[str, bytes] = {}
 
     def document_object_key(self, document_id: str, filename: str) -> str:
-        return f"underwriting-documents/{document_id}/{filename}"
+        return f"verified/{document_id}/{filename}"
+
+    def quarantine_object_key(self, document_id: str, filename: str) -> str:
+        return f"quarantine/{document_id}/{filename}"
 
     def put_document(self, object_key: str, content_type: str, content: bytes) -> None:
         self.objects[object_key] = content
@@ -332,6 +339,212 @@ def test_storage_failure_does_not_leave_an_extraction_record(client, monkeypatch
     assert client.get(
         f"/documents/{storage.document_id}", headers=UNDERWRITER
     ).status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "content_type"),
+    [
+        (
+            "infected.png",
+            _png_bytes()
+            + b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+            "image/png",
+        ),
+        (
+            "active.pdf",
+            b"%PDF-1.4\n/JavaScript (alert) /OpenAction\n%%EOF",
+            "application/pdf",
+        ),
+    ],
+)
+def test_malicious_upload_is_rejected_before_render_or_vision(
+    client, monkeypatch, filename, content, content_type
+):
+    storage = _FakeDocumentStorage()
+    app.state.document_storage = storage
+    vision = AsyncMock(return_value=DocumentFinancialCandidates())
+    monkeypatch.setattr("src.api.main.extract_document_candidates", vision)
+
+    response = client.post(
+        "/documents/extract",
+        files={"file": (filename, content, content_type)},
+        headers=UNDERWRITER,
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "malware_detected"
+    vision.assert_not_awaited()
+    assert not any(key.startswith("quarantine/") for key in storage.objects)
+    scan_status = client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT scan_status FROM document_extractions ORDER BY extracted_at DESC LIMIT 1",
+    )
+    assert scan_status == "INFECTED"
+    audit_count = client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT COUNT(*) FROM security_audit_events "
+        "WHERE event_type = 'DOCUMENT_QUARANTINED_INFECTED'",
+    )
+    assert audit_count == 1
+
+
+def test_scanner_unavailable_fails_closed_before_vision(client, monkeypatch):
+    storage = _FakeDocumentStorage()
+    app.state.document_storage = storage
+    app.state.malware_scanner = UnavailableMalwareScanner()
+    vision = AsyncMock(return_value=DocumentFinancialCandidates())
+    monkeypatch.setattr("src.api.main.extract_document_candidates", vision)
+
+    response = client.post(
+        "/documents/extract",
+        files={"file": ("statement.png", _png_bytes(), "image/png")},
+        headers=UNDERWRITER,
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "malware_scanner_unavailable"
+    vision.assert_not_awaited()
+    record = client.portal.call(
+        app.state.store.pool.fetchrow,
+        "SELECT scan_status, quarantine_object_key FROM document_extractions "
+        "ORDER BY extracted_at DESC LIMIT 1",
+    )
+    assert record["scan_status"] == "SCAN_ERROR"
+    assert record["quarantine_object_key"].startswith("quarantine/")
+    assert any(key.startswith("quarantine/") for key in storage.objects)
+
+
+def test_scanner_exception_fails_closed_before_vision(client, monkeypatch):
+    class BrokenScanner:
+        def scan(self, content, *, filename, content_type):
+            raise RuntimeError("scanner internals must not reach logs or response")
+
+    storage = _FakeDocumentStorage()
+    app.state.document_storage = storage
+    app.state.malware_scanner = BrokenScanner()
+    vision = AsyncMock(return_value=DocumentFinancialCandidates())
+    monkeypatch.setattr("src.api.main.extract_document_candidates", vision)
+
+    response = client.post(
+        "/documents/extract",
+        files={"file": ("statement.png", _png_bytes(), "image/png")},
+        headers=UNDERWRITER,
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "malware_scanner_unavailable"
+    assert "scanner internals" not in response.text
+    vision.assert_not_awaited()
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT scan_status FROM document_extractions ORDER BY extracted_at DESC LIMIT 1",
+    ) == "SCAN_ERROR"
+
+
+def test_clean_upload_is_promoted_and_checksum_is_enforced(client, monkeypatch):
+    storage = _FakeDocumentStorage()
+    app.state.document_storage = storage
+    monkeypatch.setattr(
+        "src.api.main.extract_document_candidates",
+        AsyncMock(return_value=DocumentFinancialCandidates()),
+    )
+    case = client.post("/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER).json()
+    content = _png_bytes()
+    uploaded = client.post(
+        f"/cases/{case['case_id']}/documents",
+        files={"file": ("statement.png", content, "image/png")},
+        headers=UNDERWRITER,
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    doc_id = uploaded.json()["document_id"]
+    record = client.portal.call(app.state.store.get_document_extraction, doc_id)
+    assert record.scan_status == DocumentScanStatus.CLEAN
+    assert record.sha256_checksum == hashlib.sha256(content).hexdigest()
+    assert record.byte_size == len(content)
+    assert record.object_key.startswith("verified/")
+    assert record.quarantine_object_key is None
+    assert list(storage.objects) == [record.object_key]
+
+    downloaded = client.get(
+        f"/cases/{case['case_id']}/documents/{doc_id}/content", headers=UNDERWRITER
+    )
+    assert downloaded.status_code == 200
+    assert downloaded.content == content
+
+    storage.objects[record.object_key] = content + b"tampered"
+    tampered = client.get(
+        f"/cases/{case['case_id']}/documents/{doc_id}/content", headers=UNDERWRITER
+    )
+    assert tampered.status_code == 409
+    assert tampered.json()["detail"]["code"] == "document_integrity_mismatch"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT scan_status FROM document_extractions WHERE document_id = $1",
+        doc_id,
+    ) == "SCAN_ERROR"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT COUNT(*) FROM security_audit_events "
+        "WHERE event_type = 'DOCUMENT_INTEGRITY_MISMATCH' AND target_id = $1",
+        doc_id,
+    ) == 1
+
+
+def test_non_clean_documents_are_rejected_on_link_download_and_confirmation(
+    client, underwrite_payload
+):
+    storage = _FakeDocumentStorage()
+    app.state.document_storage = storage
+    case = client.post("/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER).json()
+    now = datetime.now(timezone.utc)
+    record = StoredDocumentExtraction(
+        document_id=str(uuid.uuid4()),
+        uploaded_by="underwriter-a",
+        filename="pending.pdf",
+        content_type="application/pdf",
+        object_key="verified/pending/pending.pdf",
+        extracted_at=now,
+        expires_at=now + timedelta(days=30),
+        candidates=DocumentFinancialCandidates(),
+        scan_status=DocumentScanStatus.PENDING,
+        quarantine_object_key="quarantine/pending/pending.pdf",
+    )
+    client.portal.call(app.state.store.save_document_extraction, record)
+
+    linked = client.post(
+        f"/cases/{case['case_id']}/documents/link",
+        json={"document_id": record.document_id},
+        headers=UNDERWRITER,
+    )
+    assert linked.status_code == 409
+    assert linked.json()["detail"]["code"] == "document_not_clean"
+
+    async def force_existing_link():
+        await app.state.store.pool.execute(
+            "INSERT INTO case_documents (case_id, document_id, linked_at) VALUES ($1, $2, $3)",
+            case["case_id"], record.document_id, now,
+        )
+        await app.state.store.pool.execute(
+            "UPDATE application_cases SET state = 'EVIDENCE_UPLOADED' WHERE case_id = $1",
+            case["case_id"],
+        )
+
+    client.portal.call(force_existing_link)
+    content = client.get(
+        f"/cases/{case['case_id']}/documents/{record.document_id}/content",
+        headers=UNDERWRITER,
+    )
+    assert content.status_code == 409
+    assert content.json()["detail"]["code"] == "document_not_clean"
+
+    confirmation = client.post(
+        f"/cases/{case['case_id']}/confirm",
+        json={
+            "currency": "INR",
+            "application": underwrite_payload,
+            "income_evidence": None,
+        },
+        headers=UNDERWRITER,
+    )
+    assert confirmation.status_code == 409
+    assert confirmation.json()["detail"]["code"] == "document_not_clean"
 
 
 def test_document_candidates_require_confirmation_before_underwriting(

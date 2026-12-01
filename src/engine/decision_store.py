@@ -34,6 +34,7 @@ from src.common.schemas import (
     DecisionPage,
     DecisionRecord,
     DocumentExtractionStatus,
+    DocumentScanStatus,
     IncomeOverride,
     StoredDocumentExtraction,
     UnderwriteRequest,
@@ -65,6 +66,7 @@ class DecisionRepository(Protocol):
     async def aclose(self) -> None: ...
     async def save(self, record: DecisionRecord) -> None: ...
     async def save_document_extraction(self, record: StoredDocumentExtraction) -> None: ...
+    async def update_document_extraction(self, record: StoredDocumentExtraction) -> None: ...
     async def delete_document_extraction(self, document_id: str) -> bool: ...
     async def get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None: ...
     async def save_confirmed_document_decision(
@@ -177,6 +179,10 @@ class DocumentExtractionNotConfirmableError(Exception):
     """The document is expired or has already been confirmed."""
 
 
+class DocumentNotCleanError(Exception):
+    """The document has not passed the malware scan gate."""
+
+
 class ApplicationCaseNotFoundError(Exception):
     """The application case does not exist."""
 
@@ -268,6 +274,8 @@ def _validate_case_document(
         or document.expires_at > document.extracted_at + timedelta(days=CASE_RETENTION_DAYS)
     ):
         raise ApplicationCaseEvidenceError("Document is expired, used, or exceeds 90-day retention.")
+    if document.scan_status != DocumentScanStatus.CLEAN:
+        raise DocumentNotCleanError(document.document_id)
 
 
 def create_decision_store(cfg: AppSettings | None = None) -> DecisionRepository:
@@ -394,7 +402,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0003_identity_rbac_maker_checker":
+        if version != "0004_document_security_quarantine":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -432,6 +440,13 @@ class PostgresDecisionStore:
             candidates=json.loads(row["candidates_json"]),
             status=row["status"],
             decision_id=row["decision_id"],
+            sha256_checksum=row["sha256_checksum"],
+            byte_size=row["byte_size"],
+            scan_status=row["scan_status"],
+            scanner_version=row["scanner_version"],
+            scan_threat_name=row["scan_threat_name"],
+            scanned_at=row["scanned_at"],
+            quarantine_object_key=row["quarantine_object_key"],
         )
 
     async def save_document_extraction(self, record: StoredDocumentExtraction) -> None:
@@ -439,8 +454,9 @@ class PostgresDecisionStore:
         await self.pool.execute(
             "INSERT INTO document_extractions "
             "(document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
-            "expires_at, candidates, status, decision_id) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)",
+            "expires_at, candidates, status, decision_id, sha256_checksum, byte_size, scan_status, "
+            "scanner_version, scan_threat_name, scanned_at, quarantine_object_key) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
             record.document_id,
             record.uploaded_by,
             record.filename,
@@ -451,7 +467,41 @@ class PostgresDecisionStore:
             record.candidates.model_dump_json(),
             record.status.value,
             record.decision_id,
+            record.sha256_checksum,
+            record.byte_size,
+            record.scan_status.value,
+            record.scanner_version,
+            record.scan_threat_name,
+            record.scanned_at,
+            record.quarantine_object_key,
         )
+
+    async def update_document_extraction(self, record: StoredDocumentExtraction) -> None:
+        result = await self.pool.execute(
+            "UPDATE document_extractions SET filename = $2, content_type = $3, object_key = $4, "
+            "extracted_at = $5, expires_at = $6, candidates = $7::jsonb, status = $8, "
+            "decision_id = $9, sha256_checksum = $10, byte_size = $11, scan_status = $12, "
+            "scanner_version = $13, scan_threat_name = $14, scanned_at = $15, "
+            "quarantine_object_key = $16 WHERE document_id = $1",
+            record.document_id,
+            record.filename,
+            record.content_type,
+            record.object_key,
+            record.extracted_at,
+            record.expires_at,
+            record.candidates.model_dump_json(),
+            record.status.value,
+            record.decision_id,
+            record.sha256_checksum,
+            record.byte_size,
+            record.scan_status.value,
+            record.scanner_version,
+            record.scan_threat_name,
+            record.scanned_at,
+            record.quarantine_object_key,
+        )
+        if not result.endswith(" 1"):
+            raise DocumentExtractionNotFoundError(record.document_id)
 
     async def delete_document_extraction(self, document_id: str) -> bool:
         result = await self.pool.execute(
@@ -462,7 +512,8 @@ class PostgresDecisionStore:
     async def get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None:
         row = await self.pool.fetchrow(
             "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
-            "expires_at, candidates::text AS candidates_json, status, decision_id "
+            "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
+            "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
             "FROM document_extractions WHERE document_id = $1",
             document_id,
         )
@@ -480,7 +531,7 @@ class PostgresDecisionStore:
             raise ValueError("Decision source document does not match the confirmed extraction.")
         async with self.pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
-                "SELECT uploaded_by, expires_at, status FROM document_extractions "
+                "SELECT uploaded_by, expires_at, status, scan_status FROM document_extractions "
                 "WHERE document_id = $1 FOR UPDATE",
                 document_id,
             )
@@ -493,6 +544,8 @@ class PostgresDecisionStore:
                 or row["expires_at"] <= datetime.now(timezone.utc)
             ):
                 raise DocumentExtractionNotConfirmableError(document_id)
+            if row["scan_status"] != DocumentScanStatus.CLEAN.value:
+                raise DocumentNotCleanError(document_id)
             if await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM case_documents WHERE document_id = $1)", document_id
             ):
@@ -522,7 +575,8 @@ class PostgresDecisionStore:
     ) -> list[StoredDocumentExtraction]:
         rows = await self.pool.fetch(
             "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
-            "expires_at, candidates::text AS candidates_json, status, decision_id "
+            "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
+            "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
             "FROM document_extractions WHERE expires_at <= $1",
             now,
         )
@@ -580,12 +634,17 @@ class PostgresDecisionStore:
         self, conn: "asyncpg.Connection", case_id: str, now: datetime, *, allow_empty: bool = False
     ) -> list[str]:
         rows = await conn.fetch(
-            "SELECT d.document_id, d.expires_at, d.status FROM case_documents c "
+            "SELECT d.document_id, d.expires_at, d.status, d.scan_status FROM case_documents c "
             "JOIN document_extractions d ON d.document_id = c.document_id "
             "WHERE c.case_id = $1 ORDER BY d.document_id FOR UPDATE OF d",
             case_id,
         )
         now = max(now, datetime.now(timezone.utc))
+        if any(row["scan_status"] != DocumentScanStatus.CLEAN.value for row in rows):
+            raise DocumentNotCleanError(next(
+                row["document_id"] for row in rows
+                if row["scan_status"] != DocumentScanStatus.CLEAN.value
+            ))
         if (not rows and not allow_empty) or any(
             row["expires_at"] <= now
             or row["status"] != DocumentExtractionStatus.PENDING_CONFIRMATION.value
@@ -620,7 +679,8 @@ class PostgresDecisionStore:
             case = await self._lock_case(conn, case_id)
             row = await conn.fetchrow(
                 "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
-                "expires_at, candidates::text AS candidates_json, status, decision_id "
+                "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
+                "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
                 "FROM document_extractions WHERE document_id = $1 FOR UPDATE",
                 document_id,
             )
@@ -668,7 +728,8 @@ class PostgresDecisionStore:
         rows = await self.pool.fetch(
             "SELECT d.document_id, d.uploaded_by, d.filename, d.content_type, d.object_key, "
             "d.extracted_at, d.expires_at, d.candidates::text AS candidates_json, d.status, "
-            "d.decision_id, c.linked_at FROM case_documents c "
+            "d.decision_id, d.sha256_checksum, d.byte_size, d.scan_status, d.scanner_version, "
+            "d.scan_threat_name, d.scanned_at, d.quarantine_object_key, c.linked_at FROM case_documents c "
             "JOIN document_extractions d ON d.document_id = c.document_id "
             "WHERE c.case_id = $1 AND d.expires_at > $2 ORDER BY d.document_id",
             case_id, datetime.now(timezone.utc),

@@ -257,6 +257,13 @@ class DocumentExtractionStatus(str, Enum):
     CONFIRMED = "CONFIRMED"
 
 
+class DocumentScanStatus(str, Enum):
+    PENDING = "PENDING"
+    CLEAN = "CLEAN"
+    INFECTED = "INFECTED"
+    SCAN_ERROR = "SCAN_ERROR"
+
+
 class StoredDocumentExtraction(BaseModel):
     """Private storage metadata for a pending or confirmed document extraction."""
 
@@ -270,6 +277,13 @@ class StoredDocumentExtraction(BaseModel):
     candidates: DocumentFinancialCandidates
     status: DocumentExtractionStatus = DocumentExtractionStatus.PENDING_CONFIRMATION
     decision_id: str | None = None
+    sha256_checksum: str | None = None
+    byte_size: int | None = Field(default=None, ge=0)
+    scan_status: DocumentScanStatus = DocumentScanStatus.PENDING
+    scanner_version: str | None = None
+    scan_threat_name: str | None = None
+    scanned_at: AwareDatetime | None = None
+    quarantine_object_key: str | None = None
 
 
 class DocumentExtractionResponse(BaseModel):

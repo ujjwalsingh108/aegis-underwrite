@@ -44,7 +44,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
 
         command.downgrade(Config("alembic.ini"), revision)
 
-    schema_connection = await asyncpg.connect(PG_URL)
+    schema_connection = await asyncpg.connect(PG_URL, statement_cache_size=0)
     decision_id = f"migration-{uuid.uuid4().hex}"
     case_id = f"migration-{uuid.uuid4().hex}"
     try:
@@ -54,7 +54,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             schema,
             "SELECT version_num FROM alembic_version"
         )
-        assert version == "0003_identity_rbac_maker_checker"
+        assert version == "0004_document_security_quarantine"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -104,7 +104,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             schema_connection,
             schema,
             "SELECT version_num FROM alembic_version"
-        ) == "0003_identity_rbac_maker_checker"
+        ) == "0004_document_security_quarantine"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -150,7 +150,7 @@ async def test_upgrade_existing_seven_table_schema_preserves_rows():
 
         command.upgrade(Config("alembic.ini"), revision)
 
-    schema_connection = await asyncpg.connect(PG_URL)
+    schema_connection = await asyncpg.connect(PG_URL, statement_cache_size=0)
     decision_id = f"legacy-{uuid.uuid4().hex}"
     case_id = f"legacy-{uuid.uuid4().hex}"
     try:
@@ -185,7 +185,7 @@ async def test_upgrade_existing_seven_table_schema_preserves_rows():
             schema_connection,
             schema,
             "SELECT version_num FROM alembic_version"
-        ) == "0003_identity_rbac_maker_checker"
+        ) == "0004_document_security_quarantine"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -201,6 +201,97 @@ async def test_upgrade_existing_seven_table_schema_preserves_rows():
             schema,
             "SELECT COUNT(*) FROM verification_requests"
         ) == 0
+    finally:
+        if previous_schema is None:
+            os.environ.pop("ALEMBIC_SCHEMA", None)
+        else:
+            os.environ["ALEMBIC_SCHEMA"] = previous_schema
+        await schema_connection.close()
+        cleanup = await asyncpg.connect(PG_URL)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+@requires_db
+async def test_document_security_migration_upgrade_downgrade_and_reupgrade():
+    schema = f"aegis_document_security_{uuid.uuid4().hex}"
+    connection = await asyncpg.connect(PG_URL)
+    await connection.execute(f'CREATE SCHEMA "{schema}"')
+    await connection.close()
+
+    previous_schema = os.environ.get("ALEMBIC_SCHEMA")
+    os.environ["ALEMBIC_SCHEMA"] = schema
+
+    def run_upgrade(revision: str) -> None:
+        from alembic.config import Config
+
+        from alembic import command
+
+        command.upgrade(Config("alembic.ini"), revision)
+
+    def run_downgrade(revision: str) -> None:
+        from alembic.config import Config
+
+        from alembic import command
+
+        command.downgrade(Config("alembic.ini"), revision)
+
+    schema_connection = await asyncpg.connect(PG_URL, statement_cache_size=0)
+    document_id = str(uuid.uuid4())
+    try:
+        await asyncio.to_thread(run_upgrade, "0003_identity_rbac_maker_checker")
+        await _schema_execute(
+            schema_connection,
+            schema,
+            """
+            INSERT INTO document_extractions
+                (document_id, uploaded_by, filename, content_type, object_key, extracted_at,
+                 expires_at, candidates, status)
+            VALUES ($1, 'user-1', 'statement.pdf', 'application/pdf', 'legacy/key',
+                    now(), now() + interval '1 day', '{}'::jsonb, 'PENDING_CONFIRMATION')
+            """,
+            document_id,
+        )
+        await asyncio.to_thread(run_upgrade, "head")
+        assert await _schema_fetchval(
+            schema_connection, schema, "SELECT version_num FROM alembic_version"
+        ) == "0004_document_security_quarantine"
+        assert await _schema_fetchval(
+            schema_connection,
+            schema,
+            "SELECT scan_status FROM document_extractions WHERE document_id = $1",
+            document_id,
+        ) == "PENDING"
+        assert await _schema_fetchval(
+            schema_connection,
+            schema,
+            "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = $1 "
+            "AND indexname = 'ix_document_extractions_scan_expiry'",
+            schema,
+        ) == 1
+
+        await asyncio.to_thread(run_downgrade, "0003_identity_rbac_maker_checker")
+        assert await _schema_fetchval(
+            schema_connection,
+            schema,
+            "SELECT COUNT(*) FROM information_schema.columns "
+            "WHERE table_schema = $1 AND table_name = 'document_extractions' "
+            "AND column_name = 'scan_status'",
+            schema,
+        ) == 0
+        assert await _schema_fetchval(
+            schema_connection,
+            schema,
+            "SELECT COUNT(*) FROM document_extractions WHERE document_id = $1",
+            document_id,
+        ) == 1
+
+        await asyncio.to_thread(run_upgrade, "head")
+        assert await _schema_fetchval(
+            schema_connection, schema, "SELECT version_num FROM alembic_version"
+        ) == "0004_document_security_quarantine"
     finally:
         if previous_schema is None:
             os.environ.pop("ALEMBIC_SCHEMA", None)
@@ -238,7 +329,7 @@ async def test_identity_maker_checker_constraints_and_append_only_audit():
 
         command.downgrade(Config("alembic.ini"), revision)
 
-    schema_connection = await asyncpg.connect(PG_URL)
+    schema_connection = await asyncpg.connect(PG_URL, statement_cache_size=0)
     maker_id = f"maker-{uuid.uuid4().hex}"
     checker_id = f"checker-{uuid.uuid4().hex}"
     case_id = f"case-{uuid.uuid4().hex}"
@@ -324,7 +415,7 @@ async def test_identity_maker_checker_constraints_and_append_only_audit():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0003_identity_rbac_maker_checker"
+        ) == "0004_document_security_quarantine"
     finally:
         if previous_schema is None:
             os.environ.pop("ALEMBIC_SCHEMA", None)

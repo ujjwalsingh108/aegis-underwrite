@@ -61,6 +61,16 @@ def do_run_migrations(connection) -> None:
     with context.begin_transaction():
         if schema:
             connection.exec_driver_sql(f'SET LOCAL search_path TO "{schema}"')
+            version_table = f'"{schema}".alembic_version'
+        else:
+            version_table = "alembic_version"
+        connection.exec_driver_sql(
+            f"CREATE TABLE IF NOT EXISTS {version_table} "
+            "(version_num VARCHAR(64) NOT NULL PRIMARY KEY)"
+        )
+        connection.exec_driver_sql(
+            f"ALTER TABLE {version_table} ALTER COLUMN version_num TYPE VARCHAR(64)"
+        )
         context.run_migrations()
 
 
@@ -68,6 +78,10 @@ async def run_async_migrations() -> None:
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
+        connect_args={
+            "prepared_statement_cache_size": 0,
+            "statement_cache_size": 0,
+        },
         poolclass=pool.NullPool,
     )
     async with connectable.connect() as connection:

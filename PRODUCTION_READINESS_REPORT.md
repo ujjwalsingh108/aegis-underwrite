@@ -42,6 +42,24 @@ Evaluation and finalization remain unconditionally blocked with HTTP 503 after a
 and evidence preconditions. No external IdP/JWKS endpoint or verification provider is configured;
 the first ADMIN must be provisioned through a controlled out-of-band database operation.
 
+### Phase 3 implementation update
+
+Document uploads now enter a private `quarantine/` object prefix and a `PENDING` database scan
+state before scanning, rendering, or Vision. Development/test use the built-in EICAR, active-PDF,
+and file-type heuristic; staging/production use configured ClamAV TCP INSTREAM and return 503
+when it is absent or unavailable. Only a `CLEAN` result is promoted to `verified/`. Infected
+uploads are rejected, audited, and purged from quarantine where possible. Download, linking, and
+confirmation enforce clean scan state; download and confirmation verify SHA-256 integrity.
+S3 writes request AES256 server-side encryption, object keys reject traversal, and retention
+cleanup handles verified and quarantine objects. Central JSON logging redacts configured secrets,
+bearer/S3 credentials, and PAN/Aadhaar-like values; vLLM schema-failure logs no longer contain
+generated output.
+
+Migration `0004_document_security_quarantine` adds checksums, byte sizes, scan state and scanner
+metadata, and is the current schema head. No production ClamAV endpoint or deployed storage
+integration has been verified; the development heuristic is not a substitute for production AV.
+Evaluation/finalization remain blocked with HTTP 503.
+
 ## 1. Executive Summary
 
 ### What exists
@@ -95,19 +113,20 @@ the first ADMIN must be provisioned through a controlled out-of-band database op
 | Earlier baseline: `python -m pytest -q` with `.env` | 128 passed, 1 failed | Historical test-isolation failure, superseded by the passing Phase 1 run below. |
 | Phase 1: `python -m pytest -q` with configured `.env` PostgreSQL | **164 passed, 0 failed, 0 errors, 0 skipped** | Includes unit/API-negative tests, PostgreSQL persistence, clean/legacy migration, downgrade/re-upgrade, and isolated-storage coverage. No Docker was used. |
 | Phase 2: `python -m pytest -q` with configured `.env` PostgreSQL | **189 passed, 0 failed, 0 errors, 0 skipped** (377.46 s) | Includes Phase 2 JWT/OIDC, RBAC, MFA, maker-checker and PostgreSQL migration/persistence coverage. No Docker was used. |
-| `python -m ruff check src tests` | **Passed** | Final Phase 2 repository lint command. |
-| `python -m mypy src` | **Passed** | 36 source files; mypy notes that untyped function bodies are not checked by default. |
-| Alembic database revision and test-row cleanup | **`0003_identity_rbac_maker_checker`; 0 rows in all 14 ledger/identity tables** | Verified directly against the configured `.env` PostgreSQL database after the full suite. |
+| Phase 3: `python -m pytest -q` with configured `.env` PostgreSQL | **204 passed, 0 failed, 0 errors, 0 skipped** (571.16 s) | Includes scanner/quarantine, API/storage integrity, log-redaction, and migration upgrade/downgrade/re-upgrade coverage. |
+| `python -m ruff check src tests` | **Passed** | Final Phase 3 repository lint command. |
+| `python -m mypy src` | **Passed** | 37 source files; mypy notes that untyped function bodies are not checked by default. |
+| Alembic database revision and test-row cleanup | **Passed** | Database at `0004_document_security_quarantine`; all 14 ledger/identity/document tables have 0 rows after tests. |
 | Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
 | Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
 | Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
 
-The historical Phase 1 run used the configured `.env` `DATABASE_URL` after explicit
-authorization. Phase 2 test fixtures truncate case, document, decision, verification, identity,
-revocation, maker-checker, and audit tables and clear them after each fixture. The current
-database is at `0003_identity_rbac_maker_checker`; all 14 ledger/identity tables have zero rows
-after the full Phase 2 suite. Never use these fixtures on a database without explicit authorization. No
-connection string or other secret is included here.
+The historical Phase 1 run and final Phase 3 run used the configured `.env` PostgreSQL database
+after explicit authorization. Phase 3 fixtures truncate case, document, decision, verification,
+identity, revocation, maker-checker, and audit tables and clear them after each fixture. Post-run
+verification confirmed Alembic head `0004_document_security_quarantine` and zero rows in all 14
+ledger/identity/document tables. Never use these fixtures on a database without explicit
+authorization. No connection string or other secret is included here.
 
 ## 2. Scope and Assessment Methodology
 
@@ -261,7 +280,7 @@ flowchart TB
 
 | Component | Source | Current implementation and limitations |
 |---|---|---|
-| Configuration | `src/common/config.py`, `.env.example` | Pydantic settings; database, storage, model, key, CORS, upload, retention and policy settings. Production requires PostgreSQL and sufficiently long distinct API keys and rejects wildcard CORS. Does not validate that configured services work. |
+| Configuration | `src/common/config.py`, `.env.example` | Pydantic settings for database, storage, model, JWT, CORS, upload, retention, policy, and optional ClamAV host/port/timeout. Production requests fail closed if ClamAV is unconfigured or unavailable. |
 | Authentication | `src/api/auth.py` | Validates required JWT signature/claims, OIDC JWKS or local/test HS256, user active status, email binding, MFA claims/freshness, and JTI revocation. External IdP/JWKS configuration is not installed here. |
 | Authorization | `src/api/main.py` | Roles come from the individual `users` record; underwriters/senior underwriters are case-owner scoped, auditors are read-only, and ADMIN access is individually attributed. |
 | Request hardening | `src/api/middleware.py` | Request IDs, token-free JSON request logs, security headers, and in-process sliding-window rate limiting keyed by individual `user_id`. The limiter is per container, not a global cap. |
@@ -269,14 +288,16 @@ flowchart TB
 | Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; does not parse source files or verify that asserted values are printed in them. |
 | Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall. Uses request-provided metrics; no independently verified KYC/fraud/sanctions facts currently reach it through the blocked case endpoint. |
 | Advisory guardrail | `src/engine/guardrails.py` | Treats deterministic rules as binding; an LLM can only escalate an otherwise positive outcome to manual review. Not called by the case path because evaluation stops at the verification gate. |
-| Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL returns candidate amounts, currency/period, page number, evidence and uncalibrated confidence. Candidates are explicitly unverified. The deployed synthetic result check failed in the observed invocation. |
+| Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL receives pages only after successful scan and promotion to `verified/`; it returns unverified candidate amounts, currency/period, page number, evidence and uncalibrated confidence. The deployed synthetic result check failed in the observed invocation. |
 | PDF parsing | `src/vision/parser.py` | Utility can extract PDF text and tables. Active case upload uses page rendering and Vision instead. Legacy `process_application()` logs table count and sends PDF text to the advisory, but direct API routes are HTTP 410; no structured PDF table persistence path exists. |
-| Object storage | `src/vision/document_service.py` | Private S3-compatible Neon object operations, if all configuration is present. No deployed connectivity or access-policy test was run. |
-| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup checks Alembic head `0003_identity_rbac_maker_checker`; schema mutation is a deployment migration step. |
+| Malware scanning | `src/vision/scanner.py`, `src/vision/document_service.py` | Built-in heuristic scanning in development/test; ClamAV TCP INSTREAM when configured. Uploads remain quarantined and are not parsed on infected, error, or unavailable outcomes. No production ClamAV host is configured or verified. |
+| Object storage | `src/vision/document_service.py` | Private S3-compatible storage, `quarantine/` then `verified/`, AES256 SSE request, path-safe keys, checksum-gated reads, and cleanup of either prefix. No deployed connectivity or access-policy test was run. |
+| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup checks Alembic head `0004_document_security_quarantine`; schema mutation is a deployment migration step. |
+| Logging | `src/common/logger.py`, `src/serving/vllm_engine.py` | Structured redaction of sensitive fields, Bearer/S3 query credentials, Indian PAN/Aadhaar-like identifiers; vLLM schema failures log metadata only, not generated output. |
 | Final decision ledger and security audit | `decisions`, `security_audit_events` | Decisions remain JSONB records; security events are transactionally appended and DB triggers reject update/delete. Final records are not included in the 90-day snapshot cleanup. |
 | Frontend | `src/ui/dashboard.py` | No functioning case frontend. `FRONTEND_INTEGRATION_PROMPT.md` documents the current API contract, but is not executable product UI. |
 | Audio | schemas only | `synthetic_voice_probability` exists as an optional input field. No audio upload, transcription, speaker attribution, persisted transcript, or voice verification flow exists. |
-| Tests | `tests/` | Unit/API/JWT/MFA/maker-checker tests and PostgreSQL migration/persistence tests. Fixtures truncate ledger, identity, and audit tables; the configured DB is used only under explicit authorization. No live Modal end-to-end test was run in this assessment. |
+| Tests | `tests/` | Unit/API/JWT/MFA/maker-checker/scanner/redaction tests and PostgreSQL migration/persistence tests. Fixtures truncate ledger, identity, document and audit tables; the configured DB is used only under explicit authorization. No live Modal end-to-end test was run in this assessment. |
 
 ## 6. Actual End-to-End Workflow
 
@@ -395,30 +416,36 @@ evaluation does not advance the case to `EVALUATED`.
 | PostgreSQL table | Content and relation | Retention / notes |
 |---|---|---|
 | `application_cases` | Case identity, applicant ID, creator, state, active snapshot ID, final decision ID. | No general case deletion/retention procedure is defined. |
-| `document_extractions` | Upload identity, filename/content type, object key, extracted/expiry timestamps, Vision candidates, status, optional decision ID. | Maximum configured retention is 90 days. Candidate JSON is stored in this row. |
+| `document_extractions` | Upload identity, filename/content type, verified object key, quarantine key, SHA-256, byte size, scan status/version/threat/time, extracted/expiry timestamps, Vision candidates, lifecycle status and optional decision ID. | Migration `0004_document_security_quarantine`; unscanned legacy rows default to `PENDING` and cannot be linked/read/confirmed. Maximum configured retention is 90 days. |
 | `case_documents` | Case/document association and link time. One document can be linked only once due the unique `document_id`. | Cascades when case/document is deleted. |
 | `case_input_snapshots` | Confirmed application, typed income evidence/result, override, document IDs and reviewer identity in JSONB. | Expires exactly 90 days after confirmation. |
 | `case_evaluations` | Evaluation JSON and evaluation ID keyed by snapshot ID. | Cascades with the snapshot. |
 | `case_protected_rejections` | Case IDs that cannot be reopened after a fraud rejection. | Case-level protected marker; cascades with case deletion. |
 | `decisions` | Final `DecisionRecord` JSONB plus indexed application, decision, actor and timestamp columns. | Not removed by snapshot/document retention job; therefore decision content is retained indefinitely by application logic. |
 
-`AuditTrailEntry` objects are embedded within a JSON decision memo/evaluation; there is no
-separate durable audit-events table, event broker, or tamper-evident external ledger in the
-repository. Logs supplement but do not replace durable audit records.
+Evaluation `AuditTrailEntry` objects are embedded within decision memo/evaluation JSON. The
+separate `security_audit_events` table records security/admin events and rejects row updates and
+deletes with a database trigger. No event broker or tamper-evident external ledger is configured.
+Logs supplement but do not replace durable audit records.
 
 ### 7.2 Database transactions and consistency
 
-- Startup opens an asyncpg pool and serializes the set of `CREATE TABLE/INDEX IF NOT EXISTS`
-  statements with `pg_advisory_xact_lock`.
+- Startup opens an asyncpg pool and verifies Alembic head `0004_document_security_quarantine`;
+  schema changes are applied separately and no startup DDL runs.
 - Linking, confirmation, evaluation persistence, reopening, finalization, and cleanup operations
   use PostgreSQL transactions and row locks for relevant case/document rows.
+- Document bytes are first written to `quarantine/` and metadata is inserted as `PENDING`. Scanner
+  status and checksum metadata are persisted before clean bytes are promoted to `verified/`.
+  Object-store and database operations are compensated on ordinary failures; reconciliation of
+  orphaned objects after process termination remains an operational task.
 - Finalization inserts the final decision and updates document status and case state in the same
   transaction. The store checks the expected evaluation ID and active snapshot.
 - Decision IDs and case IDs have primary/unique constraints. HTTP idempotency keys are not
   implemented; retries after timeouts can repeat expensive processing, and clients cannot supply
   a stable operation key.
-- No versioned migration history, schema rollback procedure, outbox, reconciliation process, or
-  external immutable audit copy is present.
+- Alembic migrations `0001`-`0004` provide versioned schema history and tested downgrade/re-upgrade
+  for document security. No outbox, orphan-object reconciliation process, or external immutable
+  audit copy is present.
 
 ### 7.3 Data not persisted or not verified
 
@@ -437,7 +464,8 @@ repository. Logs supplement but do not replace durable audit records.
 
 `DOCUMENT_RETENTION_DAYS` is constrained to 1-90 days. Document extraction metadata is bounded
 to at most 90 days from extraction. A confirmed snapshot is set to exactly 90 days. The scheduled
-function deletes snapshots before deleting expired document objects/metadata. An absent storage
+function deletes snapshots before deleting expired verified and leftover quarantine objects and
+their metadata. An absent storage
 configuration therefore does not prevent snapshot deletion, but it does fail the cleanup
 function. The deployed schedule, actual deletion, backup expiry, and object-store lifecycle policy
 were not verified. Indefinite decision-record retention is a code behavior, not a confirmed legal
@@ -509,8 +537,15 @@ function timeouts. No general retry/circuit-breaker framework is present.
   Authorization headers or token values.
 - CORS is configured from `ALLOWED_ORIGINS`; middleware adds request IDs and security headers,
   including `Cache-Control: no-store`.
-- Uploads have configured size/page limits, magic-byte type selection, content parsing, image
-  dimension limit, filename sanitization, and private object-storage key generation.
+- Uploads have byte/magic/extension checks and a quarantine-first scanner gate. Development/test
+  use built-in EICAR, active-PDF and file-type heuristics; production must use configured ClamAV.
+  Only clean objects reach parsing/Vision and are promoted to `verified/`.
+- Object keys reject traversal, S3 writes request AES256 server-side encryption, and checksums are
+  checked on downloads and confirmation. Unclean files cannot be linked or confirmed; checksum
+  mismatches are audited and mark the document scan state as failed.
+- Central JSON logging redacts configured sensitive keys, Bearer and S3 signed credentials,
+  PAN/Aadhaar-like identifiers; vLLM schema-failure logging omits generated output and exception
+  text.
 - Storage credentials use `SecretStr` in local configuration and Modal secrets in deployment
   configuration. This report does not disclose credential values.
 - FastAPI validation errors hide environment inputs; generic unhandled errors return sanitized
@@ -529,13 +564,13 @@ function timeouts. No general retry/circuit-breaker framework is present.
   MFA enrollment flow, or browser/BFF integration has been exercised.
 - Policy-exception requests can be recorded/reviewed but cannot affect evaluation or finalization
   while the unconditional verification gate remains active.
-- No malware scanning, explicit quarantine, content-disarm-and-reconstruction, or provider
-  check of document authenticity is in the upload flow.
+- No production ClamAV endpoint is configured/verified. Built-in heuristics are not full
+  antivirus, and content-disarm/reconstruction or provider checks of document authenticity are
+  not implemented.
 - Retained source records and snapshots have configured expiry, but no verified deployed
   deletion, backup purge, legal hold, export, or subject-erasure workflow is present.
-- The LLM worker logs a truncated raw generated output on schema validation failure. Generated
-  output can contain application data; log minimization/redaction and access/retention controls
-  need explicit verification.
+- Log redaction and vLLM output minimization are implemented and unit-tested, but deployed log
+  sink behavior, access controls, retention and incident procedures remain unverified.
 - API rate limits are per process/container and per individual, not global. Modal scaling can
   multiply the effective limit.
 - No independent security assessment, threat model sign-off, dependency/SBOM policy, disaster
@@ -600,7 +635,7 @@ Statuses below use only the categories requested by the architecture-discovery p
 
 | Feature | Current status | Evidence | Business impact | Target architecture | Priority | Dependencies | Acceptance criteria |
 |---|---|---|---|---|---|---|---|
-| PostgreSQL repository/schema | Implemented; migration and PostgreSQL tests pass | `decision_store.py`, Alembic `0001`-`0003`; test suite runs against the explicitly authorized configured database | Does not establish managed availability, backup, restore, or production operational readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
+| PostgreSQL repository/schema | Implemented; migration and PostgreSQL tests pass | `decision_store.py`, Alembic `0001`-`0004`; test suite runs against the explicitly authorized configured database | Does not establish managed availability, backup, restore, or production operational readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
 | Durable final decision ledger | Implemented but decision path remains blocked | Transactional `finalize_application_case()`, `decisions`, and append-only `security_audit_events` | Final decisions are not yet produced through active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Verification gate, evaluator, reviewer UI | Idempotent finalized decision; transaction rollback and replay tests. |
 | Independent KYC | Not implemented | No adapter or result model; caller score only | No independent identity verification. | Provider adapter with normalized, expiring, auditable results. | P0 | Provider/legal selection, data agreements | Cannot evaluate on caller-only status; clear/match/ambiguous/outage tests. |
 | Sanctions/PEP screening | Not implemented | No provider; request defaults false | Material financial-crime and compliance exposure. | Current-list provider with match triage and human escalation. | P0 | Jurisdiction, provider and policy approval | Matches block; ambiguous/provider unavailable route to controlled review, never clear. |
@@ -608,17 +643,19 @@ Statuses below use only the categories requested by the architecture-discovery p
 | UBO verification | Not implemented | Boolean default true; no ownership entity/provider | Corporate approvals may lack ownership verification. | Ownership graph, registry/provider evidence and reviewer workflow. | P0 | Entity policy and jurisdiction | Missing/mismatched owners block or review; all owners traceable to evidence. |
 | Case evaluation | Blocked by dependency | Explicit unconditional guard; API 503 on otherwise eligible case | No recommendation generated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | KYC/AML/fraud/UBO integrations | Required fresh results before evaluation; stable policy/version-bound evaluation and negative tests. |
 | Finalization / human decision | Blocked by dependency | Explicit guard before final ledger write | No active case can reach final state. | Atomic, idempotent finalization with reviewer authorization and immutable audit. | P0 | Verified evaluation, identity, UI | Gate cannot be bypassed by role/client flags; transaction, retry, and override tests. |
-| Multi-document case schema | Implemented; PostgreSQL-backed tests pass | PostgreSQL case/document/snapshot/evaluation tables; fixtures clean test rows after use | Operational migration/restore behavior still needs staging validation. | Migration-backed schema and retention-tested store. | P1 | Disposable PostgreSQL, migration tool | Integration tests pass on an isolated DB and restore/migration matrix. |
+| Multi-document case schema | Implemented; PostgreSQL-backed tests pass | PostgreSQL case/document/snapshot/evaluation tables; fixtures clean test rows after use | Operational migration/restore behavior still needs staging validation. | Migration-backed schema and retention-tested store. | P1 | PostgreSQL test schema, migration tool | Integration tests pass on an isolated schema and restore/migration matrix. |
 | Income evidence policy | Implemented but unverified | Unit tests; reviewer-entered evidence models and calculations | Income amount can be mis-entered; no document value comparison. | Provenance-linked extraction + reviewer correction + policy versioning. | P1 | Document extraction/UI, credit-policy sign-off | Source values reproducibly verified and policy cases approved by risk owner. |
 | Vision candidate extraction | Failing | Prior deployed synthetic output had null values/pages; local implementation has candidate parser | Candidate values may not be usable; reviewer must check originals. | Validated OCR/Vision with source coordinates, calibrated confidence, fallback and review. | P0 | Known deployment revision, GPU capacity, test corpus | Deployed synthetic/representative set meets agreed field/page/evidence thresholds. |
 | PDF text and table processing | Partially implemented | Parser helper exists; active case API does not persist tables | Statements/tables are not structured case evidence. | Text/OCR/table extraction with normalized provenance. | P1 | Document schema and extraction evaluation | Multi-page table fixtures persist row/cell provenance and reconcile to originals. |
-| Private document storage | Implemented but unverified | Neon S3 client; local settings present; no live I/O test | Upload/download/retention can fail in deploy. | Private bucket, least-privilege keys, encryption and operational lifecycle tests. | P0 | Neon bucket/Modal secret | Staging upload/download/delete, permissions, outage and retention checks pass. |
+| Malware scanning and quarantine | Implemented; production scanner unconfigured | Quarantine-first flow; built-in heuristic tests; ClamAV TCP adapter; no production endpoint configured | Heuristics are not full antivirus; production upload must remain fail-closed until scanner health is verified. | Managed scanner, monitored availability, quarantine lifecycle and incident response. | P0 | ClamAV service/secret, storage policy | Staging EICAR/malicious fixtures are blocked before parsing; scanner outage fails closed. |
+| Private document storage | Implemented but unverified | Neon S3 client; quarantine/verified prefixes, AES256 request and checksum gates; no live I/O test | Upload/download/retention can fail in deploy. | Private bucket, least-privilege keys, encryption and operational lifecycle tests. | P0 | Neon bucket/Modal secret | Staging upload/download/delete, permissions, outage and retention checks pass. |
 | 90-day retention | Implemented but unverified | Expiry fields and scheduled cleanup source; unit test available | Expired PII may remain if job/storage fails. | Monitored idempotent cleanup, retry/DLQ, backup/legal-hold policy. | P0 | Storage connectivity, schedule, data policy | Deployed expiry fixture is deleted; failure is alerted and retried; audit evidence retained. |
 | Authentication and reviewer identity | Implemented; production IdP unconfigured | JWT/OIDC verifier, database-backed roles and revocations, MFA freshness, per-person ownership, admin user management, migration `0003` | No target IdP/JWKS or browser/BFF deployment has been configured; first ADMIN needs controlled bootstrap. | Configure OIDC/JWKS and exercise onboarding/rotation in staging. | P0 | Identity provider and frontend BFF | Signed issuer tokens, per-person authorization, MFA and audit pass in deployed staging. |
 | Frontend case workflow | Not implemented | Disabled Gradio action; no web client tracked | No operator can use the new lifecycle through bundled UI. | Secure BFF and case-management/review console. | P0 | API verification and UX contract | Browser E2E covers create-to-review; API keys never reach browser. |
 | Audio ingestion/transcription | Not implemented | No audio route or transcription worker | Oral application details cannot be ingested as evidence. | Optional consented async transcription and reviewer confirmation. | P2 | Product/privacy decision, provider | Explicit user consent, transcript provenance/confidence and correction tests. |
 | Text LLM advisory | Implemented but unverified | Modal worker source and historical smoke-test note; no current live check | Cold starts/model availability and INR behavior unproven for deployed code. | Versioned advisory, deterministic controls and monitored timeouts. | P1 | Modal GPU, model/version and validation corpus | Current deployed smoke and evaluation corpus pass; LLM cannot relax binding result. |
 | Readiness/observability | Partially implemented | `/health`, DB-only `/ready`, JSON logs, request IDs | Workflow capability and operational failure may be misreported. | Dependency-aware readiness, metrics/traces/alerts/SLOs. | P1 | Infra monitoring and service contracts | Component health states/alerts tested; 503/limited capability accurately surfaced. |
+| Log redaction | Implemented; deployed sinks unverified | Redaction filter and vLLM schema-failure metadata-only logging; synthetic sensitive-string tests | Deployed sink configuration/access/retention are not established. | Structured, minimized, access-controlled logs with retention and alert policy. | P1 | Modal log sink and privacy policy | Deployed synthetic-secret test shows no tokens, signed URLs, identifiers or raw generated text. |
 | Backups/disaster recovery | Not implemented | No backup/restore runbook or evidence in repository | Permanent decision ledger loss/corruption risk. | Managed backups/PITR, tested restoration and documented RPO/RTO. | P0 | Database plan and compliance | Restore exercise meets owner-approved RPO/RTO. |
 | Scheduled cleanup deployment | Implemented but unverified | Modal cron function defined in source | Expiry obligations are unmet if deployment/schedule fails. | Monitored job with retry and failure reporting. | P0 | Modal secret, DB and storage | Successful synthetic retention run in staging; alert on failure and verify object plus row deletion. |
 | End-to-end production workflow | Failing | Evaluation/finalization blocked; no functional UI; deployed vision check failed | Application cannot produce a current final underwriting record. | Staging environment with providers, storage, UI, and end-to-end evidence. | P0 | All P0 work above | Full synthetic case completes through approved reviewer flow; failures and audit are verified. |
@@ -888,6 +925,9 @@ not claims about the existing implementation.
 flowchart TD
     UP[Case upload]
     SIZE[Byte limit and file signature]
+    QUARANTINE[Persist PENDING in quarantine]
+    SCAN[Malware scanner]
+    PROMOTE[Promote CLEAN bytes to verified]
     RENDER[PDF page limit / image bounds / render]
     VISION[Remote Qwen2-VL]
     PARSE[Candidate schema and per-field validation]
@@ -897,22 +937,23 @@ flowchart TD
     CONFIRM[Reviewer submits typed evidence and income inputs]
     POLICY[Income policy computes eligible monthly income]
     TABLES[Full PDF table extraction persistence - absent]
-    AV[Malware scan and quarantine - absent]
 
-    UP --> SIZE --> RENDER --> VISION --> PARSE
+    UP --> SIZE --> QUARANTINE --> SCAN
+    SCAN -->|CLEAN| PROMOTE --> RENDER --> VISION --> PARSE
+    SCAN -->|INFECTED / ERROR / UNAVAILABLE| REJECT[Reject; do not parse or invoke Vision]
     PARSE --> PG
-    UP --> OBJ
+    PROMOTE --> OBJ
     PARSE --> HUMAN --> CONFIRM --> POLICY
     RENDER -.-> TABLES
-    UP -.-> AV
 ```
 
 Vision processing is synchronous inside the upload request. The active API validates PDF/image
-signatures, applies upload/page and image-dimension bounds, and renders pages for Vision. It does
-not currently run malware scanning, an explicit OCR service, or persisted table extraction.
-Reviewer confirmation checks linked document/page references, not semantic equality between a
-value and page contents. The synthetic extraction test must verify actual figures and source
-references, not merely successful worker invocation.
+signatures, applies upload/page and image-dimension bounds, and requires a clean scan before
+rendering pages or invoking Vision. Development/test use built-in heuristics; staging/production
+must have reachable ClamAV configured or uploads fail closed. There is no separate OCR service or
+persisted table extraction. Reviewer confirmation checks linked document/page references, not
+semantic equality between a value and page contents. The synthetic extraction test must verify
+actual figures and source references, not merely successful worker invocation.
 
 ## 16. Operational Readiness
 
@@ -980,10 +1021,10 @@ flowchart TB
 | Monitoring | No tracked metrics, tracing, dashboard or alert definitions. | Request/error/cold-start/provider/queue/DB/storage/cleanup metrics, trace correlation and tested alerts. |
 | Readiness | DB-only check does not represent a usable underwriting workflow. | Separate liveness, API readiness, and capability statuses; report verification blocked and storage/GPU dependencies accurately. |
 | Retries | No durable queue or DLQ; synchronous Modal calls can fail on timeout. | Idempotent queued jobs, retry policy by error class, backoff, DLQ replay controls and operator runbook. |
-| Database | No migration versions or repository backup/restore evidence. | Managed backup/PITR configuration, periodic restore test, approved RPO/RTO and migration rollback policy. |
+| Database | Alembic `0001`-`0004` migrations are implemented; managed backup/restore evidence is absent. | Managed backup/PITR configuration, periodic restore test, approved RPO/RTO and migration rollback policy. |
 | Retention | Source cleanup and snapshots depend on cron; no deployed evidence or alert. | Staging expiry test, cleanup success/failure alert and retry verification; align DB backup/object version expiry with policy. |
 | Deployment | Modal app exists, but deployed revision/secrets/health not established. | Record app deployment revision, image/dependency lock, secret names/required-key presence (never values), endpoint health, GPU smoke, storage checks and rollback plan. |
-| Logging/privacy | vLLM schema-failure path logs raw generated text; decision logs include application context. | Minimize/redact output, classify logs, restrict access and configure retention; test that synthetic sensitive strings do not appear in logs. |
+| Logging/privacy | Central redaction and vLLM output minimization are implemented; deployed sink access/retention remain unverified. | Classify logs, restrict access and configure retention; test deployed sinks with synthetic sensitive strings. |
 | Capacity | DB pool is per container; rate limiter is process-local; GPU model cold starts affect request duration. | Load/capacity tests, total connection budget, global rate policy and timeout/capacity behavior under Modal concurrency. |
 
 No SLO, recovery objective, regulatory retention approval, or security sign-off is evidenced in
@@ -1045,8 +1086,9 @@ the fail-closed evaluation/finalization behavior until the necessary integration
   `src/engine/decision_store.py`.
 - Implemented security boundary: public underwriting input rejects caller verification scores,
   flags, and result claims; no client route creates trusted verification results.
-- Implemented database changes: Alembic baseline adoption plus verification persistence tables,
-  with schema changes decoupled from application startup.
+- Implemented database changes: Alembic baseline adoption, verification and identity tables, and
+  document scan/integrity metadata through revision `0004_document_security_quarantine`; schema
+  changes are decoupled from application startup.
 - Still blocked: no external KYC, sanctions/PEP, fraud, or UBO providers, credentials,
   jurisdiction/legal approvals, provider sandbox checks, or production runbook are configured.
   Evaluation and finalization deliberately remain HTTP 503 for all roles.
@@ -1064,15 +1106,21 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 - Remaining: configure a real issuer/JWKS and first ADMIN, connect the frontend/BFF, and verify
   the role/MFA setup in staging. Shared API keys cannot authenticate human routes.
 
-**Harden upload and sensitive-data operations**
+**Phase 3 document security and log minimization are implemented**
 
 - Existing: `src/vision/document_service.py`, `src/api/main.py`, `src/common/logger.py`,
-  `src/serving/vllm_engine.py`.
-- New: malware scan/quarantine and retention/backup controls.
-- Dependencies: scanner selection, object-store lifecycle/backup policy and privacy review.
-- API/database: upload quarantine state and scan outcome; no parsing until scan passes.
-- Acceptance/tests: malicious file fixture rejected; storage ACL enforced; logs contain no
-  document text, keys, raw model output or unnecessary financial PII.
+- `src/serving/vllm_engine.py`, `src/vision/scanner.py`, and migration
+  `0004_document_security_quarantine`.
+- Implemented: quarantine-before-parse, scanner outcome persistence, clean-only promotion,
+  checksum gates, encrypted-write request, traversal-safe object keys, infected-file audit, and
+  cleanup of both object prefixes.
+- Implemented: centralized log redaction and vLLM schema-failure logging without raw output.
+- Remaining: configure/monitor production ClamAV, verify deployed object-store encryption/ACL and
+  lifecycle behavior, assess heuristic limitations, and approve log access/retention/privacy
+  policies.
+- Tests: infected and unavailable/error scanners are rejected before Vision; clean upload,
+  checksum mismatch, downstream scan gates, retention cleanup and synthetic log-redaction cases
+  are covered. Deployed integration is not established.
 
 ### 18.3 Independent verification integrations
 
@@ -1304,6 +1352,10 @@ cannot guarantee these anchors remain current after code changes.
   `src/vision/document_service.py:39`, `src/vision/document_service.py:70`,
   `src/vision/document_service.py:103`, `src/vision/document_service.py:168`,
   `src/vision/document_service.py:178`.
+- Malware scanner protocol, built-in heuristic and ClamAV adapter: `src/vision/scanner.py`.
+- Document scan/checksum metadata migration: `alembic/versions/0004_document_security_quarantine.py`.
+- Central log redaction filter/formatter: `src/common/logger.py`; vLLM schema-failure metadata logging:
+  `src/serving/vllm_engine.py`.
 - Candidate parser and per-field validation: `src/vision/candidate_parsing.py:38`,
   `src/vision/candidate_parsing.py:111`.
 - PDF text and table utility: `src/vision/parser.py:16`.

@@ -162,7 +162,10 @@ class PipelineOrchestrator:
         prompt = build_inference_prompt(profile, metrics, document_excerpt, currency=currency)
         try:
             raw = await asyncio.wait_for(
-                self.llm.generate_memo.remote.aio(prompt), timeout=settings.llm_timeout_seconds
+                self.llm.generate_memo.remote.aio(
+                    prompt, correlation_id=request_id_ctx.get()
+                ),
+                timeout=settings.llm_timeout_seconds,
             )
             llm_memo = raw if isinstance(raw, UnderwritingMemo) else UnderwritingMemo.model_validate(raw)
             return llm_memo, LLMAdvisoryStatus.COMPLETED, None

@@ -64,6 +64,9 @@ class AppSettings(BaseSettings):
     max_document_pages: int = Field(
         default=10, ge=1, le=20, description="Maximum rendered pages per vision extraction"
     )
+    clamav_host: str | None = Field(default=None, description="ClamAV daemon host; required in staging/production")
+    clamav_port: int = Field(default=3310, ge=1, le=65535, description="ClamAV daemon TCP port")
+    clamav_timeout_seconds: float = Field(default=10.0, gt=0, le=60, description="ClamAV scan timeout")
     document_retention_days: int = Field(
         default=90, ge=1, le=90,
         description="Days to retain source documents and extraction candidates (maximum 90)",
@@ -171,6 +174,7 @@ class AppSettings(BaseSettings):
         "neon_storage_bucket",
         "aws_endpoint_url_s3",
         "aws_region",
+        "clamav_host",
         mode="before",
     )
     @classmethod

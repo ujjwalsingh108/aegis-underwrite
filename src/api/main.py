@@ -46,6 +46,7 @@ from src.common.schemas import (
     DecisionPage,
     DecisionRecord,
     DocumentExtractionResponse,
+    DocumentScanStatus,
     FinalizeCaseRequest,
     IncomeOverride,
     StoredDocumentExtraction,
@@ -59,6 +60,7 @@ from src.engine.decision_store import (
     DocumentExtractionForbiddenError,
     DocumentExtractionNotConfirmableError,
     DocumentExtractionNotFoundError,
+    DocumentNotCleanError,
     IdentityConflictError,
     IdentityLastAdminError,
     IdentityNotFoundError,
@@ -76,13 +78,21 @@ from src.engine.orchestrator import (
 from src.vision.document_service import (
     DocumentObjectStorage,
     DocumentPageLimitExceededError,
+    DocumentService,
+    DocumentTooLargeError,
+    DocumentVisionError,
     InvalidDocumentError,
+    MalwareDetectedError,
+    MalwareScannerUnavailableError,
     UnsupportedDocumentError,
     create_document_storage,
     extract_document_candidates,
     extraction_response,
     render_document_pages,
+    sha256_checksum,
+    verify_document_integrity,
 )
+from src.vision.scanner import MalwareScanner, create_malware_scanner
 
 logger = get_logger("api")
 
@@ -95,6 +105,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.store = store
     app.state.orchestrator = PipelineOrchestrator(store=store)
     app.state.document_storage = create_document_storage()
+    app.state.malware_scanner = create_malware_scanner()
     logger.info(
         "startup",
         extra={
@@ -178,6 +189,19 @@ async def case_conflict_handler(request: Request, exc: Exception) -> JSONRespons
     return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
+@app.exception_handler(DocumentNotCleanError)
+async def document_not_clean_handler(request: Request, exc: DocumentNotCleanError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": {
+                "code": "document_not_clean",
+                "message": "Document must pass malware scanning before use.",
+            }
+        },
+    )
+
+
 @app.exception_handler(MakerCheckerNotFoundError)
 async def maker_checker_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=404, content={"detail": "Maker-checker request not found."})
@@ -230,6 +254,10 @@ def get_document_storage(request: Request) -> DocumentObjectStorage | None:
     return request.app.state.document_storage
 
 
+def get_malware_scanner(request: Request) -> MalwareScanner:
+    return request.app.state.malware_scanner
+
+
 def _safe_filename(filename: str | None) -> str:
     basename = (filename or "document").replace("\\", "/").rsplit("/", 1)[-1]
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", basename).strip("._")[:128]
@@ -248,17 +276,18 @@ def _can_read_document(user: AuthenticatedUser, record: StoredDocumentExtraction
 
 
 async def _stream_document(
-    extraction: StoredDocumentExtraction, storage: DocumentObjectStorage | None,
+    extraction: StoredDocumentExtraction,
+    storage: DocumentObjectStorage | None,
+    store: DecisionRepository,
+    actor: AuthenticatedUser,
+    *,
+    case_id: str | None = None,
 ) -> StreamingResponse:
     if extraction.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Document retention period has expired.")
-    if storage is None:
-        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
-    try:
-        content = await asyncio.to_thread(storage.get_document, extraction.object_key)
-    except Exception as exc:
-        logger.error("document_storage_download_failed", extra={"error_type": type(exc).__name__})
-        raise HTTPException(status_code=503, detail="Private document storage is unavailable.") from None
+    content = await _read_clean_document(
+        extraction, storage, store, actor, case_id=case_id
+    )
     return StreamingResponse(
         io.BytesIO(content),
         media_type=extraction.content_type,
@@ -267,6 +296,64 @@ async def _stream_document(
             "Content-Disposition": f'attachment; filename="{extraction.filename}"',
         },
     )
+
+
+async def _read_clean_document(
+    extraction: StoredDocumentExtraction,
+    storage: DocumentObjectStorage | None,
+    store: DecisionRepository,
+    actor: AuthenticatedUser,
+    *,
+    case_id: str | None = None,
+) -> bytes:
+    if extraction.scan_status != DocumentScanStatus.CLEAN:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "document_not_clean",
+                "message": "Document must pass malware scanning before use.",
+            },
+        )
+    if storage is None:
+        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
+    try:
+        content = await asyncio.to_thread(storage.get_document, extraction.object_key)
+    except Exception as exc:
+        logger.error("document_storage_download_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Private document storage is unavailable.") from None
+    if not verify_document_integrity(extraction, content):
+        observed_checksum = sha256_checksum(content)
+        logger.error(
+            "document_integrity_mismatch",
+            extra={"document_id": extraction.document_id, "case_id": case_id},
+        )
+        await store.append_security_audit_event(SecurityAuditEvent(
+            event_id=str(uuid.uuid4()),
+            event_type="DOCUMENT_INTEGRITY_MISMATCH",
+            actor_user_id=actor.user_id,
+            actor_role=actor.role,
+            case_id=case_id,
+            target_id=extraction.document_id,
+            outcome="BLOCKED",
+            mfa_verified=actor.mfa_verified,
+            metadata={
+                "stored_sha256": extraction.sha256_checksum,
+                "observed_sha256": observed_checksum,
+            },
+            created_at=datetime.now(timezone.utc),
+        ))
+        await store.update_document_extraction(extraction.model_copy(update={
+            "scan_status": DocumentScanStatus.SCAN_ERROR,
+            "scan_threat_name": "integrity_mismatch",
+        }))
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "document_integrity_mismatch",
+                "message": "Stored document integrity verification failed.",
+            },
+        )
+    return content
 
 
 # --- Probes ---
@@ -374,6 +461,69 @@ async def disabled_direct_underwriting(
     raise HTTPException(status_code=410, detail="Direct underwriting is disabled; use the case workflow.")
 
 
+async def _process_document_upload(
+    file: UploadFile,
+    current_user: AuthenticatedUser,
+    store: DecisionRepository,
+    storage: DocumentObjectStorage | None,
+    scanner: MalwareScanner,
+    *,
+    case_id: str | None = None,
+) -> DocumentExtractionResponse:
+    """Extract evidence-backed candidates only; this endpoint never creates a decision."""
+    if storage is None:
+        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
+
+    max_bytes = int(settings.max_upload_mb * 1024 * 1024)
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB.")
+    try:
+        record = await DocumentService(
+            storage=storage,
+            scanner=scanner,
+            max_upload_bytes=max_bytes,
+            max_pages=settings.max_document_pages,
+            retention_days=settings.document_retention_days,
+            vision_extractor=extract_document_candidates,
+        ).process_upload(
+            content,
+            filename=_safe_filename(file.filename),
+            claimed_content_type=file.content_type or "",
+            uploaded_by=current_user.user_id,
+            actor_role=current_user.role,
+            mfa_verified=current_user.mfa_verified,
+            store=store,
+            case_id=case_id,
+        )
+    except MalwareDetectedError:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "malware_detected", "message": "Malware or suspicious content was detected."},
+        ) from None
+    except MalwareScannerUnavailableError:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "malware_scanner_unavailable", "message": "Document scanning is unavailable."},
+        ) from None
+    except UnsupportedDocumentError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from None
+    except DocumentPageLimitExceededError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
+    except DocumentTooLargeError:
+        raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB.") from None
+    except InvalidDocumentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except asyncio.TimeoutError:
+        logger.warning("document_vision_timeout")
+        raise HTTPException(status_code=504, detail="Vision extraction timed out.") from None
+    except DocumentVisionError as exc:
+        logger.error("document_vision_extraction_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=502, detail="Vision extraction failed.") from None
+
+    return _document_response(record)
+
+
 @app.post(
     "/documents/extract",
     response_model=DocumentExtractionResponse,
@@ -385,78 +535,10 @@ async def extract_document(
     current_user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    scanner: MalwareScanner = Depends(get_malware_scanner),
 ) -> DocumentExtractionResponse:
     """Extract evidence-backed candidates only; this endpoint never creates a decision."""
-    if storage is None:
-        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
-
-    received_at = datetime.now(timezone.utc)
-    max_bytes = int(settings.max_upload_mb * 1024 * 1024)
-    content = await file.read(max_bytes + 1)
-    if len(content) > max_bytes:
-        raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB.")
-    try:
-        content_type, page_images = await asyncio.to_thread(
-            render_document_pages, content, max_pages=settings.max_document_pages
-        )
-    except UnsupportedDocumentError as exc:
-        raise HTTPException(status_code=415, detail=str(exc)) from None
-    except DocumentPageLimitExceededError as exc:
-        raise HTTPException(status_code=413, detail=str(exc)) from None
-    except InvalidDocumentError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-
-    try:
-        candidates = await extract_document_candidates(page_images)
-    except asyncio.TimeoutError:
-        logger.warning("document_vision_timeout")
-        raise HTTPException(status_code=504, detail="Vision extraction timed out.") from None
-    except Exception as exc:
-        logger.error(
-            "document_vision_extraction_failed",
-            extra={"error_type": type(exc).__name__},
-        )
-        raise HTTPException(status_code=502, detail="Vision extraction failed.") from None
-
-    filename = _safe_filename(file.filename)
-    document_id = str(uuid.uuid4())
-    extracted_at = datetime.now(timezone.utc)
-    object_key = storage.document_object_key(document_id, filename)
-    extraction = StoredDocumentExtraction(
-        document_id=document_id,
-        uploaded_by=current_user.user_id,
-        filename=filename,
-        content_type=content_type,
-        object_key=object_key,
-        extracted_at=extracted_at,
-        expires_at=received_at + timedelta(days=settings.document_retention_days),
-        candidates=candidates,
-    )
-    await store.save_document_extraction(extraction)
-    try:
-        await asyncio.to_thread(storage.put_document, object_key, content_type, content)
-    except Exception as exc:
-        logger.error("document_storage_upload_failed", extra={"error_type": type(exc).__name__})
-        try:
-            await asyncio.to_thread(storage.delete_document, object_key)
-        except Exception as cleanup_exc:
-            logger.error(
-                "document_storage_rollback_failed",
-                extra={"error_type": type(cleanup_exc).__name__},
-            )
-        else:
-            try:
-                await store.delete_document_extraction(document_id)
-            except Exception as cleanup_exc:
-                logger.error(
-                    "document_metadata_rollback_failed",
-                    extra={"error_type": type(cleanup_exc).__name__},
-                )
-        raise HTTPException(
-            status_code=503, detail="Private document storage is unavailable."
-        ) from None
-
-    return _document_response(extraction)
+    return await _process_document_upload(file, current_user, store, storage, scanner)
 
 
 @app.get(
@@ -477,6 +559,14 @@ async def get_document_extraction(
         raise HTTPException(status_code=403, detail="Not authorized to access this document.")
     if record.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Document retention period has expired.")
+    if record.scan_status != DocumentScanStatus.CLEAN:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "document_not_clean",
+                "message": "Document must pass malware scanning before use.",
+            },
+        )
     return _document_response(record)
 
 
@@ -539,7 +629,9 @@ async def get_case_document_content(
     documents = await store.list_case_documents(case_id)
     for item in documents:
         if item.document.document_id == document_id:
-            return await _stream_document(item.document, storage)
+            return await _stream_document(
+                item.document, storage, store, user, case_id=case_id
+            )
     raise DocumentExtractionNotFoundError(document_id)
 
 
@@ -573,11 +665,14 @@ async def upload_case_document(
     user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    scanner: MalwareScanner = Depends(get_malware_scanner),
 ) -> DocumentExtractionResponse:
     case = await _authorized_case(case_id, user, store)
     if case.state not in {ApplicationCaseState.DRAFT, ApplicationCaseState.EVIDENCE_UPLOADED}:
         raise ApplicationCaseStateError("Reopen the case before uploading evidence.")
-    extraction = await extract_document(file=file, current_user=user, store=store, storage=storage)
+    extraction = await _process_document_upload(
+        file, user, store, storage, scanner, case_id=case_id
+    )
     await store.link_case_document(
         case_id, extraction.document_id, allow_other_uploader=user.role == UserRole.ADMIN
     )
@@ -587,24 +682,34 @@ async def upload_case_document(
 async def _reference_errors(
     request: ConfirmCaseRequest, documents: list[StoredDocumentExtraction],
     storage: DocumentObjectStorage | None,
+    store: DecisionRepository,
+    actor: AuthenticatedUser,
+    case_id: str,
 ) -> list[str]:
     references = income_evidence_references(request.income_evidence)
     by_id = {document.document_id: document for document in documents}
+    contents: dict[str, bytes] = {}
+    for document in documents:
+        contents[document.document_id] = await _read_clean_document(
+            document, storage, store, actor, case_id=case_id
+        )
     errors = []
     counts: dict[str, int] = {}
     for reference in references:
-        document = by_id.get(reference.document_id)
-        if document is None:
+        referenced_document = by_id.get(reference.document_id)
+        if referenced_document is None:
             errors.append(f"Income source {reference.document_id} is not linked to this case.")
             continue
         if reference.document_id not in counts:
-            if storage is None:
-                raise HTTPException(status_code=503, detail="Private document storage is not configured.")
             try:
-                content = await asyncio.to_thread(storage.get_document, document.object_key)
                 _, pages = await asyncio.to_thread(
-                    render_document_pages, content, max_pages=settings.max_document_pages
+                    render_document_pages,
+                    contents[reference.document_id],
+                    max_pages=settings.max_document_pages,
                 )
+            except InvalidDocumentError:
+                errors.append(f"Income source {reference.document_id} could not be validated.")
+                continue
             except Exception as exc:
                 logger.error("document_source_validation_failed", extra={"error_type": type(exc).__name__})
                 raise HTTPException(status_code=503, detail="Document source could not be verified.") from None
@@ -645,7 +750,7 @@ async def confirm_case(
             reason=approved.maker_reason,
         )
     documents = [item.document for item in await store.list_case_documents(case_id)]
-    errors = await _reference_errors(request, documents, storage)
+    errors = await _reference_errors(request, documents, storage, store, user, case_id)
     return await orchestrator.confirm_case(
         case_id, request, confirmed_by=user.user_id, role=user.role.value,
         document_ids=[document.document_id for document in documents], reference_errors=errors,
@@ -917,4 +1022,4 @@ async def get_decision_document(
     extraction = await store.get_document_extraction(decision.source_document_id)
     if extraction is None or extraction.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Document retention period has expired.")
-    return await _stream_document(extraction, storage)
+    return await _stream_document(extraction, storage, store, user)
