@@ -12,9 +12,18 @@ import hashlib
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from src.common.config import AppSettings, settings
+from src.common.identity_schemas import (
+    IdentityRecord,
+    MakerCheckerAction,
+    MakerCheckerRequest,
+    MakerCheckerStatus,
+    SecurityAuditEvent,
+    UserRole,
+)
 from src.common.schemas import (
     CASE_RETENTION_DAYS,
     ApplicationCase,
@@ -82,14 +91,18 @@ class DecisionRepository(Protocol):
         *, income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None,
         income_result: IncomePolicyResult | None = None, income_override: IncomeOverride | None = None,
         expected_document_ids: list[str] | None = None,
-        confirmed_by_role: Literal["ADMIN", "UNDERWRITER"] | None = None,
+        confirmed_by_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"] | None = None,
+        approved_override_request_id: str | None = None,
     ) -> ConfirmedInputSnapshot: ...
     async def get_case_snapshot(self, case_id: str) -> ConfirmedInputSnapshot | None: ...
     async def list_case_snapshots(self, case_id: str) -> list[ConfirmedInputSnapshot]: ...
     async def mark_case_evaluated(self, case_id: str) -> None: ...
     async def save_case_evaluation(self, case_id: str, evaluation: CaseEvaluation) -> None: ...
     async def get_case_evaluation(self, case_id: str) -> CaseEvaluation | None: ...
-    async def reopen_application_case(self, case_id: str) -> None: ...
+    async def reopen_application_case(
+        self, case_id: str, *, actor_user_id: str | None = None,
+        actor_role: UserRole | None = None, mfa_verified: bool = False,
+    ) -> None: ...
     async def finalize_application_case(
         self, case_id: str, decision: DecisionRecord, *, expected_evaluation_id: str | None = None
     ) -> None: ...
@@ -110,13 +123,44 @@ class DecisionRepository(Protocol):
     async def list_verification_history(
         self, case_id: str
     ) -> list[VerificationHistoryEntry]: ...
-    async def get(self, decision_id: str) -> DecisionRecord | None: ...
+    async def get_identity_by_external_subject(self, subject: str) -> IdentityRecord | None: ...
+    async def create_user_identity(
+        self, external_subject: str, email: str, display_name: str, role: UserRole,
+        actor_user_id: str, actor_role: UserRole, reason: str,
+    ) -> IdentityRecord: ...
+    async def list_user_identities(self, limit: int = 100) -> list[IdentityRecord]: ...
+    async def update_user_identity(
+        self, user_id: str, role: UserRole | None, is_active: bool | None,
+        mfa_enabled: bool | None, actor_user_id: str, actor_role: UserRole,
+        changed_at: datetime, reason: str,
+    ) -> IdentityRecord: ...
+    async def is_token_revoked(self, jti: str) -> bool: ...
+    async def case_has_protected_rejection(self, case_id: str) -> bool: ...
+    async def revoke_token(self, jti: str, user_id: str, expires_at: datetime) -> None: ...
+    async def create_maker_checker_request(
+        self, case_id: str, action_type: MakerCheckerAction, payload: dict[str, Any],
+        maker_user_id: str, maker_role: UserRole, maker_reason: str,
+        created_at: datetime, expires_at: datetime, mfa_verified: bool,
+    ) -> MakerCheckerRequest: ...
+    async def get_maker_checker_request(self, request_id: str) -> MakerCheckerRequest | None: ...
+    async def list_maker_checker_requests(self, case_id: str) -> list[MakerCheckerRequest]: ...
+    async def list_pending_maker_checker_requests(self, limit: int = 100) -> list[MakerCheckerRequest]: ...
+    async def decide_maker_checker_request(
+        self, request_id: str, checker_user_id: str, checker_role: UserRole,
+        decision: MakerCheckerStatus, checker_reason: str, decided_at: datetime,
+        mfa_verified: bool,
+    ) -> MakerCheckerRequest: ...
+    async def append_security_audit_event(self, event: SecurityAuditEvent) -> None: ...
+    async def get(
+        self, decision_id: str, *, visible_to_user_id: str | None = None
+    ) -> DecisionRecord | None: ...
     async def list(
         self,
         limit: int = 50,
         offset: int = 0,
         application_id: str | None = None,
         decision: UnderwritingDecision | None = None,
+        visible_to_user_id: str | None = None,
     ) -> DecisionPage: ...
     async def aping(self) -> bool: ...
 
@@ -155,6 +199,30 @@ class VerificationIdempotencyConflictError(Exception):
 
 class InvalidVerificationTransitionError(Exception):
     """A normalized verification result attempted an invalid status transition."""
+
+
+class MakerCheckerNotFoundError(Exception):
+    """The maker-checker request does not exist."""
+
+
+class MakerCheckerStateError(Exception):
+    """The request is no longer pending or has expired."""
+
+
+class MakerCheckerSeparationError(Exception):
+    """The maker cannot review their own request."""
+
+
+class IdentityConflictError(Exception):
+    """An identity subject or email is already provisioned."""
+
+
+class IdentityNotFoundError(Exception):
+    """The requested identity does not exist."""
+
+
+class IdentityLastAdminError(Exception):
+    """The last active administrator cannot be disabled or demoted."""
 
 
 def _validate_new_case(case: ApplicationCase) -> None:
@@ -283,6 +351,23 @@ class PostgresDecisionStore:
             source_trust_level=row["source_trust_level"],
         )
 
+    @staticmethod
+    def _maker_checker_from_row(row: Any) -> MakerCheckerRequest:
+        return MakerCheckerRequest(
+            request_id=row["request_id"],
+            case_id=row["case_id"],
+            action_type=row["action_type"],
+            payload=json.loads(row["payload_json_text"]),
+            status=row["status"],
+            maker_user_id=row["maker_user_id"],
+            maker_reason=row["maker_reason"],
+            checker_user_id=row["checker_user_id"],
+            checker_reason=row["checker_reason"],
+            created_at=row["created_at"],
+            decided_at=row["decided_at"],
+            expires_at=row["expires_at"],
+        )
+
     async def aopen(self) -> None:
         if self._pool is not None:
             return
@@ -309,7 +394,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0002_verification_persistence":
+        if version != "0003_identity_rbac_maker_checker":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -598,10 +683,53 @@ class PostgresDecisionStore:
         *, income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None,
         income_result: IncomePolicyResult | None = None, income_override: IncomeOverride | None = None,
         expected_document_ids: list[str] | None = None,
-        confirmed_by_role: Literal["ADMIN", "UNDERWRITER"] | None = None,
+        confirmed_by_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"] | None = None,
+        approved_override_request_id: str | None = None,
     ) -> ConfirmedInputSnapshot:
         async with self.pool.acquire() as conn, conn.transaction():
             case = await self._lock_case(conn, case_id)
+            if income_override is not None:
+                if approved_override_request_id is None:
+                    raise ApplicationCaseStateError(
+                        "Income overrides require an approved maker-checker request."
+                    )
+                approval_row = await conn.fetchrow(
+                    """
+                    SELECT action_type, status, maker_user_id, checker_user_id, maker_reason,
+                           payload_json::text AS payload_json_text, expires_at
+                    FROM maker_checker_requests
+                    WHERE request_id = $1 AND case_id = $2
+                    FOR UPDATE
+                    """,
+                    approved_override_request_id,
+                    case_id,
+                )
+                if approval_row is None:
+                    raise ApplicationCaseStateError("Approved income override request was not found.")
+                try:
+                    approval_payload = json.loads(approval_row["payload_json_text"])
+                    approved_income = Decimal(str(approval_payload.get("monthly_income")))
+                except (InvalidOperation, ValueError, AttributeError):
+                    raise ApplicationCaseStateError(
+                        "Income override approval amount is invalid."
+                    ) from None
+                if (
+                    approval_row["action_type"] != MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE.value
+                    or approval_row["status"] != MakerCheckerStatus.APPROVED.value
+                    or approval_row["maker_user_id"] != confirmed_by
+                    or approval_row["checker_user_id"] is None
+                    or approval_row["checker_user_id"] == approval_row["maker_user_id"]
+                    or approval_row["expires_at"] <= datetime.now(timezone.utc)
+                    or approved_income != income_override.monthly_income
+                    or approval_row["maker_reason"] != income_override.reason
+                ):
+                    raise ApplicationCaseStateError(
+                        "Income override approval, amount, maker, or expiry is invalid."
+                    )
+            elif approved_override_request_id is not None:
+                raise ApplicationCaseStateError(
+                    "An approved override reference requires an income override."
+                )
             if case.state != ApplicationCaseState.EVIDENCE_UPLOADED and not (
                 case.state == ApplicationCaseState.DRAFT and income_override is not None
             ):
@@ -696,7 +824,14 @@ class PostgresDecisionStore:
         )
         return CaseEvaluation.model_validate_json(raw) if raw else None
 
-    async def reopen_application_case(self, case_id: str) -> None:
+    async def reopen_application_case(
+        self,
+        case_id: str,
+        *,
+        actor_user_id: str | None = None,
+        actor_role: UserRole | None = None,
+        mfa_verified: bool = False,
+    ) -> None:
         async with self.pool.acquire() as conn, conn.transaction():
             case = await self._lock_case(conn, case_id)
             if case.state not in {ApplicationCaseState.CONFIRMED, ApplicationCaseState.EVALUATED}:
@@ -715,6 +850,23 @@ class PostgresDecisionStore:
                 (ApplicationCaseState.EVIDENCE_UPLOADED if has_docs else ApplicationCaseState.DRAFT).value,
                 datetime.now(timezone.utc),
             )
+            if actor_user_id is not None:
+                if actor_role is None:
+                    raise ValueError("An audited reopen requires the actor's role.")
+                await self._insert_audit_event(
+                    conn,
+                    SecurityAuditEvent(
+                        event_id=str(uuid.uuid4()),
+                        event_type="CASE_REOPENED",
+                        actor_user_id=actor_user_id,
+                        actor_role=actor_role,
+                        case_id=case_id,
+                        target_id=case_id,
+                        outcome="SUCCEEDED",
+                        mfa_verified=mfa_verified,
+                        created_at=datetime.now(timezone.utc),
+                    ),
+                )
 
     async def finalize_application_case(
         self, case_id: str, decision: DecisionRecord, *, expected_evaluation_id: str | None = None
@@ -1050,10 +1202,414 @@ class PostgresDecisionStore:
             for row in rows
         ]
 
-    async def get(self, decision_id: str) -> DecisionRecord | None:
-        raw = await self.pool.fetchval(
-            "SELECT record::text FROM decisions WHERE decision_id = $1", decision_id
+    @staticmethod
+    def _maker_checker_select() -> str:
+        return (
+            "SELECT request_id, case_id, action_type, payload_json::text AS payload_json_text, "
+            "status, maker_user_id, maker_reason, checker_user_id, checker_reason, created_at, "
+            "decided_at, expires_at FROM maker_checker_requests"
         )
+
+    @staticmethod
+    async def _insert_audit_event(conn: Any, event: SecurityAuditEvent) -> None:
+        await conn.execute(
+            """
+            INSERT INTO security_audit_events (
+                event_id, event_type, actor_user_id, actor_role, case_id, target_id,
+                outcome, mfa_verified, request_id, metadata_json, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
+            """,
+            event.event_id,
+            event.event_type,
+            event.actor_user_id,
+            event.actor_role.value,
+            event.case_id,
+            event.target_id,
+            event.outcome,
+            event.mfa_verified,
+            event.request_id,
+            json.dumps(event.metadata),
+            event.created_at,
+        )
+
+    async def get_identity_by_external_subject(self, subject: str) -> IdentityRecord | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT user_id, external_subject, email, display_name, role, is_active, mfa_enabled
+            FROM users WHERE external_subject = $1
+            """,
+            subject,
+        )
+        return IdentityRecord.model_validate(dict(row)) if row is not None else None
+
+    async def create_user_identity(
+        self,
+        external_subject: str,
+        email: str,
+        display_name: str,
+        role: UserRole,
+        actor_user_id: str,
+        actor_role: UserRole,
+        reason: str,
+    ) -> IdentityRecord:
+        import asyncpg
+
+        now = datetime.now(timezone.utc)
+        identity = IdentityRecord(
+            user_id=str(uuid.uuid4()),
+            external_subject=external_subject,
+            email=email,
+            display_name=display_name,
+            role=role,
+            is_active=True,
+            mfa_enabled=False,
+        )
+        try:
+            async with self.pool.acquire() as conn, conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, external_subject, email, display_name, role, is_active,
+                        mfa_enabled, created_at, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, TRUE, FALSE, $6, $6)
+                    """,
+                    identity.user_id,
+                    external_subject,
+                    email,
+                    display_name,
+                    role.value,
+                    now,
+                )
+                await self._insert_audit_event(
+                    conn,
+                    SecurityAuditEvent(
+                        event_id=str(uuid.uuid4()),
+                        event_type="USER_PROVISIONED",
+                        actor_user_id=actor_user_id,
+                        actor_role=actor_role,
+                        target_id=identity.user_id,
+                        outcome="SUCCEEDED",
+                        mfa_verified=True,
+                        metadata={"assigned_role": role.value, "reason": reason},
+                        created_at=now,
+                    ),
+                )
+        except asyncpg.UniqueViolationError as exc:
+            raise IdentityConflictError("Identity subject or email is already provisioned.") from exc
+        return identity
+
+    async def list_user_identities(self, limit: int = 100) -> list[IdentityRecord]:
+        rows = await self.pool.fetch(
+            """
+            SELECT user_id, external_subject, email, display_name, role, is_active, mfa_enabled
+            FROM users ORDER BY created_at, user_id LIMIT $1
+            """,
+            limit,
+        )
+        return [IdentityRecord.model_validate(dict(row)) for row in rows]
+
+    async def update_user_identity(
+        self,
+        user_id: str,
+        role: UserRole | None,
+        is_active: bool | None,
+        mfa_enabled: bool | None,
+        actor_user_id: str,
+        actor_role: UserRole,
+        changed_at: datetime,
+        reason: str,
+    ) -> IdentityRecord:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('aegis-active-admins'))")
+            current = await conn.fetchrow(
+                "SELECT role, is_active FROM users WHERE user_id = $1 FOR UPDATE", user_id
+            )
+            if current is None:
+                raise IdentityNotFoundError(user_id)
+            admin_removed = (
+                current["role"] == UserRole.ADMIN.value
+                and current["is_active"]
+                and (
+                    role is not None and role != UserRole.ADMIN
+                    or is_active is False
+                )
+            )
+            if admin_removed:
+                active_admins = await conn.fetchval(
+                    "SELECT COUNT(*) FROM users WHERE role = 'ADMIN' AND is_active"
+                )
+                if active_admins <= 1:
+                    raise IdentityLastAdminError(
+                        "The last active ADMIN cannot be disabled or demoted."
+                    )
+            row = await conn.fetchrow(
+                """
+                UPDATE users
+                SET role = COALESCE($2, role),
+                    is_active = COALESCE($3, is_active),
+                    mfa_enabled = COALESCE($4, mfa_enabled),
+                    updated_at = $5
+                WHERE user_id = $1
+                RETURNING user_id, external_subject, email, display_name, role, is_active, mfa_enabled
+                """,
+                user_id,
+                role.value if role is not None else None,
+                is_active,
+                mfa_enabled,
+                changed_at,
+            )
+            if row is None:
+                raise IdentityNotFoundError(user_id)
+            changed_fields = [
+                name
+                for name, value in (
+                    ("role", role),
+                    ("is_active", is_active),
+                    ("mfa_enabled", mfa_enabled),
+                )
+                if value is not None
+            ]
+            await self._insert_audit_event(
+                conn,
+                SecurityAuditEvent(
+                    event_id=str(uuid.uuid4()),
+                    event_type="USER_ACCESS_UPDATED",
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role,
+                    target_id=user_id,
+                    outcome="SUCCEEDED",
+                    mfa_verified=True,
+                    metadata={"changed_fields": changed_fields, "reason": reason},
+                    created_at=changed_at,
+                ),
+            )
+            return IdentityRecord.model_validate(dict(row))
+
+    async def is_token_revoked(self, jti: str) -> bool:
+        return bool(await self.pool.fetchval("SELECT EXISTS(SELECT 1 FROM revoked_tokens WHERE jti = $1)", jti))
+
+    async def case_has_protected_rejection(self, case_id: str) -> bool:
+        return bool(
+            await self.pool.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM case_protected_rejections WHERE case_id = $1)",
+                case_id,
+            )
+        )
+
+    async def revoke_token(self, jti: str, user_id: str, expires_at: datetime) -> None:
+        await self.pool.execute(
+            "INSERT INTO revoked_tokens (jti, user_id, expires_at) VALUES ($1, $2, $3) "
+            "ON CONFLICT (jti) DO NOTHING",
+            jti,
+            user_id,
+            expires_at,
+        )
+
+    async def create_maker_checker_request(
+        self,
+        case_id: str,
+        action_type: MakerCheckerAction,
+        payload: dict[str, Any],
+        maker_user_id: str,
+        maker_role: UserRole,
+        maker_reason: str,
+        created_at: datetime,
+        expires_at: datetime,
+        mfa_verified: bool,
+    ) -> MakerCheckerRequest:
+        if not maker_reason.strip() or expires_at <= created_at:
+            raise ValueError("A maker request needs a reason and a future expiry.")
+        record = MakerCheckerRequest(
+            request_id=str(uuid.uuid4()),
+            case_id=case_id,
+            action_type=action_type,
+            payload=payload,
+            status=MakerCheckerStatus.PENDING,
+            maker_user_id=maker_user_id,
+            maker_reason=maker_reason,
+            created_at=created_at,
+            expires_at=expires_at,
+        )
+        async with self.pool.acquire() as conn, conn.transaction():
+            case_state = await conn.fetchval(
+                "SELECT state FROM application_cases WHERE case_id = $1 FOR UPDATE", case_id
+            )
+            if case_state is None:
+                raise ApplicationCaseNotFoundError(case_id)
+            if (
+                action_type == MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE
+                and case_state not in {
+                    ApplicationCaseState.DRAFT.value,
+                    ApplicationCaseState.EVIDENCE_UPLOADED.value,
+                }
+            ):
+                raise ApplicationCaseStateError(
+                    "Income overrides can only be requested before case confirmation."
+                )
+            if (
+                action_type == MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE
+                and await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM case_protected_rejections WHERE case_id = $1)",
+                    case_id,
+                )
+            ):
+                raise ApplicationCaseStateError(
+                    "Fraud, sanctions, and PEP rejections cannot be overridden."
+                )
+            await conn.execute(
+                """
+                INSERT INTO maker_checker_requests (
+                    request_id, case_id, action_type, payload_json, status, maker_user_id,
+                    maker_reason, created_at, expires_at
+                ) VALUES ($1, $2, $3, $4::jsonb, 'PENDING', $5, $6, $7, $8)
+                """,
+                record.request_id,
+                case_id,
+                action_type.value,
+                json.dumps(payload),
+                maker_user_id,
+                maker_reason,
+                created_at,
+                expires_at,
+            )
+            await self._insert_audit_event(
+                conn,
+                SecurityAuditEvent(
+                    event_id=str(uuid.uuid4()),
+                    event_type="MAKER_CHECKER_REQUESTED",
+                    actor_user_id=maker_user_id,
+                    actor_role=maker_role,
+                    case_id=case_id,
+                    target_id=record.request_id,
+                    outcome="PENDING",
+                    mfa_verified=mfa_verified,
+                    metadata={"action_type": action_type.value},
+                    created_at=created_at,
+                ),
+            )
+        return record
+
+    async def get_maker_checker_request(self, request_id: str) -> MakerCheckerRequest | None:
+        row = await self.pool.fetchrow(
+            f"{self._maker_checker_select()} WHERE request_id = $1", request_id
+        )
+        return self._maker_checker_from_row(row) if row is not None else None
+
+    async def list_maker_checker_requests(self, case_id: str) -> list[MakerCheckerRequest]:
+        rows = await self.pool.fetch(
+            f"{self._maker_checker_select()} WHERE case_id = $1 ORDER BY created_at, request_id",
+            case_id,
+        )
+        return [self._maker_checker_from_row(row) for row in rows]
+
+    async def list_pending_maker_checker_requests(
+        self, limit: int = 100
+    ) -> list[MakerCheckerRequest]:
+        rows = await self.pool.fetch(
+            f"{self._maker_checker_select()} WHERE status = 'PENDING' "
+            "AND expires_at > NOW() ORDER BY created_at, request_id LIMIT $1",
+            limit,
+        )
+        return [self._maker_checker_from_row(row) for row in rows]
+
+    async def decide_maker_checker_request(
+        self,
+        request_id: str,
+        checker_user_id: str,
+        checker_role: UserRole,
+        decision: MakerCheckerStatus,
+        checker_reason: str,
+        decided_at: datetime,
+        mfa_verified: bool,
+    ) -> MakerCheckerRequest:
+        if decision not in {MakerCheckerStatus.APPROVED, MakerCheckerStatus.REJECTED}:
+            raise ValueError("A checker must approve or reject a pending request.")
+        if not checker_reason.strip():
+            raise ValueError("A checker decision requires a written reason.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                f"{self._maker_checker_select()} WHERE request_id = $1 FOR UPDATE",
+                request_id,
+            )
+            if row is None:
+                raise MakerCheckerNotFoundError(request_id)
+            record = self._maker_checker_from_row(row)
+            if record.maker_user_id == checker_user_id:
+                raise MakerCheckerSeparationError("Maker and checker must be different users.")
+            if record.status != MakerCheckerStatus.PENDING:
+                raise MakerCheckerStateError("Maker-checker request is no longer pending.")
+            await conn.fetchrow(
+                "SELECT case_id FROM application_cases WHERE case_id = $1 FOR UPDATE",
+                record.case_id,
+            )
+            if (
+                decision == MakerCheckerStatus.APPROVED
+                and record.action_type == MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE
+                and await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM case_protected_rejections WHERE case_id = $1)",
+                    record.case_id,
+                )
+            ):
+                raise MakerCheckerStateError(
+                    "Fraud, sanctions, and PEP rejections cannot be overridden."
+                )
+            if record.expires_at <= decided_at:
+                status_value = MakerCheckerStatus.EXPIRED
+                await conn.execute(
+                    "UPDATE maker_checker_requests SET status = 'EXPIRED', decided_at = $2 "
+                    "WHERE request_id = $1",
+                    request_id,
+                    decided_at,
+                )
+            else:
+                status_value = decision
+                await conn.execute(
+                    "UPDATE maker_checker_requests SET status = $2, checker_user_id = $3, "
+                    "checker_reason = $4, decided_at = $5 WHERE request_id = $1",
+                    request_id,
+                    decision.value,
+                    checker_user_id,
+                    checker_reason,
+                    decided_at,
+                )
+            await self._insert_audit_event(
+                conn,
+                SecurityAuditEvent(
+                    event_id=str(uuid.uuid4()),
+                    event_type="MAKER_CHECKER_DECIDED",
+                    actor_user_id=checker_user_id,
+                    actor_role=checker_role,
+                    case_id=record.case_id,
+                    target_id=request_id,
+                    outcome=status_value.value,
+                    mfa_verified=mfa_verified,
+                    metadata={"action_type": record.action_type.value},
+                    created_at=decided_at,
+                ),
+            )
+            refreshed = await conn.fetchrow(
+                f"{self._maker_checker_select()} WHERE request_id = $1", request_id
+            )
+            assert refreshed is not None
+            return self._maker_checker_from_row(refreshed)
+
+    async def append_security_audit_event(self, event: SecurityAuditEvent) -> None:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await self._insert_audit_event(conn, event)
+
+    async def get(
+        self, decision_id: str, *, visible_to_user_id: str | None = None
+    ) -> DecisionRecord | None:
+        if visible_to_user_id is None:
+            raw = await self.pool.fetchval(
+                "SELECT record::text FROM decisions WHERE decision_id = $1", decision_id
+            )
+        else:
+            raw = await self.pool.fetchval(
+                "SELECT record::text FROM decisions WHERE decision_id = $1 AND decided_by = $2",
+                decision_id,
+                visible_to_user_id,
+            )
         return DecisionRecord.model_validate_json(raw) if raw is not None else None
 
     async def list(
@@ -1062,6 +1618,7 @@ class PostgresDecisionStore:
         offset: int = 0,
         application_id: str | None = None,
         decision: UnderwritingDecision | None = None,
+        visible_to_user_id: str | None = None,
     ) -> DecisionPage:
         where: list[str] = []
         params: list[Any] = []
@@ -1071,6 +1628,9 @@ class PostgresDecisionStore:
         if decision:
             params.append(decision.value)
             where.append(f"decision = ${len(params)}")
+        if visible_to_user_id is not None:
+            params.append(visible_to_user_id)
+            where.append(f"decided_by = ${len(params)}")
         clause = f"WHERE {' AND '.join(where)}" if where else ""
         n = len(params)
 

@@ -33,29 +33,29 @@ Interactive docs are at `{BASE}/docs` and the schema at `{BASE}/openapi.json` wh
 
 ```
 Browser ──(your session/cookie)──> Frontend server (e.g. Next.js route handlers / server actions)
-                                      └──(X-API-Key, server-side only)──> Modal base URL
+                                      └──(user's OIDC Bearer JWT)────────> Modal base URL
 ```
 
-- The API authenticates with a static role key in the `X-API-Key` header. Anything in browser
-  JavaScript is public, so the browser must never see a key and must never call Modal directly.
-- The frontend owns user login, maps each signed-in user to a role, and calls the API with that
-  role's key from the server.
+- Human workflow routes require an individually issued Bearer JWT. The API validates its
+  signature, issuer, audience, required claims, revocation status, and active user record; the
+  user's role comes from the backend identity directory, not a caller-controlled role claim.
+- Keep the IdP session/token handling server-side in the BFF and forward the user's access token.
+  Never share a service/role token between reviewers or expose signing secrets to browser code.
 - Because calls are server-to-server, CORS does not apply. If you ever call the API from a browser,
-  the origin must be in the backend's `ALLOWED_ORIGINS` (allowed headers: `X-API-Key`,
-  `Content-Type`, `X-Request-ID`; methods: GET, POST, DELETE).
+  the origin must be in the backend's `ALLOWED_ORIGINS` (allowed headers: `Authorization`,
+  `Content-Type`, `X-Request-ID`; methods: GET, POST, PATCH, DELETE).
 
-Frontend server environment variables (never prefix them with `NEXT_PUBLIC_` or similar):
+Configure the OIDC issuer, audience, and JWKS endpoint in the backend. The frontend server obtains
+the individual's token from the configured IdP; do not put a shared API key in frontend settings.
+For local development only, use the backend's local/test JWT signing configuration.
 
 ```env
 AEGIS_API_BASE_URL=https://usingh2051--aegis-underwrite-web-endpoint.us-east.modal.run
-AEGIS_ADMIN_API_KEY=        # backend MASTER_API_KEY      -> role ADMIN
-AEGIS_UNDERWRITER_API_KEY=  # backend UNDERWRITER_API_KEY -> role UNDERWRITER
-AEGIS_AUDITOR_API_KEY=      # backend AUDITOR_API_KEY     -> role AUDITOR
 ```
 
-The key values come from the backend's `aegis-rbac-keys` Modal secret; get them from the backend
-owner. `GET /auth/me` returns `{"user_id": "...", "role": "ADMIN" | "UNDERWRITER" | "AUDITOR"}`
-for a key; call it at BFF startup to check the configuration.
+`GET /auth/me` returns the authenticated person's `user_id` and database-assigned role. An initial
+ADMIN identity must be provisioned through a controlled out-of-band database operation; subsequent
+user provisioning and access changes require an individually authenticated, MFA-protected ADMIN.
 
 ### Timeouts, cold starts and redirects
 
@@ -81,9 +81,9 @@ The GPU containers scale to zero. The first request after an idle period has to 
 | Upload size | 10 MB (`MAX_UPLOAD_MB`) | 413 |
 | Pages per PDF | 10 (`MAX_DOCUMENT_PAGES`) | 413 |
 | File types | PDF, PNG, JPEG | 415 |
-| Rate limit | 30 requests/min per API key (`RATE_LIMIT_PER_MINUTE`) on `POST /cases`, `POST /cases/{id}/documents`, `POST /documents/extract`, `POST /cases/{id}/confirm`, `POST /cases/{id}/evaluate` | 429 with `Retry-After` (seconds) |
+| Rate limit | 30 requests/min per authenticated user (`RATE_LIMIT_PER_MINUTE`) on write/workflow endpoints | 429 with `Retry-After` (seconds) |
 
-All users behind the BFF share one rate-limit bucket per role key; queue or throttle on the server.
+Rate limits are keyed by individual `user_id`; queue or throttle on the server as needed.
 
 ### Request IDs
 
@@ -106,12 +106,20 @@ data is not automatically persisted as structured case evidence.
 
 ## Authentication and access
 
-Send `X-API-Key` from a trusted backend-for-frontend, never from browser code. Keys represent
-shared roles, not individual reviewers; production needs individual authentication and audit
-identity. `GET /auth/me` returns the configured identity and role. ADMIN and UNDERWRITER can
-create and modify cases; an underwriter's access is limited to their service identity's cases.
-AUDITOR has read access, including to cases and decision history. Existing API role keys alone
-are not a replacement for frontend authentication and authorization.
+Send `Authorization: Bearer <individual-access-token>` to the API. Shared `X-API-Key` values are
+not accepted for human workflow routes. The API resolves roles from the identity database:
+`ADMIN`, `UNDERWRITER`, `SENIOR_UNDERWRITER`, `CHECKER`, or `AUDITOR`. Underwriters can access
+their own or explicitly assigned cases; ADMIN has administrative case access. AUDITOR is read-only.
+Sensitive operations require a fresh MFA claim (`amr` with a supported strong factor or a verified
+MFA claim plus recent `auth_time`); failures return structured `mfa_required` or
+`mfa_step_up_required` errors.
+
+Income-evidence overrides and policy-exception requests use maker-checker controls. The maker
+submits a written-reason request, and a distinct MFA-authenticated checker/ADMIN records an
+approval or rejection with a written reason. A maker cannot approve their own request, including
+when the maker is ADMIN. Link an approved income override by passing
+`approved_override_request_id` when confirming the case. Protected sanctions/PEP and fraud
+rejections cannot be overridden.
 
 ## Workflow
 
@@ -143,16 +151,17 @@ are not a replacement for frontend authentication and authorization.
    Salary evidence requires three latest completed months and sufficient matching bank
    statements; business evidence requires two tax years and bank statements. See
    `src/engine/income_policy.py` and the schema for all fields and policy checks.
-   Invalid or conflicting evidence returns 409. An ADMIN may confirm a blocked income case with
-   `income_override: {"monthly_income": 9500, "reason": "written explanation"}`; this does not
-   bypass independent verification. An override is rejected if the evidence is not blocked.
+   Invalid or conflicting evidence returns 409. A blocked-income override must first be requested
+   through `/cases/{case_id}/maker-checker-requests`, then approved by a different MFA-authenticated
+   checker. Confirm with its `approved_override_request_id`; direct caller-supplied override values
+   are not accepted. This does not bypass independent verification.
 4. `POST /cases/{case_id}/evaluate` and `POST /cases/{case_id}/finalize` are currently blocked
    with HTTP 503 pending a real independent verification integration. If verification is added
    in future, evaluation is intended to run deterministic policy followed by optional LLM
    advisory using the same snapshot. The recommendation is not a final decision.
-5. The intended review step is `POST /cases/{case_id}/finalize`. ADMIN-only decision changes
-   require a reason and are limited to conditional approval or credit rejection; fraud and
-   sanctions rejections cannot be overridden. These controls do not bypass the current 503.
+5. `POST /cases/{case_id}/finalize` is currently blocked with HTTP 503 after authentication,
+   authorization, MFA, and state checks. Policy-exception requests are durable maker-checker
+   records only; they do not enable evaluation or finalization.
 
 `GET /cases/{case_id}` returns state and IDs. `GET /cases/{case_id}/evaluation` reads an existing
 evaluation, which may predate the verification gate and must not be presented as verified.
@@ -182,14 +191,17 @@ database, not vision, storage, verification, or GPU readiness.
 
 ## Endpoint reference
 
-Roles: **W** = ADMIN or UNDERWRITER (write); **R** = ADMIN, UNDERWRITER or AUDITOR (read).
-An UNDERWRITER only sees cases created under its own identity; ADMIN sees all.
+Roles: **W** = authorized ADMIN/UNDERWRITER (write); **R** = ADMIN, UNDERWRITER, SENIOR_UNDERWRITER,
+CHECKER, or AUDITOR (read). Underwriters only see cases they created or are assigned.
 
 | Method | Path | Role | Request | Response |
 |---|---|---|---|---|
 | GET | `/health` | none | | `{"status":"ok","environment":"..."}` |
 | GET | `/ready` | none | | `{"status":"ready","llm_review":bool,"independent_verification":"unavailable"}` or 503 |
 | GET | `/auth/me` | R | | `{"user_id","role"}` |
+| GET | `/admin/users` | ADMIN + MFA | | `IdentityRecord[]` |
+| POST | `/admin/users` | ADMIN + MFA | `UserProvisionRequest` | `IdentityRecord` |
+| PATCH | `/admin/users/{user_id}` | ADMIN + MFA | `UserAccessUpdateRequest` | `IdentityRecord` |
 | POST | `/cases` | W | `{"applicant_id"}` | `ApplicationCase` |
 | GET | `/cases/{case_id}` | R | | `ApplicationCase` |
 | POST | `/cases/{case_id}/documents` | W | multipart, field `file` | `DocumentExtractionResponse` |
@@ -200,6 +212,10 @@ An UNDERWRITER only sees cases created under its own identity; ADMIN sees all.
 | POST | `/documents/extract` | W | multipart, field `file` | `DocumentExtractionResponse` (not linked to a case) |
 | GET | `/documents/{document_id}` | R | | `DocumentExtractionResponse` |
 | POST | `/cases/{case_id}/confirm` | W | `ConfirmCaseRequest` | `ConfirmedInputSnapshot` |
+| POST | `/cases/{case_id}/maker-checker-requests` | W + MFA | `MakerCheckerCreateRequest` | `MakerCheckerRequest` |
+| GET | `/maker-checker-requests` | CHECKER/ADMIN/AUDITOR | | pending `MakerCheckerRequest[]` |
+| GET | `/maker-checker-requests/{request_id}` | authenticated | | `MakerCheckerRequest` |
+| POST | `/maker-checker-requests/{request_id}/decision` | CHECKER/ADMIN + MFA | `MakerCheckerDecisionRequest` | `MakerCheckerRequest` |
 | GET | `/cases/{case_id}/snapshot` | R | | `ConfirmedInputSnapshot` |
 | POST | `/cases/{case_id}/evaluate` | W | none | `CaseEvaluation` (currently 503, see above) |
 | GET | `/cases/{case_id}/evaluation` | R | | `CaseEvaluation` |
@@ -336,7 +352,7 @@ Ratios can be the string `"Infinity"` for zero-debt or zero-income edge cases; r
     "variable_incentives_monthly": [],
     "variable_consistency_confirmed": false
   },
-  "income_override": null
+  "approved_override_request_id": null
 }
 ```
 
@@ -359,13 +375,25 @@ Business evidence (`LLC`, `CORP`, `TRUST`): replace `income_evidence` with
 }
 ```
 
-(`years`: exactly two tax years.) ADMIN-only `income_override`:
-`{"monthly_income": "90000", "reason": "written explanation"}`.
+(`years`: exactly two tax years.) For an income override, first create a maker-checker request:
+
+```json
+{
+  "action_type": "INCOME_EVIDENCE_OVERRIDE",
+  "payload": {"monthly_income": "90000"},
+  "reason": "Written explanation for the requested override"
+}
+```
+
+Submit it to `POST /cases/{case_id}/maker-checker-requests`. After a different MFA-authenticated
+checker approves it, pass the returned `request_id` as `approved_override_request_id` in the
+confirmation request. For policy exceptions, use `action_type: "POLICY_EXCEPTION_OVERRIDE"` and a
+payload with `requested_outcome: "CONDITIONAL_APPROVAL"`, one or more `policy_codes`, and an optional
+positive `approved_loan_amount`. This request is an auditable record only; it cannot unblock the
+current evaluation/finalization gate.
 
 `POST /cases/{case_id}/finalize` is currently blocked with HTTP 503 for otherwise eligible cases.
-If enabled in a future phase, `{}` would accept the evaluated decision. An ADMIN change would be
-`{"decision": "CONDITIONAL_APPROVAL" | "REJECT_CREDIT", "reason": "...", "approved_loan_amount": 1000000}`
-(`approved_loan_amount` > 0, only meaningful for an approval).
+Evaluation and finalization remain blocked pending independent verification, regardless of role.
 
 ### Error format
 
@@ -373,6 +401,7 @@ Handled errors return `{"detail": "human-readable message"}`. Request validation
 return FastAPI's list form: `{"detail": [{"loc": ["body", "application", "applicant_id"], "msg": "...", "type": "..."}]}`;
 map `loc` to form fields. Unexpected errors return 500 with
 `{"detail": "Internal server error", "request_id": "..."}`; log the `request_id`.
-Status codes: 401 invalid key, 403 missing `X-API-Key` header, wrong role or not your case, 404 not found or expired,
+Status codes: 401 missing/invalid/expired/revoked Bearer token, 403 insufficient role, case ownership
+failure, or missing/stale MFA (`mfa_required` / `mfa_step_up_required`), 404 not found or expired,
 409 state/evidence conflict, 410 retired endpoint or expired document, 413/415/422 bad upload or input,
 429 rate limit, 502 vision failed, 503 storage/verification unavailable, 504 vision timed out.

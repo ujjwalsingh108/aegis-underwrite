@@ -11,32 +11,38 @@ STRONG = {
     "underwriter_api_key": "u" * 20,
     "auditor_api_key": "a" * 20,
 }
+OIDC = {
+    "auth_jwt_issuer": "https://idp.example.com/",
+    "auth_jwt_audience": "aegis-underwrite",
+    "auth_jwks_url": "https://idp.example.com/.well-known/jwks.json",
+    "auth_jwt_secret": None,
+}
 
 
 def _settings(**kwargs) -> AppSettings:
     return AppSettings(_env_file=None, **kwargs)  # type: ignore[call-arg]
 
 
-def test_production_rejects_placeholder_keys():
-    placeholders = {
-        "master_api_key": "MASTER_API_KEY",
-        "underwriter_api_key": "UNDERWRITER_API_KEY",
-        "auditor_api_key": "short",
-    }
-    with pytest.raises(ValidationError, match="Insecure API keys") as exc:
-        _settings(environment="production", database_url=PG, **placeholders)
-    assert "short" not in str(exc.value)  # key values never appear in the error
+def test_production_rejects_symmetric_jwt_authentication():
+    with pytest.raises(ValidationError, match="asymmetric OIDC JWKS"):
+        _settings(
+            environment="production",
+            database_url=PG,
+            auth_jwt_issuer="https://idp.example.com/",
+            auth_jwt_audience="aegis-underwrite",
+            auth_jwt_secret="local-only-secret",
+        )
 
 
 def test_production_accepts_strong_keys_and_disables_docs():
-    settings = _settings(environment="prod", database_url=PG, **STRONG)
+    settings = _settings(environment="prod", database_url=PG, **STRONG, **OIDC)
     assert settings.environment == "production"
     assert settings.docs_enabled is False
 
 
 def test_production_requires_database_url():
     with pytest.raises(ValidationError, match="DATABASE_URL is required in production"):
-        _settings(environment="production", database_url=None, **STRONG)
+        _settings(environment="production", database_url=None, **STRONG, **OIDC)
 
 
 def test_document_storage_requires_complete_neon_settings():
@@ -85,14 +91,16 @@ def test_database_url_hidden_in_repr():
     assert "secret-password" not in repr(_settings(database_url=PG, **STRONG))
 
 
-def test_duplicate_keys_rejected_everywhere():
-    with pytest.raises(ValidationError, match="must differ"):
-        _settings(**{**STRONG, "auditor_api_key": STRONG["master_api_key"]})
+def test_static_api_keys_are_not_an_identity_configuration():
+    configured = _settings(
+        **{**STRONG, "auditor_api_key": STRONG["master_api_key"]}
+    )
+    assert configured.allow_legacy_api_keys is False
 
 
 def test_wildcard_cors_rejected_outside_development():
     with pytest.raises(ValidationError, match="ALLOWED_ORIGINS"):
-        _settings(environment="staging", allowed_origins=["*"], **STRONG)
+        _settings(environment="staging", allowed_origins=["*"], **STRONG, **OIDC)
 
 
 def test_secrets_are_not_exposed_in_repr():

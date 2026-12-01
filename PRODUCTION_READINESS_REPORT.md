@@ -25,16 +25,30 @@ remain blocked with HTTP 503.
 
 Current Phase 1 validation used the configured `.env` PostgreSQL database directly (no Docker).
 All test-ledger rows were cleared with explicit authorization; the database is left at Alembic
-revision `0002_verification_persistence` with empty ledger tables. This validates the local
-foundation, not deployment readiness or external-provider behavior.
+revision `0002_verification_persistence` with empty ledger tables. The later Phase 2 migration
+advances the configured database to `0003_identity_rbac_maker_checker`; current validation and
+cleanup status are recorded below.
+
+### Phase 2 implementation update
+
+Phase 2 adds signed individual Bearer JWT authentication (OIDC JWKS with RS256/ES256, local/test
+HS256 only), server-resolved per-person roles and MFA enrollment, JTI revocation checks, case and
+document ownership isolation, MFA step-up dependencies, and MFA-protected identity administration.
+Migration `0003_identity_rbac_maker_checker` adds `users`, `revoked_tokens`,
+`maker_checker_requests`, and append-only `security_audit_events`. Income overrides and conditional
+policy exceptions are durable maker-checker requests; the maker cannot self-approve, including an
+ADMIN, and the repository independently verifies approved income overrides at confirmation.
+Evaluation and finalization remain unconditionally blocked with HTTP 503 after auth, MFA, state,
+and evidence preconditions. No external IdP/JWKS endpoint or verification provider is configured;
+the first ADMIN must be provisioned through a controlled out-of-band database operation.
 
 ## 1. Executive Summary
 
 ### What exists
 
 - A FastAPI gateway in `src/api/main.py`, deployed as a Modal ASGI function.
-- Shared API-key authentication with ADMIN, UNDERWRITER, and AUDITOR roles. These are shared
-  service identities, not individual human accounts.
+- Individual signed Bearer JWT authentication with roles and active/MFA state resolved from the
+  PostgreSQL identity directory. Shared `X-API-Key` values are not accepted on human routes.
 - A PostgreSQL-only decision and case store. Alembic owns schema changes; startup checks the
   migration revision and does not perform schema DDL.
 - A multi-document case API with evidence upload/linking, human confirmation, expiring input
@@ -80,20 +94,20 @@ foundation, not deployment readiness or external-provider behavior.
 | Earlier baseline: `python -m pytest -q` without a database URL | 78 passed, 51 skipped | Historical run; PostgreSQL integration tests were skipped. |
 | Earlier baseline: `python -m pytest -q` with `.env` | 128 passed, 1 failed | Historical test-isolation failure, superseded by the passing Phase 1 run below. |
 | Phase 1: `python -m pytest -q` with configured `.env` PostgreSQL | **164 passed, 0 failed, 0 errors, 0 skipped** | Includes unit/API-negative tests, PostgreSQL persistence, clean/legacy migration, downgrade/re-upgrade, and isolated-storage coverage. No Docker was used. |
-| `python -m ruff check src tests` | **Passed** | Final repository lint command. |
-| `python -m mypy src` | **Passed** | 35 source files; mypy notes that untyped function bodies are not checked by default. |
-| Alembic database revision | **`0002_verification_persistence`** | Directly verified after the test run; all ledger tables were empty after authorized cleanup. |
+| Phase 2: `python -m pytest -q` with configured `.env` PostgreSQL | **189 passed, 0 failed, 0 errors, 0 skipped** (377.46 s) | Includes Phase 2 JWT/OIDC, RBAC, MFA, maker-checker and PostgreSQL migration/persistence coverage. No Docker was used. |
+| `python -m ruff check src tests` | **Passed** | Final Phase 2 repository lint command. |
+| `python -m mypy src` | **Passed** | 36 source files; mypy notes that untyped function bodies are not checked by default. |
+| Alembic database revision and test-row cleanup | **`0003_identity_rbac_maker_checker`; 0 rows in all 14 ledger/identity tables** | Verified directly against the configured `.env` PostgreSQL database after the full suite. |
 | Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
 | Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
 | Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
 
-The historical baseline run used the configured `.env` `DATABASE_URL`; its fixture truncated
-ledger tables. The current Phase 1 run was separately authorized against that same database after
-the user confirmed the ledger was disposable. The fixture truncates all case, document, decision,
-and verification tables before database tests. A final cleanup left those tables empty, and the
-database remains migrated at `0002_verification_persistence`. Never use these fixtures on an
-application or production database without explicit authorization. No connection string or other
-secret is included here.
+The historical Phase 1 run used the configured `.env` `DATABASE_URL` after explicit
+authorization. Phase 2 test fixtures truncate case, document, decision, verification, identity,
+revocation, maker-checker, and audit tables and clear them after each fixture. The current
+database is at `0003_identity_rbac_maker_checker`; all 14 ledger/identity tables have zero rows
+after the full Phase 2 suite. Never use these fixtures on a database without explicit authorization. No
+connection string or other secret is included here.
 
 ## 2. Scope and Assessment Methodology
 
@@ -129,7 +143,7 @@ credit rules with an optional LLM advisory. It is not an insurance premium/ratin
 
 The current case workflow is intended to be:
 
-1. Authenticate a request with an API key and resolve a shared role.
+1. Authenticate an individual Bearer JWT and resolve the user's role/MFA state from PostgreSQL.
 2. Create a draft case for an applicant.
 3. Upload and link one or more PDF, PNG, or JPEG documents.
 4. Render pages, request Vision candidates, persist candidate metadata and the original file.
@@ -163,7 +177,7 @@ flowchart LR
     AUDIO[Speech-to-text provider - missing]
 
     U --> BFF
-    BFF -->|X-API-Key; API contract documented| API
+    BFF -->|Authorization: Bearer OIDC JWT| API
     API --> DB
     API --> OBJ
     API --> VIS
@@ -182,7 +196,7 @@ flowchart LR
 flowchart TB
     subgraph Existing[Existing repository components]
       ROUTES[FastAPI routes and dependency injection]
-      AUTH[Static API-key role authentication]
+      AUTH[OIDC JWT and per-person RBAC/MFA]
       ORCH[PipelineOrchestrator]
       INCOME[Income policy]
       RULES[Deterministic ratio and decision engine]
@@ -248,9 +262,9 @@ flowchart TB
 | Component | Source | Current implementation and limitations |
 |---|---|---|
 | Configuration | `src/common/config.py`, `.env.example` | Pydantic settings; database, storage, model, key, CORS, upload, retention and policy settings. Production requires PostgreSQL and sufficiently long distinct API keys and rejects wildcard CORS. Does not validate that configured services work. |
-| Authentication | `src/api/auth.py` | Constant-time comparison against three configured keys. Fixed user IDs are `system-admin`, `underwriter-svc`, and `compliance-auditor`; there is no user directory, login/session, token expiry, key rotation endpoint, or per-person identity. |
-| Authorization | `src/api/main.py` | Role dependencies and case-owner checks. All underwriter keys map to the same `underwriter-svc` identity, so owner isolation is not per human. ADMIN can access other uploaders' documents and income/decision overrides. |
-| Request hardening | `src/api/middleware.py` | Request IDs, JSON request logs, security headers, and in-process sliding-window rate limiting. The limiter is per container and per shared role identity; it is not a global cap. |
+| Authentication | `src/api/auth.py` | Validates required JWT signature/claims, OIDC JWKS or local/test HS256, user active status, email binding, MFA claims/freshness, and JTI revocation. External IdP/JWKS configuration is not installed here. |
+| Authorization | `src/api/main.py` | Roles come from the individual `users` record; underwriters/senior underwriters are case-owner scoped, auditors are read-only, and ADMIN access is individually attributed. |
+| Request hardening | `src/api/middleware.py` | Request IDs, token-free JSON request logs, security headers, and in-process sliding-window rate limiting keyed by individual `user_id`. The limiter is per container, not a global cap. |
 | Case workflow | `src/api/main.py`, `src/engine/orchestrator.py` | Draft, evidence upload/link, confirmation, evaluation, finalization and reopen routes. Evaluation/finalization are blocked after required snapshot checks by an unconditional verification exception. |
 | Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; does not parse source files or verify that asserted values are printed in them. |
 | Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall. Uses request-provided metrics; no independently verified KYC/fraud/sanctions facts currently reach it through the blocked case endpoint. |
@@ -258,11 +272,11 @@ flowchart TB
 | Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL returns candidate amounts, currency/period, page number, evidence and uncalibrated confidence. Candidates are explicitly unverified. The deployed synthetic result check failed in the observed invocation. |
 | PDF parsing | `src/vision/parser.py` | Utility can extract PDF text and tables. Active case upload uses page rendering and Vision instead. Legacy `process_application()` logs table count and sends PDF text to the advisory, but direct API routes are HTTP 410; no structured PDF table persistence path exists. |
 | Object storage | `src/vision/document_service.py` | Private S3-compatible Neon object operations, if all configuration is present. No deployed connectivity or access-policy test was run. |
-| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Schema is created at app startup rather than by versioned migrations. |
-| Final decision ledger | `decisions` table | Stores final `DecisionRecord` JSONB and query indexes. Final records are not included in the 90-day snapshot cleanup. There is no separate append-only audit-event table. |
+| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup checks Alembic head `0003_identity_rbac_maker_checker`; schema mutation is a deployment migration step. |
+| Final decision ledger and security audit | `decisions`, `security_audit_events` | Decisions remain JSONB records; security events are transactionally appended and DB triggers reject update/delete. Final records are not included in the 90-day snapshot cleanup. |
 | Frontend | `src/ui/dashboard.py` | No functioning case frontend. `FRONTEND_INTEGRATION_PROMPT.md` documents the current API contract, but is not executable product UI. |
 | Audio | schemas only | `synthetic_voice_probability` exists as an optional input field. No audio upload, transcription, speaker attribution, persisted transcript, or voice verification flow exists. |
-| Tests | `tests/` | Unit tests and API tests; database-backed test fixtures require a dedicated disposable PostgreSQL URL and truncate the ledger. No live Modal end-to-end test was run in this assessment. |
+| Tests | `tests/` | Unit/API/JWT/MFA/maker-checker tests and PostgreSQL migration/persistence tests. Fixtures truncate ledger, identity, and audit tables; the configured DB is used only under explicit authorization. No live Modal end-to-end test was run in this assessment. |
 
 ## 6. Actual End-to-End Workflow
 
@@ -273,16 +287,16 @@ sequenceDiagram
     actor Reviewer
     participant BFF as External BFF or client
     participant API as FastAPI on Modal
-    participant Auth as API-key role checker
+    participant Auth as OIDC JWT identity/RBAC/MFA checker
     participant DB as PostgreSQL
     participant Store as Private object storage
     participant Vision as Modal Qwen2-VL
     participant Orch as PipelineOrchestrator
 
     Reviewer->>BFF: Submit case workflow action
-    BFF->>API: X-API-Key request
-    API->>Auth: Resolve shared role identity
-    Auth-->>API: ADMIN / UNDERWRITER / AUDITOR
+    BFF->>API: Authorization: Bearer JWT
+    API->>Auth: Validate claims and resolve user record
+    Auth-->>API: Individual user_id / DB role / MFA state
     API->>DB: POST /cases creates DRAFT
     API-->>BFF: ApplicationCase
 
@@ -320,7 +334,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    START[Reviewer with shared API key]
+    START[Reviewer with individual JWT and DB role]
     CREATE[POST /cases; insert DRAFT]
     UPLOAD[POST case document; validate, render, call Vision]
     PERSIST[Persist unverified candidates and original]
@@ -351,12 +365,12 @@ flowchart TD
 
 | Stage | Trigger and component | Inputs / output / persistence | Failure behavior and status |
 |---|---|---|---|
-| Authentication | API key dependency on protected routes | `X-API-Key` maps to a shared `AuthenticatedUser` role/id. | Missing/invalid key and role failures are handled by FastAPI security dependencies; authorization failures return 401/403. |
+| Authentication | Individual OIDC/JWT dependency on protected routes | Signed Bearer claims are validated; `sub` resolves to an active DB identity and DB role. MFA enrollment and JTI revocation are checked server-side. | Missing/malformed/expired/revoked tokens return 401; role and MFA failures return 403. Staging/production require HTTPS issuer/JWKS and reject HS256/static keys. |
 | Create case | `POST /cases` | `applicant_id`; inserts `DRAFT` case row. | Database errors propagate to the generic 500 boundary. |
 | Upload/link | `POST /cases/{id}/documents` | Multipart PDF/PNG/JPEG; render pages; synchronous Modal vision call; candidate JSON in PostgreSQL; original bytes in private object storage; case-document association in PostgreSQL. | Storage absent -> 503. Oversize/page-limit -> 413. Unsupported -> 415. Invalid -> 422. Vision timeout -> 504; other vision failure -> 502. Upload is not an asynchronous job. |
-| Confirm evidence | `POST /cases/{id}/confirm` | Reviewer submits INR application values and typed salary/business evidence. API confirms referenced documents are linked and pages exist; it does not compare the amounts to document contents. Income policy calculates eligible amount; PostgreSQL stores a 90-day snapshot. | Invalid/missing/conflicting policy evidence -> 409. ADMIN income override can replace blocked income only; it does not bypass the verification gate. |
+| Confirm evidence | `POST /cases/{id}/confirm` | Reviewer submits INR application values and typed salary/business evidence. API confirms linked source pages; it does not compare amounts to document contents. Income policy calculates the eligible amount; PostgreSQL stores a 90-day snapshot. | Invalid/missing/conflicting evidence -> 409. Direct caller overrides are rejected; an approved, unexpired maker-checker request is required for an income override. |
 | Evaluate | `POST /cases/{id}/evaluate` | Requires an active snapshot with income result, then calls the unconditional independent-verification guard. | No active snapshot or state/evidence errors can be 409; a valid eligible case reaches the guard and returns 503. No deterministic evaluation or LLM call is performed. |
-| Review/finalize | `POST /cases/{id}/finalize` | Intended to read an evaluation bound to the current snapshot and finalize a reviewer decision. | Missing/stale evaluation/state -> 409; otherwise the same gate raises 503 before final decision persistence. ADMIN has no bypass. |
+| Review/finalize | `POST /cases/{id}/finalize` | MFA and case ownership/role checks run before reading an evaluation bound to the current snapshot. | Missing/stale evaluation/state -> 409; otherwise the same gate raises 503 before final decision persistence. ADMIN has no bypass. |
 | Read prior evaluation | `GET /cases/{id}/evaluation` | Reads an evaluation stored against the active snapshot, if any. | A previously persisted evaluation can still be returned. Clients must not treat it as verified solely because this read succeeds. |
 | Cleanup | Modal daily 02:00 UTC function | Deletes expired snapshots (and cascading evaluations), then expired object files and candidate metadata. | If object storage is absent it raises after snapshot cleanup. An object deletion/database error can fail the run; no durable retry queue or per-item dead-letter handling is defined. |
 
@@ -437,7 +451,9 @@ retention decision.
 |---|---|
 | `GET /health` | Public liveness response; does not check dependencies. |
 | `GET /ready` | Pings PostgreSQL. On success returns HTTP 200 with `status: ready`, LLM enabled flag, and `independent_verification: unavailable`. It is database readiness, not workflow readiness. |
-| `GET /auth/me` | Returns the shared user identity/role resolved from API key. |
+| `GET /auth/me` | Returns individual identity and server-resolved role from a signed Bearer JWT. |
+| `/admin/users` | MFA-authenticated ADMIN can provision identities and update role, active, or MFA-enrollment state; actions are audited. |
+| `/cases/{case_id}/maker-checker-requests`, `/maker-checker-requests` | Submit and review durable income/policy-exception requests; approve/reject requires an independent MFA-authenticated checker. |
 | `POST /cases`, `GET /cases/{case_id}` | Create and read case. |
 | `POST /cases/{case_id}/documents`, `/documents/link`, `DELETE /cases/{case_id}/documents/{document_id}` | Upload/extract/link/unlink evidence. |
 | `GET /cases/{case_id}/documents`, `GET /cases/{case_id}/documents/{document_id}/content` | Read unverified candidates and retained original. |
@@ -450,8 +466,9 @@ retention decision.
 | `GET /decisions`, `/decisions/{decision_id}`, `/decisions/{decision_id}/document` | Read final decision ledger and retained source document. |
 | `POST /underwrite`, `/underwrite/pdf`, `/underwrite/document`, `/underwrite/document/confirm` | Disabled with HTTP 410. |
 
-Protected calls use `X-API-Key`. Validation is handled by Pydantic/FastAPI. Known status paths
-include 401/403 authentication/authorization, 404 missing resources, 409 case/evidence conflicts,
+Protected calls use `Authorization: Bearer <JWT>`; `X-API-Key` is not accepted. JWT, RBAC,
+MFA, and maker-checker failures return structured 401/403/409 responses. Validation is handled
+by Pydantic/FastAPI. Known status paths include 401/403 authentication/authorization, 404 missing resources, 409 case/evidence conflicts,
 410 expired/disabled resources, 413 upload/page limits, 415 unsupported formats, 422 invalid
 content, 429 in-process rate limits, 502 vision failure, 503 storage/verification unavailable,
 and 504 vision timeout. The generic unhandled-error middleware returns a sanitized 500 with a
@@ -477,8 +494,19 @@ function timeouts. No general retry/circuit-breaker framework is present.
 
 ### Existing controls
 
-- API-key comparisons use `secrets.compare_digest`; production/staging settings reject
-  placeholder, short, or duplicate keys and wildcard CORS.
+- Human workflow routes require signed JWT Bearer authentication. Staging/production config
+  requires HTTPS OIDC issuer/JWKS and rejects local symmetric signing keys and the legacy-key
+  switch. Roles and active/MFA state are resolved from the identity table, never from role claims.
+- JWT validation requires issuer, audience, signature, expiration, issue/not-before times,
+  subject, JTI, email, and display name. Revoked JTIs are checked in PostgreSQL.
+- MFA step-up with configurable freshness is enforced for overrides, maker-checker decisions,
+  case confirmation/finalization/reopen, and user/role administration.
+- Maker-checker decisions enforce distinct maker/checker identities in the orchestrator and
+  repository transaction; PostgreSQL also has a `CHECK` constraint. Security audit events are
+  append-only at the row-update/delete layer.
+- Case/document reads and writes are per-person for underwriting roles; auditors are read-only.
+- Rate limiting keys by the resolved individual `user_id`. Request logs do not include
+  Authorization headers or token values.
 - CORS is configured from `ALLOWED_ORIGINS`; middleware adds request IDs and security headers,
   including `Cache-Control: no-store`.
 - Uploads have configured size/page limits, magic-byte type selection, content parsing, image
@@ -494,11 +522,13 @@ function timeouts. No general retry/circuit-breaker framework is present.
 
 ### Material gaps
 
-- Static role keys are shared identities. No individual login, per-person authorization,
-  reviewer separation of duties, session lifecycle, or auditable key rotation is implemented.
-- `pep_or_sanctions_hit=False` and `ubo_verified=True` defaults, plus caller-supplied scores,
-  are not verified evidence. The decision engine would treat them as input if the block were
-  removed.
+- A production OIDC issuer/JWKS endpoint and user provisioning have not been configured or
+  validated in the target environment. The first active ADMIN must be provisioned by an
+  operator through a controlled DB process; there is no shared-key bootstrap.
+- Individual JWT authentication and maker-checker workflow are implemented, but no live IdP,
+  MFA enrollment flow, or browser/BFF integration has been exercised.
+- Policy-exception requests can be recorded/reviewed but cannot affect evaluation or finalization
+  while the unconditional verification gate remains active.
 - No malware scanning, explicit quarantine, content-disarm-and-reconstruction, or provider
   check of document authenticity is in the upload flow.
 - Retained source records and snapshots have configured expiry, but no verified deployed
@@ -506,8 +536,8 @@ function timeouts. No general retry/circuit-breaker framework is present.
 - The LLM worker logs a truncated raw generated output on schema validation failure. Generated
   output can contain application data; log minimization/redaction and access/retention controls
   need explicit verification.
-- API rate limits are per process/container and shared by role identity, not global or per
-  person. Modal scaling can multiply the effective limit.
+- API rate limits are per process/container and per individual, not global. Modal scaling can
+  multiply the effective limit.
 - No independent security assessment, threat model sign-off, dependency/SBOM policy, disaster
   recovery exercise, or deployed access-control test was run.
 
@@ -570,21 +600,21 @@ Statuses below use only the categories requested by the architecture-discovery p
 
 | Feature | Current status | Evidence | Business impact | Target architecture | Priority | Dependencies | Acceptance criteria |
 |---|---|---|---|---|---|---|---|
-| PostgreSQL repository/schema | Implemented; PostgreSQL-backed tests exercised | `decision_store.py`; database-backed pytest run had no skips and its only failure was the Modal-dependent document API test | The test run exercised repository behavior but does not establish operational availability, migration, backup, or restore readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
-| Durable final decision ledger | Implemented but unverified | Transactional `finalize_application_case()` and `decisions` table | Final decisions are not yet produced through active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Verification gate, evaluator, reviewer UI | Idempotent finalized decision; transaction rollback and replay tests. |
+| PostgreSQL repository/schema | Implemented; migration and PostgreSQL tests pass | `decision_store.py`, Alembic `0001`-`0003`; test suite runs against the explicitly authorized configured database | Does not establish managed availability, backup, restore, or production operational readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
+| Durable final decision ledger | Implemented but decision path remains blocked | Transactional `finalize_application_case()`, `decisions`, and append-only `security_audit_events` | Final decisions are not yet produced through active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Verification gate, evaluator, reviewer UI | Idempotent finalized decision; transaction rollback and replay tests. |
 | Independent KYC | Not implemented | No adapter or result model; caller score only | No independent identity verification. | Provider adapter with normalized, expiring, auditable results. | P0 | Provider/legal selection, data agreements | Cannot evaluate on caller-only status; clear/match/ambiguous/outage tests. |
 | Sanctions/PEP screening | Not implemented | No provider; request defaults false | Material financial-crime and compliance exposure. | Current-list provider with match triage and human escalation. | P0 | Jurisdiction, provider and policy approval | Matches block; ambiguous/provider unavailable route to controlled review, never clear. |
 | Fraud verification | Not implemented | Caller supplies scores; no independent model/service | Fraud rejection inputs can be fabricated. | Versioned fraud provider/feature service and evidence record. | P0 | Provider/model governance | Only trusted provider result can feed rule engine; provenance and failure tests. |
 | UBO verification | Not implemented | Boolean default true; no ownership entity/provider | Corporate approvals may lack ownership verification. | Ownership graph, registry/provider evidence and reviewer workflow. | P0 | Entity policy and jurisdiction | Missing/mismatched owners block or review; all owners traceable to evidence. |
 | Case evaluation | Blocked by dependency | Explicit unconditional guard; API 503 on otherwise eligible case | No recommendation generated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | KYC/AML/fraud/UBO integrations | Required fresh results before evaluation; stable policy/version-bound evaluation and negative tests. |
 | Finalization / human decision | Blocked by dependency | Explicit guard before final ledger write | No active case can reach final state. | Atomic, idempotent finalization with reviewer authorization and immutable audit. | P0 | Verified evaluation, identity, UI | Gate cannot be bypassed by role/client flags; transaction, retry, and override tests. |
-| Multi-document case schema | Implemented; PostgreSQL-backed tests exercised | PostgreSQL case/document/snapshot/evaluation tables; database-backed pytest run had no skips, but the test fixture truncates ledger tables | Store test coverage ran, but the destructive fixture was pointed at the configured `.env` database; migration and restore behavior remain unverified. | Migration-backed schema and retention-tested store. | P1 | Disposable PostgreSQL, migration tool | Integration tests pass on an isolated DB and restore/migration matrix. |
+| Multi-document case schema | Implemented; PostgreSQL-backed tests pass | PostgreSQL case/document/snapshot/evaluation tables; fixtures clean test rows after use | Operational migration/restore behavior still needs staging validation. | Migration-backed schema and retention-tested store. | P1 | Disposable PostgreSQL, migration tool | Integration tests pass on an isolated DB and restore/migration matrix. |
 | Income evidence policy | Implemented but unverified | Unit tests; reviewer-entered evidence models and calculations | Income amount can be mis-entered; no document value comparison. | Provenance-linked extraction + reviewer correction + policy versioning. | P1 | Document extraction/UI, credit-policy sign-off | Source values reproducibly verified and policy cases approved by risk owner. |
 | Vision candidate extraction | Failing | Prior deployed synthetic output had null values/pages; local implementation has candidate parser | Candidate values may not be usable; reviewer must check originals. | Validated OCR/Vision with source coordinates, calibrated confidence, fallback and review. | P0 | Known deployment revision, GPU capacity, test corpus | Deployed synthetic/representative set meets agreed field/page/evidence thresholds. |
 | PDF text and table processing | Partially implemented | Parser helper exists; active case API does not persist tables | Statements/tables are not structured case evidence. | Text/OCR/table extraction with normalized provenance. | P1 | Document schema and extraction evaluation | Multi-page table fixtures persist row/cell provenance and reconcile to originals. |
 | Private document storage | Implemented but unverified | Neon S3 client; local settings present; no live I/O test | Upload/download/retention can fail in deploy. | Private bucket, least-privilege keys, encryption and operational lifecycle tests. | P0 | Neon bucket/Modal secret | Staging upload/download/delete, permissions, outage and retention checks pass. |
 | 90-day retention | Implemented but unverified | Expiry fields and scheduled cleanup source; unit test available | Expired PII may remain if job/storage fails. | Monitored idempotent cleanup, retry/DLQ, backup/legal-hold policy. | P0 | Storage connectivity, schedule, data policy | Deployed expiry fixture is deleted; failure is alerted and retried; audit evidence retained. |
-| Authentication and reviewer identity | Partially implemented | Shared static API keys and three fixed user IDs | Audit logs do not identify the human decision maker. | OIDC/JWT identity, per-person RBAC, MFA/SSO as required, rotation. | P0 | Identity provider and frontend BFF | Person identity and authorization are server-validated and audited across all routes. |
+| Authentication and reviewer identity | Implemented; production IdP unconfigured | JWT/OIDC verifier, database-backed roles and revocations, MFA freshness, per-person ownership, admin user management, migration `0003` | No target IdP/JWKS or browser/BFF deployment has been configured; first ADMIN needs controlled bootstrap. | Configure OIDC/JWKS and exercise onboarding/rotation in staging. | P0 | Identity provider and frontend BFF | Signed issuer tokens, per-person authorization, MFA and audit pass in deployed staging. |
 | Frontend case workflow | Not implemented | Disabled Gradio action; no web client tracked | No operator can use the new lifecycle through bundled UI. | Secure BFF and case-management/review console. | P0 | API verification and UX contract | Browser E2E covers create-to-review; API keys never reach browser. |
 | Audio ingestion/transcription | Not implemented | No audio route or transcription worker | Oral application details cannot be ingested as evidence. | Optional consented async transcription and reviewer confirmation. | P2 | Product/privacy decision, provider | Explicit user consent, transcript provenance/confidence and correction tests. |
 | Text LLM advisory | Implemented but unverified | Modal worker source and historical smoke-test note; no current live check | Cold starts/model availability and INR behavior unproven for deployed code. | Versioned advisory, deterministic controls and monitored timeouts. | P1 | Modal GPU, model/version and validation corpus | Current deployed smoke and evaluation corpus pass; LLM cannot relax binding result. |
@@ -1026,16 +1056,13 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 
 ### 18.2 Security and access control
 
-**Replace shared role keys with individual identity**
+**Phase 2 individual identity controls are implemented**
 
-- Existing: `src/api/auth.py`, `src/api/main.py`, `src/common/config.py`.
-- New: OIDC/JWT verifier or trusted BFF identity module, user/role mapping, key rotation and
-  audit identity persistence.
-- Dependencies: identity provider, role owners and frontend architecture.
-- API/database: derive `user_id` from signed claims, not a role key; preserve role-specific
-  permissions and least privilege.
-- Acceptance/tests: forged/expired tokens fail; per-person case ownership, reviewer action and
-  administrator override are auditable; all API endpoints have explicit authorization tests.
+- Implemented: OIDC/JWKS JWT validation, database identity and role resolution, individual case
+  ownership, MFA freshness, identity administration, revocation checks, maker-checker separation,
+  and migration-backed audit persistence.
+- Remaining: configure a real issuer/JWKS and first ADMIN, connect the frontend/BFF, and verify
+  the role/MFA setup in staging. Shared API keys cannot authenticate human routes.
 
 **Harden upload and sensitive-data operations**
 
@@ -1191,8 +1218,8 @@ listing.
 1. Which countries and applicant/entity types are in the initial supported underwriting scope?
 2. Which KYC, sanctions/PEP, fraud, registry/UBO providers are approved, and what are their
    result semantics, data locations, service levels, and freshness periods?
-3. What identity provider, person-level roles, maker-checker rules, MFA, and administrator
-   responsibilities are required?
+3. Which OIDC issuer, audience, identity claims, role assignments, MFA enrollment process, and
+   administrator bootstrap/rotation controls will be approved for staging and production?
 4. Which data classes may be retained indefinitely in final decisions, audit logs, backups,
    model telemetry, and provider records? What legal holds or erasure obligations apply?
 5. Which documents and tables are mandatory by product/entity? Which figures require a second
@@ -1235,8 +1262,9 @@ cannot guarantee these anchors remain current after code changes.
   `src/api/main.py:527`, `src/api/main.py:550`, `src/api/main.py:563`.
 - Decision ledger routes: `src/api/main.py:574`, `src/api/main.py:589`,
   `src/api/main.py:601`.
-- API-key roles and identity mapping: `src/api/auth.py:18`, `src/api/auth.py:29`,
-  `src/api/auth.py:37`, `src/api/auth.py:54`.
+- JWT identity, OIDC key resolution, MFA dependencies, and role checks: `src/api/auth.py`.
+- Identity/maker-checker contracts and persistence: `src/common/identity_schemas.py`,
+  `src/engine/decision_store.py`, `alembic/versions/0003_identity_rbac_maker_checker.py`.
 - Request IDs, response headers, and local rate limiter: `src/api/middleware.py:35`,
   `src/api/middleware.py:64`.
 - Settings, database/security validation and storage-configured property:

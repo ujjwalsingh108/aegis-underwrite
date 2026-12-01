@@ -3,15 +3,19 @@ API integration tests: auth/RBAC, validation, the end-to-end decision flow, the 
 document upload and error sanitisation.
 """
 
+import uuid
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
+import jwt
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
+from src.api.auth import AuthenticatedUser, get_current_user
 from src.api.main import app, get_orchestrator, get_store
 from src.api.middleware import underwriting_limiter
 from src.common.config import settings
@@ -23,9 +27,58 @@ from src.common.schemas import (
 from src.engine.orchestrator import PipelineOrchestrator
 from tests.conftest import LEDGER_TABLES, PG_URL, requires_db
 
-ADMIN = {"X-API-Key": settings.master_api_key.get_secret_value()}
-UNDERWRITER = {"X-API-Key": settings.underwriter_api_key.get_secret_value()}
-AUDITOR = {"X-API-Key": settings.auditor_api_key.get_secret_value()}
+_JWT_SECRET = settings.auth_jwt_secret.get_secret_value()
+_TEST_USERS = [
+    ("admin-1", "oidc-admin", "admin@example.test", "Test Admin", "ADMIN", True),
+    ("underwriter-a", "oidc-underwriter-a", "underwriter-a@example.test", "Underwriter A", "UNDERWRITER", True),
+    ("underwriter-b", "oidc-underwriter-b", "underwriter-b@example.test", "Underwriter B", "UNDERWRITER", True),
+    ("senior-1", "oidc-senior", "senior@example.test", "Senior Underwriter", "SENIOR_UNDERWRITER", True),
+    ("checker-1", "oidc-checker", "checker@example.test", "Checker", "CHECKER", True),
+    ("auditor-1", "oidc-auditor", "auditor@example.test", "Auditor", "AUDITOR", True),
+    ("no-mfa", "oidc-no-mfa", "no-mfa@example.test", "No MFA", "UNDERWRITER", False),
+]
+
+
+def _token_header(
+    user_id: str,
+    *,
+    auth_time: int | None = None,
+    amr: list[str] | None = None,
+    claims: dict | None = None,
+) -> dict[str, str]:
+    record = next(user for user in _TEST_USERS if user[0] == user_id)
+    now = int(datetime.now(timezone.utc).timestamp())
+    payload = {
+        "iss": settings.auth_jwt_issuer,
+        "aud": settings.auth_jwt_audience,
+        "sub": record[1],
+        "jti": f"test-{user_id}-{uuid.uuid4()}",
+        "email": record[2],
+        "display_name": record[3],
+        "iat": now,
+        "nbf": now - 1,
+        "exp": now + 3600,
+        "auth_time": now if auth_time is None else auth_time,
+        "amr": ["pwd", "totp"] if amr is None else amr,
+    }
+    if claims:
+        payload.update(claims)
+    token = jwt.encode(payload, _JWT_SECRET, algorithm="HS256")
+    return {"Authorization": f"Bearer {token}"}
+
+
+ADMIN = _token_header("admin-1")
+ADMIN_NO_MFA = _token_header("admin-1", amr=["pwd"])
+UNDERWRITER = _token_header("underwriter-a")
+UNDERWRITER_B = _token_header("underwriter-b")
+SENIOR = _token_header("senior-1")
+CHECKER = _token_header("checker-1")
+AUDITOR = _token_header("auditor-1")
+NO_MFA = _token_header("underwriter-a", amr=["pwd"], claims={"auth_time": None})
+STALE_MFA = _token_header(
+    "underwriter-a",
+    auth_time=int(datetime.now(timezone.utc).timestamp()) - settings.mfa_max_age_seconds - 60,
+)
 
 
 @pytest.mark.asyncio
@@ -38,8 +91,29 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
     store.get_case_evaluation = AsyncMock(return_value=MagicMock(snapshot_id="snapshot-1"))
     store.save_case_evaluation = AsyncMock()
     store.finalize_application_case = AsyncMock()
+    store.append_security_audit_event = AsyncMock()
     app.dependency_overrides[get_store] = lambda: store
     app.dependency_overrides[get_orchestrator] = lambda: PipelineOrchestrator(store, llm_enabled=False)
+    users = {
+        ADMIN["Authorization"]: AuthenticatedUser(
+            user_id="admin-1", role="ADMIN", email="admin@example.test",
+            display_name="Test Admin", mfa_enabled=True, mfa_verified=True,
+            mfa_claim_present=True, auth_time=int(datetime.now(timezone.utc).timestamp()),
+            jti="test-admin", token_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        ),
+        UNDERWRITER["Authorization"]: AuthenticatedUser(
+            user_id="underwriter-svc", role="UNDERWRITER",
+            email="underwriter-a@example.test", display_name="Underwriter A",
+            mfa_enabled=True, mfa_verified=True, mfa_claim_present=True,
+            auth_time=int(datetime.now(timezone.utc).timestamp()), jti="test-underwriter",
+            token_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        ),
+    }
+
+    async def current_user(request: Request):
+        return users[request.headers["authorization"]]
+
+    app.dependency_overrides[get_current_user] = current_user
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             ready = await client.get("/ready")
@@ -62,6 +136,7 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
     finally:
         app.dependency_overrides.pop(get_store, None)
         app.dependency_overrides.pop(get_orchestrator, None)
+        app.dependency_overrides.pop(get_current_user, None)
     store.save_case_evaluation.assert_not_awaited()
     store.finalize_application_case.assert_not_awaited()
 
@@ -72,8 +147,22 @@ def client():
         pytest.skip(requires_db.kwargs["reason"])
     underwriting_limiter.reset()
     with TestClient(app) as c:
-        c.portal.call(app.state.store.pool.execute, f"TRUNCATE {LEDGER_TABLES}")
-        yield c
+        async def reset_and_seed():
+            await app.state.store.pool.execute(f"TRUNCATE {LEDGER_TABLES}")
+            await app.state.store.pool.executemany(
+                """
+                INSERT INTO users
+                    (user_id, external_subject, email, display_name, role, is_active, mfa_enabled)
+                VALUES ($1, $2, $3, $4, $5, TRUE, $6)
+                """,
+                _TEST_USERS,
+            )
+
+        c.portal.call(reset_and_seed)
+        try:
+            yield c
+        finally:
+            c.portal.call(app.state.store.pool.execute, f"TRUNCATE {LEDGER_TABLES}")
 
 
 class _FakeDocumentStorage:
@@ -128,9 +217,66 @@ def test_request_id_is_propagated(client):
 
 def test_underwrite_requires_valid_key(client, underwrite_payload):
     create_payload = {"applicant_id": "APP-111"}
-    assert client.post("/cases", json=create_payload).status_code in (401, 403)
+    assert client.post("/cases", json=create_payload).status_code == 401
     bad = client.post("/cases", json=create_payload, headers={"X-API-Key": "nope"})
     assert bad.status_code == 401
+
+
+def test_legacy_api_key_cannot_impersonate_a_human(client):
+    response = client.get("/auth/me", headers={"X-API-Key": "test-master-key-0000000000"})
+    assert response.status_code == 401
+
+
+def test_bearer_token_is_not_written_to_request_logs(client, caplog):
+    token = UNDERWRITER["Authorization"].split(" ", 1)[1]
+    response = client.get("/auth/me", headers=UNDERWRITER)
+    assert response.status_code == 200
+    assert token not in caplog.text
+
+
+def test_user_role_administration_requires_mfa_and_is_audited(client):
+    provisioned = client.post(
+        "/admin/users",
+        json={
+            "external_subject": "oidc-new-checker",
+            "email": "new-checker@example.test",
+            "display_name": "New Checker",
+            "role": "CHECKER",
+            "reason": "Provision checker for independent review",
+        },
+        headers=ADMIN,
+    )
+    assert provisioned.status_code == 200, provisioned.text
+    identity = provisioned.json()
+    assert identity["role"] == "CHECKER"
+    assert identity["mfa_enabled"] is False
+
+    denied = client.patch(
+        f"/admin/users/{identity['user_id']}",
+        json={"mfa_enabled": True, "reason": "Enrollment completed"},
+        headers=ADMIN_NO_MFA,
+    )
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["code"] in {"mfa_required", "mfa_step_up_required"}
+
+    updated = client.patch(
+        f"/admin/users/{identity['user_id']}",
+        json={"mfa_enabled": True, "reason": "Enrollment completed"},
+        headers=ADMIN,
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["mfa_enabled"] is True
+    assert client.patch(
+        "/admin/users/admin-1",
+        json={"is_active": False, "reason": "self disable"},
+        headers=ADMIN,
+    ).status_code == 409
+    assert app.state.store.pool is not None
+    audit_count = client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT COUNT(*) FROM security_audit_events WHERE event_type LIKE 'USER_%'",
+    )
+    assert audit_count == 2
 
 
 def test_auditor_cannot_underwrite(client, underwrite_payload):
@@ -252,14 +398,17 @@ def test_unhandled_errors_are_sanitized(client, monkeypatch):
 
 
 def test_rate_limit(client, monkeypatch):
-    monkeypatch.setattr(underwriting_limiter, "limit", 2)
-    codes = [
-        client.post(
-            "/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER
-        ).status_code
-        for _ in range(3)
-    ]
-    assert codes == [200, 200, 429]
+    monkeypatch.setattr(underwriting_limiter, "limit", 1)
+    first = client.post(
+        "/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER
+    )
+    limited = client.post(
+        "/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER
+    )
+    other_person = client.post(
+        "/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER_B
+    )
+    assert [first.status_code, limited.status_code, other_person.status_code] == [200, 429, 200]
 
 
 def _months(count):
@@ -321,13 +470,20 @@ def _case_with_documents(client, monkeypatch):
     return case_id, documents
 
 
-def _confirm(client, case_id, application, evidence, *, headers=UNDERWRITER, override=None):
+def _confirm(
+    client, case_id, application, evidence, *, headers=UNDERWRITER,
+    approved_override_request_id=None,
+):
+    payload = {
+        "currency": "INR",
+        "application": application,
+        "income_evidence": evidence,
+    }
+    if approved_override_request_id is not None:
+        payload["approved_override_request_id"] = approved_override_request_id
     return client.post(
         f"/cases/{case_id}/confirm",
-        json={
-            "currency": "INR", "application": application,
-            "income_evidence": evidence, "income_override": override,
-        },
+        json=payload,
         headers=headers,
     )
 
@@ -381,21 +537,101 @@ def test_income_missing_conflicts_and_invalid_sources_block_confirmation(
     assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
 
 
-def test_admin_income_override_is_audited_and_requires_later_admin_review(client, underwrite_payload):
+def test_income_override_requires_distinct_mfa_checker_approval(client, underwrite_payload):
     case = client.post("/cases", json={"applicant_id": "APP-111"}, headers=UNDERWRITER).json()["case_id"]
-    override = {"monthly_income": "9500", "reason": "Reviewed alternative evidence"}
-    assert _confirm(client, case, underwrite_payload, None, override=override).status_code == 403
-    assert _confirm(client, case, underwrite_payload, None, headers=ADMIN,
-                    override={**override, "reason": "  "}).status_code == 422
-    assert _confirm(client, case, underwrite_payload, None, headers=ADMIN,
-                    override={**override, "monthly_income": 0}).status_code == 422
-    confirmed = _confirm(client, case, underwrite_payload, None, headers=ADMIN, override=override)
+    direct = client.post(
+        f"/cases/{case}/confirm",
+        json={
+            "currency": "INR", "application": underwrite_payload, "income_evidence": None,
+            "income_override": {"monthly_income": "9500", "reason": "caller claim"},
+        },
+        headers=ADMIN,
+    )
+    assert direct.status_code == 422
+
+    pending = client.post(
+        f"/cases/{case}/maker-checker-requests",
+        json={
+            "action_type": "INCOME_EVIDENCE_OVERRIDE",
+            "payload": {"monthly_income": "9500"},
+            "reason": "Reviewed alternative evidence",
+        },
+        headers=UNDERWRITER,
+    )
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["status"] == "PENDING"
+    request_id = pending.json()["request_id"]
+
+    self_review = client.post(
+        f"/maker-checker-requests/{request_id}/decision",
+        json={"decision": "APPROVED", "reason": "self review"},
+        headers=UNDERWRITER,
+    )
+    assert self_review.status_code == 403
+
+    reviewed = client.post(
+        f"/maker-checker-requests/{request_id}/decision",
+        json={"decision": "APPROVED", "reason": "Independent review complete"},
+        headers=CHECKER,
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    confirmed = _confirm(
+        client, case, underwrite_payload, None,
+        approved_override_request_id=request_id,
+    )
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["document_ids"] == []
     snapshot = client.get(f"/cases/{case}/snapshot", headers=ADMIN)
     assert snapshot.status_code == 200
     assert snapshot.json()["income_override"]["reason"] == "Reviewed alternative evidence"
     assert client.post(f"/cases/{case}/evaluate", headers=ADMIN).status_code == 503
+
+    admin_case = client.post(
+        "/cases", json={"applicant_id": "APP-ADMIN"}, headers=ADMIN
+    ).json()["case_id"]
+    admin_request = client.post(
+        f"/cases/{admin_case}/maker-checker-requests",
+        json={
+            "action_type": "INCOME_EVIDENCE_OVERRIDE",
+            "payload": {"monthly_income": "10000"},
+            "reason": "Admin maker request",
+        },
+        headers=ADMIN,
+    ).json()["request_id"]
+    admin_self_review = client.post(
+        f"/maker-checker-requests/{admin_request}/decision",
+        json={"decision": "APPROVED", "reason": "admin self review"},
+        headers=ADMIN,
+    )
+    assert admin_self_review.status_code == 403
+
+
+def test_policy_exception_requests_cannot_create_clean_approval_or_override_protected_results(client):
+    case = client.post(
+        "/cases", json={"applicant_id": "APP-POLICY"}, headers=UNDERWRITER
+    ).json()["case_id"]
+    base = {
+        "action_type": "POLICY_EXCEPTION_OVERRIDE",
+        "reason": "Written policy review",
+    }
+    clean_approval = client.post(
+        f"/cases/{case}/maker-checker-requests",
+        json={
+            **base,
+            "payload": {"requested_outcome": "APPROVE", "policy_codes": ["DSCR"]},
+        },
+        headers=UNDERWRITER,
+    )
+    assert clean_approval.status_code == 422
+    protected = client.post(
+        f"/cases/{case}/maker-checker-requests",
+        json={
+            **base,
+            "payload": {"requested_outcome": "CONDITIONAL_APPROVAL", "policy_codes": ["FRAUD"]},
+        },
+        headers=UNDERWRITER,
+    )
+    assert protected.status_code == 403
 
 
 @pytest.mark.parametrize("role", [UNDERWRITER, ADMIN])
@@ -432,6 +668,50 @@ def test_case_reopen_requires_new_confirmation_and_evaluation(client, monkeypatc
     assert client.post(f"/cases/{case}/finalize", json={}, headers=ADMIN).status_code == 409
     assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
     assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 503
+
+
+def test_underwriters_cannot_read_or_mutate_another_persons_case(client, monkeypatch):
+    created = client.post(
+        "/cases", json={"applicant_id": "APP-B"}, headers=UNDERWRITER_B
+    )
+    assert created.status_code == 200, created.text
+    case_id = created.json()["case_id"]
+    assert client.get(f"/cases/{case_id}", headers=UNDERWRITER).status_code == 403
+    assert client.get(f"/cases/{case_id}/documents", headers=UNDERWRITER).status_code == 403
+    assert client.post(
+        f"/cases/{case_id}/documents/link",
+        json={"document_id": "not-owned"},
+        headers=UNDERWRITER,
+    ).status_code == 403
+    monkeypatch.setattr(
+        app.state.store,
+        "get",
+        AsyncMock(return_value=MagicMock(decided_by="underwriter-b")),
+    )
+    assert client.get("/decisions/other-reviewer-decision", headers=UNDERWRITER).status_code == 403
+
+
+def test_auditor_is_read_only_on_case_workflow(client):
+    created = client.post(
+        "/cases", json={"applicant_id": "APP-AUDIT"}, headers=UNDERWRITER
+    )
+    case_id = created.json()["case_id"]
+    assert client.get(f"/cases/{case_id}", headers=AUDITOR).status_code == 200
+    assert client.post(
+        "/cases", json={"applicant_id": "APP-AUDIT-2"}, headers=AUDITOR
+    ).status_code == 403
+    assert client.post(f"/cases/{case_id}/reopen", headers=AUDITOR).status_code == 403
+
+
+def test_sensitive_routes_reject_missing_or_stale_mfa(client, monkeypatch, underwrite_payload):
+    case, docs = _case_with_documents(client, monkeypatch)
+    evidence = _salary_evidence(*docs)
+    assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
+    for headers in (NO_MFA, STALE_MFA):
+        response = client.post(f"/cases/{case}/finalize", json={}, headers=headers)
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] in {"mfa_required", "mfa_step_up_required"}
+        assert client.post(f"/cases/{case}/reopen", headers=headers).status_code == 403
 
 
 def test_business_income_and_short_bank_history_route_to_manual_review(
@@ -505,7 +785,7 @@ def test_client_cannot_inject_nonfinite_values_or_income_results(client, monkeyp
               "income_result": {"monthly_income": "9500", "blocked_reasons": []}},
         headers=UNDERWRITER,
     )
-    assert response.status_code == 409
+    assert response.status_code == 422
 
 
 def test_link_existing_document_and_case_ownership(client, monkeypatch):

@@ -20,9 +20,21 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response, StreamingResponse
 
-from src.api.auth import AuthenticatedUser, RoleChecker, UserRole
+from src.api.auth import AuthenticatedUser, RoleChecker, UserRole, require_mfa
 from src.api.middleware import RequestContextMiddleware, enforce_rate_limit
 from src.common.config import settings
+from src.common.identity_schemas import (
+    IdentityRecord,
+    MakerCheckerAction,
+    MakerCheckerCreateRequest,
+    MakerCheckerDecisionRequest,
+    MakerCheckerRequest,
+    MakerCheckerStatus,
+    PolicyExceptionPayload,
+    SecurityAuditEvent,
+    UserAccessUpdateRequest,
+    UserProvisionRequest,
+)
 from src.common.logger import get_logger, request_id_ctx
 from src.common.schemas import (
     ApplicationCase,
@@ -35,6 +47,7 @@ from src.common.schemas import (
     DecisionRecord,
     DocumentExtractionResponse,
     FinalizeCaseRequest,
+    IncomeOverride,
     StoredDocumentExtraction,
     UnderwritingDecision,
 )
@@ -46,6 +59,12 @@ from src.engine.decision_store import (
     DocumentExtractionForbiddenError,
     DocumentExtractionNotConfirmableError,
     DocumentExtractionNotFoundError,
+    IdentityConflictError,
+    IdentityLastAdminError,
+    IdentityNotFoundError,
+    MakerCheckerNotFoundError,
+    MakerCheckerSeparationError,
+    MakerCheckerStateError,
     create_decision_store,
 )
 from src.engine.orchestrator import (
@@ -97,7 +116,7 @@ app = FastAPI(
     title="Aegis Underwriting API",
     description=(
         "Deterministic, explainable loan underwriting with a non-binding LLM advisory review. "
-        "Authenticate with the `X-API-Key` header."
+        "Authenticate human workflows with an individual OIDC Bearer JWT."
     ),
     version="1.1.0",
     lifespan=lifespan,
@@ -126,15 +145,24 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["X-API-Key", "Content-Type", "X-Request-ID"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
 )
 
 
 # --- RBAC Role Guards ---
-allow_underwriting = RoleChecker([UserRole.ADMIN, UserRole.UNDERWRITER])
-allow_audit_read = RoleChecker([UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.AUDITOR])
+allow_underwriting = RoleChecker(
+    [UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER]
+)
+allow_reviewing = RoleChecker(
+    [UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER, UserRole.CHECKER]
+)
+allow_admin = RoleChecker([UserRole.ADMIN])
+allow_audit_read = RoleChecker(
+    [UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER, UserRole.AUDITOR]
+)
+allow_any_authenticated_role = RoleChecker(list(UserRole))
 
 
 @app.exception_handler(ApplicationCaseNotFoundError)
@@ -148,6 +176,35 @@ async def not_found_handler(request: Request, exc: Exception) -> JSONResponse:
 @app.exception_handler(DocumentExtractionNotConfirmableError)
 async def case_conflict_handler(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(MakerCheckerNotFoundError)
+async def maker_checker_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "Maker-checker request not found."})
+
+
+@app.exception_handler(MakerCheckerSeparationError)
+async def maker_checker_separation_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"detail": {"code": "maker_checker_separation", "message": str(exc)}},
+    )
+
+
+@app.exception_handler(MakerCheckerStateError)
+async def maker_checker_state_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(IdentityConflictError)
+@app.exception_handler(IdentityLastAdminError)
+async def identity_conflict_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(IdentityNotFoundError)
+async def identity_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "User identity not found."})
 
 
 @app.exception_handler(CaseAuthorizationError)
@@ -235,10 +292,75 @@ async def readiness_check(store: DecisionRepository = Depends(get_store)) -> JSO
 
 @app.get("/auth/me", response_model=AuthenticatedUser, tags=["auth"])
 async def read_current_user(
-    current_user: AuthenticatedUser = Depends(allow_audit_read),
+    current_user: AuthenticatedUser = Depends(allow_any_authenticated_role),
 ) -> AuthenticatedUser:
     """Returns the authenticated caller's identity and assigned RBAC role."""
     return current_user
+
+
+@app.get(
+    "/admin/users",
+    response_model=list[IdentityRecord],
+    tags=["identity administration"],
+    dependencies=[Depends(require_mfa)],
+)
+async def list_user_identities(
+    limit: int = Query(100, ge=1, le=500),
+    _: AuthenticatedUser = Depends(allow_admin),
+    store: DecisionRepository = Depends(get_store),
+) -> list[IdentityRecord]:
+    return await store.list_user_identities(limit)
+
+
+@app.post(
+    "/admin/users",
+    response_model=IdentityRecord,
+    tags=["identity administration"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def provision_user_identity(
+    request: UserProvisionRequest,
+    actor: AuthenticatedUser = Depends(allow_admin),
+    store: DecisionRepository = Depends(get_store),
+) -> IdentityRecord:
+    return await store.create_user_identity(
+        request.external_subject,
+        request.email,
+        request.display_name,
+        request.role,
+        actor.user_id,
+        actor.role,
+        request.reason,
+    )
+
+
+@app.patch(
+    "/admin/users/{user_id}",
+    response_model=IdentityRecord,
+    tags=["identity administration"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def update_user_identity(
+    user_id: str,
+    request: UserAccessUpdateRequest,
+    actor: AuthenticatedUser = Depends(allow_admin),
+    store: DecisionRepository = Depends(get_store),
+) -> IdentityRecord:
+    if user_id == actor.user_id:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "self_access_change_denied", "message": "Use a different administrator to change your own access."},
+        )
+    return await store.update_user_identity(
+        user_id,
+        request.role,
+        request.is_active,
+        request.mfa_enabled,
+        actor.user_id,
+        actor.role,
+        datetime.now(timezone.utc),
+        request.reason,
+    )
 
 
 # --- Underwriting ---
@@ -500,16 +622,153 @@ async def confirm_case(
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
     orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
 ) -> ConfirmedInputSnapshot:
     await _authorized_case(case_id, user, store)
-    if request.income_override is not None and user.role != UserRole.ADMIN:
-        raise CaseAuthorizationError()
+    income_override: IncomeOverride | None = None
+    if request.approved_override_request_id is not None:
+        approved = await store.get_maker_checker_request(request.approved_override_request_id)
+        if (
+            approved is None
+            or approved.case_id != case_id
+            or approved.maker_user_id != user.user_id
+            or approved.action_type != MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE
+            or approved.status != MakerCheckerStatus.APPROVED
+            or approved.checker_user_id == approved.maker_user_id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "approved_override_required", "message": "A distinct checker-approved override is required."},
+            )
+        income_override = IncomeOverride(
+            monthly_income=approved.payload["monthly_income"],
+            reason=approved.maker_reason,
+        )
     documents = [item.document for item in await store.list_case_documents(case_id)]
     errors = await _reference_errors(request, documents, storage)
     return await orchestrator.confirm_case(
         case_id, request, confirmed_by=user.user_id, role=user.role.value,
         document_ids=[document.document_id for document in documents], reference_errors=errors,
+        income_override=income_override,
+        approved_override_request_id=request.approved_override_request_id,
     )
+
+
+@app.post(
+    "/cases/{case_id}/maker-checker-requests",
+    response_model=MakerCheckerRequest,
+    tags=["maker-checker"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def create_maker_checker_request(
+    case_id: str,
+    request: MakerCheckerCreateRequest,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+) -> MakerCheckerRequest:
+    await _authorized_case(case_id, user, store)
+    if request.action_type == MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE:
+        if set(request.payload) != {"monthly_income"}:
+            raise HTTPException(status_code=422, detail="Income override payload must contain monthly_income only.")
+        try:
+            override = IncomeOverride.model_validate(
+                {"monthly_income": request.payload["monthly_income"], "reason": request.reason}
+            )
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Income override payload is invalid.") from None
+        payload = {"monthly_income": str(override.monthly_income)}
+    else:
+        try:
+            policy_payload = PolicyExceptionPayload.model_validate(request.payload)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Policy exception payload is invalid.") from None
+        if any(
+            code.upper().startswith(("SANCTIONS", "PEP", "FRAUD"))
+            for code in policy_payload.policy_codes
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "protected_rejection_non_overridable", "message": "Protected rejection results cannot be overridden."},
+            )
+        payload = policy_payload.model_dump(mode="json")
+
+    now = datetime.now(timezone.utc)
+    return await store.create_maker_checker_request(
+        case_id,
+        request.action_type,
+        payload,
+        user.user_id,
+        user.role,
+        request.reason,
+        now,
+        now + timedelta(days=7),
+        user.mfa_verified,
+    )
+
+
+@app.get(
+    "/maker-checker-requests",
+    response_model=list[MakerCheckerRequest],
+    tags=["maker-checker"],
+)
+async def list_pending_maker_checker_requests(
+    limit: int = Query(100, ge=1, le=500),
+    _: AuthenticatedUser = Depends(allow_reviewing),
+    store: DecisionRepository = Depends(get_store),
+) -> list[MakerCheckerRequest]:
+    return await store.list_pending_maker_checker_requests(limit)
+
+
+@app.get(
+    "/maker-checker-requests/{request_id}",
+    response_model=MakerCheckerRequest,
+    tags=["maker-checker"],
+)
+async def get_maker_checker_request(
+    request_id: str,
+    user: AuthenticatedUser = Depends(allow_any_authenticated_role),
+    store: DecisionRepository = Depends(get_store),
+) -> MakerCheckerRequest:
+    item = await store.get_maker_checker_request(request_id)
+    if item is None:
+        raise MakerCheckerNotFoundError(request_id)
+    if user.role not in {
+        UserRole.ADMIN,
+        UserRole.SENIOR_UNDERWRITER,
+        UserRole.CHECKER,
+        UserRole.AUDITOR,
+    } and item.maker_user_id != user.user_id:
+        raise CaseAuthorizationError()
+    return item
+
+
+@app.post(
+    "/maker-checker-requests/{request_id}/decision",
+    response_model=MakerCheckerRequest,
+    tags=["maker-checker"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def decide_maker_checker_request(
+    request_id: str,
+    request: MakerCheckerDecisionRequest,
+    user: AuthenticatedUser = Depends(allow_reviewing),
+    orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+) -> MakerCheckerRequest:
+    item = await orchestrator.decide_maker_checker_request(
+        request_id,
+        user.user_id,
+        user.role,
+        request.decision,
+        request.reason,
+        datetime.now(timezone.utc),
+        user.mfa_verified,
+    )
+    if item.status == MakerCheckerStatus.EXPIRED:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "maker_checker_expired", "message": "Maker-checker request expired before review."},
+        )
+    return item
 
 
 @app.get("/cases/{case_id}/snapshot", response_model=ConfirmedInputSnapshot, tags=["cases"])
@@ -549,24 +808,49 @@ async def get_case_evaluation(
 
 @app.post("/cases/{case_id}/finalize", response_model=DecisionRecord, tags=["cases"])
 async def finalize_case(
+    http_request: Request,
     case_id: str, request: FinalizeCaseRequest,
     user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
     orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
 ) -> DecisionRecord:
     await _authorized_case(case_id, user, store)
-    return await orchestrator.finalize_case(
-        case_id, request, reviewed_by=user.user_id, role=user.role.value
-    )
+    try:
+        return await orchestrator.finalize_case(
+            case_id, request, reviewed_by=user.user_id, role=user.role.value
+        )
+    except IndependentVerificationUnavailableError:
+        await store.append_security_audit_event(
+            SecurityAuditEvent(
+                event_id=str(uuid.uuid4()),
+                event_type="CASE_FINALIZATION_BLOCKED",
+                actor_user_id=user.user_id,
+                actor_role=user.role,
+                case_id=case_id,
+                target_id=case_id,
+                outcome="BLOCKED_INDEPENDENT_VERIFICATION",
+                mfa_verified=user.mfa_verified,
+                request_id=http_request.headers.get("X-Request-ID"),
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        raise
 
 
 @app.post("/cases/{case_id}/reopen", response_model=ApplicationCase, tags=["cases"])
 async def reopen_case(
     case_id: str, user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
 ) -> ApplicationCase:
     await _authorized_case(case_id, user, store)
-    await store.reopen_application_case(case_id)
+    await store.reopen_application_case(
+        case_id,
+        actor_user_id=user.user_id,
+        actor_role=user.role,
+        mfa_verified=user.mfa_verified,
+    )
     return await _authorized_case(case_id, user, store)
 
 
@@ -577,31 +861,44 @@ async def list_decisions(
     offset: int = Query(0, ge=0),
     application_id: str | None = Query(None, max_length=64),
     decision: UnderwritingDecision | None = None,
-    _: AuthenticatedUser = Depends(allow_audit_read),
+    user: AuthenticatedUser = Depends(allow_audit_read),
     store: DecisionRepository = Depends(get_store),
 ) -> DecisionPage:
     """Paginated decision history, newest first. Readable by auditors."""
     return await store.list(
-        limit=limit, offset=offset, application_id=application_id, decision=decision
+        limit=limit,
+        offset=offset,
+        application_id=application_id,
+        decision=decision,
+        visible_to_user_id=(
+            user.user_id
+            if user.role in {UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER}
+            else None
+        )
     )
 
 
 @app.get("/decisions/{decision_id}", response_model=DecisionRecord, tags=["decisions"])
 async def get_decision(
     decision_id: str,
-    _: AuthenticatedUser = Depends(allow_audit_read),
+    user: AuthenticatedUser = Depends(allow_audit_read),
     store: DecisionRepository = Depends(get_store),
 ) -> DecisionRecord:
     record = await store.get(decision_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Decision not found.")
+    if (
+        user.role in {UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER}
+        and record.decided_by != user.user_id
+    ):
+        raise CaseAuthorizationError()
     return record
 
 
 @app.get("/decisions/{decision_id}/document", tags=["decisions"])
 async def get_decision_document(
     decision_id: str,
-    _: AuthenticatedUser = Depends(allow_audit_read),
+    user: AuthenticatedUser = Depends(allow_audit_read),
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
 ) -> StreamingResponse:
@@ -609,6 +906,11 @@ async def get_decision_document(
     decision = await store.get(decision_id)
     if decision is None:
         raise HTTPException(status_code=404, detail="Decision not found.")
+    if (
+        user.role in {UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER}
+        and decision.decided_by != user.user_id
+    ):
+        raise CaseAuthorizationError()
     if decision.source_document_id is None:
         raise HTTPException(status_code=404, detail="Decision has no retained source document.")
 

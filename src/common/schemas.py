@@ -333,10 +333,12 @@ class IncomeOverride(BaseModel):
 
 
 class ConfirmCaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     currency: Literal["INR"]
     application: UnderwriteRequest
     income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None
-    income_override: IncomeOverride | None = None
+    approved_override_request_id: str | None = Field(default=None, min_length=1, max_length=64)
 
     @model_validator(mode="after")
     def require_finite_application_values(self) -> "ConfirmCaseRequest":
@@ -369,7 +371,7 @@ class ConfirmedInputSnapshot(BaseModel):
     application: UnderwriteRequest
     document_ids: list[str]
     confirmed_by: str = Field(..., min_length=1, max_length=128)
-    confirmed_by_role: Literal["ADMIN", "UNDERWRITER"] | None = None
+    confirmed_by_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"] | None = None
     confirmed_at: AwareDatetime
     expires_at: AwareDatetime
     income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None

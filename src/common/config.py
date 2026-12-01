@@ -10,10 +10,6 @@ from typing import Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Placeholder values that must never be accepted outside local development.
-_PLACEHOLDER_KEYS = {"MASTER_API_KEY", "UNDERWRITER_API_KEY", "AUDITOR_API_KEY", "", "changeme"}
-_MIN_KEY_LENGTH = 16
-
 Environment = Literal["development", "test", "staging", "production"]
 _ENV_ALIASES = {"dev": "development", "local": "development", "prod": "production", "stage": "staging"}
 
@@ -27,7 +23,8 @@ class AppSettings(BaseSettings):
     environment: Environment = Field(default="development", description="Deployment environment")
     log_level: str = Field(default="INFO", description="Root log level (DEBUG, INFO, WARNING, ...)")
 
-    # Security & API Keys (RBAC)
+    # Deprecated shared keys are retained only for configuration compatibility. Human APIs
+    # authenticate with JWT and never consult these values.
     master_api_key: SecretStr = Field(default=SecretStr("MASTER_API_KEY"), description="Admin key")
     underwriter_api_key: SecretStr = Field(
         default=SecretStr("UNDERWRITER_API_KEY"), description="Underwriter key (may run underwriting)"
@@ -36,12 +33,26 @@ class AppSettings(BaseSettings):
         default=SecretStr("AUDITOR_API_KEY"), description="Read-only compliance/audit key"
     )
 
+    # Individual identity and step-up authentication
+    auth_jwt_issuer: str | None = Field(default=None, description="Exact expected JWT issuer")
+    auth_jwt_audience: str | None = Field(default=None, description="Expected API audience")
+    auth_jwt_secret: SecretStr | None = Field(
+        default=None, description="Local/test HS256 secret only; never use in staging/production"
+    )
+    auth_jwks_url: str | None = Field(
+        default=None, description="OIDC JWKS endpoint; required outside local/test"
+    )
+    mfa_max_age_seconds: int = Field(
+        default=300, ge=30, le=3600, description="Maximum age of a step-up MFA authentication"
+    )
+    allow_legacy_api_keys: bool = Field(
+        default=False,
+        description="Reserved compatibility switch; human workflow routes always require JWT",
+    )
+
     # Frontend Decoupling & Security
     allowed_origins: list[str] = Field(
         default=["http://localhost:3000"], description="CORS allowed origins (JSON list in env)"
-    )
-    auth_jwt_issuer: str | None = Field(
-        default=None, description="Reserved: OAuth2 issuer URL for a future JWT-based get_current_user"
     )
     enable_docs: bool | None = Field(
         default=None, description="Expose /docs and /openapi.json. Defaults to off in production."
@@ -208,26 +219,23 @@ class AppSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_security(self) -> "AppSettings":
-        keys = {
-            "MASTER_API_KEY": self.master_api_key.get_secret_value(),
-            "UNDERWRITER_API_KEY": self.underwriter_api_key.get_secret_value(),
-            "AUDITOR_API_KEY": self.auditor_api_key.get_secret_value(),
-        }
-        # Duplicate keys would silently collapse roles in the key registry (privilege confusion).
-        if len(set(keys.values())) != len(keys):
-            raise ValueError("MASTER_API_KEY, UNDERWRITER_API_KEY and AUDITOR_API_KEY must differ.")
+        jwt_configured = any(
+            (self.auth_jwt_issuer, self.auth_jwt_audience, self.auth_jwt_secret, self.auth_jwks_url)
+        )
+        if jwt_configured and (not self.auth_jwt_issuer or not self.auth_jwt_audience):
+            raise ValueError("AUTH_JWT_ISSUER and AUTH_JWT_AUDIENCE are required with JWT auth.")
+        if self.auth_jwt_secret is not None and self.auth_jwks_url is not None:
+            raise ValueError("Configure either AUTH_JWT_SECRET or AUTH_JWKS_URL, not both.")
 
         if self.environment in ("staging", "production"):
-            weak = [
-                name
-                for name, value in keys.items()
-                if value in _PLACEHOLDER_KEYS or len(value) < _MIN_KEY_LENGTH
-            ]
-            if weak:
-                raise ValueError(
-                    f"Insecure API keys for environment '{self.environment}': {', '.join(weak)} "
-                    f"must be set to random values of at least {_MIN_KEY_LENGTH} characters."
-                )
+            if self.auth_jwt_secret is not None or not self.auth_jwks_url:
+                raise ValueError("Staging/production require asymmetric OIDC JWKS authentication.")
+            if not self.auth_jwt_issuer or not self.auth_jwt_issuer.startswith("https://"):
+                raise ValueError("Staging/production require an HTTPS AUTH_JWT_ISSUER.")
+            if not self.auth_jwks_url.startswith("https://"):
+                raise ValueError("Staging/production require an HTTPS AUTH_JWKS_URL.")
+            if self.allow_legacy_api_keys:
+                raise ValueError("Legacy API keys cannot be enabled in staging/production.")
             if "*" in self.allowed_origins:
                 raise ValueError("ALLOWED_ORIGINS must not contain '*' outside development.")
         return self
