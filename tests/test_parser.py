@@ -4,12 +4,8 @@ src/tests/test_parser.py
 Document parser and verification-metric aggregation.
 """
 
-import pytest
-
 from src.engine.verification import build_verified_metrics, income_variance_pct
 from src.vision.parser import FinancialDocumentParser
-
-VERIFIED = {"kyc_confidence_score": 0.95, "document_tampering_score": 0.01}
 
 
 def test_parser_reads_pdf(tmp_path, blank_pdf_bytes):
@@ -27,26 +23,22 @@ def test_aggregate_metrics_variance_calculation():
         verified_income=8000.0,
         detected_liabilities=3000.0,
         verified_reserves=15000.0,
-        **VERIFIED,
     )
     assert metrics.income_variance_pct == -20.0
     assert any("Income mismatch" in flag for flag in metrics.anomaly_flags)
 
 
-def test_aggregate_metrics_fraud_flags():
-    """Tests compliance triggers (Sanctions, Photoshop metadata)."""
+def test_aggregate_metrics_does_not_infer_verification_outcomes():
     metrics = build_verified_metrics(
         stated_monthly_income=5000.0,
         verified_income=5000.0,
         detected_liabilities=1000.0,
         verified_reserves=10000.0,
-        pep_or_sanctions_hit=True,
-        kyc_confidence_score=0.95,
-        document_tampering_score=0.25,
     )
-    assert len(metrics.anomaly_flags) == 2
-    assert "CRITICAL:" in metrics.anomaly_flags[1]
-    assert "document tampering" in metrics.anomaly_flags[0]
+    assert metrics.pep_or_sanctions_hit is None
+    assert metrics.ubo_verified is None
+    assert metrics.fraud_metrics.kyc_confidence_score is None
+    assert metrics.fraud_metrics.document_tampering_score is None
 
 
 def test_aggregate_metrics_zero_stated_income():
@@ -61,14 +53,5 @@ def test_supplied_flags_are_kept_and_deduplicated():
         detected_liabilities=1000.0,
         verified_reserves=10000.0,
         supplied_flags=["Missing tax transcript", "Missing tax transcript"],
-        **VERIFIED,
     )
     assert metrics.anomaly_flags == ["Missing tax transcript"]
-
-
-def test_verification_scores_are_required():
-    with pytest.raises(TypeError):
-        build_verified_metrics(  # type: ignore[call-arg]
-            stated_monthly_income=1.0, verified_income=1.0,
-            detected_liabilities=1.0, verified_reserves=1.0,
-        )

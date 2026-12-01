@@ -41,8 +41,6 @@ def test_evaluate_ratios_uses_conservative_verified_figures(valid_individual_pro
         verified_income=8000.0,
         detected_liabilities=4000.0,
         verified_reserves=20000.0,
-        kyc_confidence_score=0.99,
-        document_tampering_score=0.0,
     )
     ratios = evaluate_ratios(valid_individual_profile, metrics)
     assert ratios["calculated_dti"] == 0.5             # 4000 / 8000

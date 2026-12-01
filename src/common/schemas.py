@@ -50,13 +50,12 @@ DECISION_SEVERITY: dict[UnderwritingDecision, int] = {
 
 
 class MultimodalFraudMetrics(BaseModel):
-    """Aggregated fraud confidence scores from Vision and Audio agents."""
-    kyc_confidence_score: float = Field(..., ge=0.0, le=1.0, description="1.0 is a perfect match.")
-    document_tampering_score: float = Field(
-        ..., ge=0.0, le=1.0, description="Probability of PDF/image metadata manipulation."
-    )
+    """Optional normalized fraud signals; absent values remain unknown, not clear."""
+
+    kyc_confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    document_tampering_score: float | None = Field(default=None, ge=0.0, le=1.0)
     synthetic_voice_probability: float | None = Field(
-        default=None, ge=0.0, le=1.0, description="Deepfake audio probability if voice was used."
+        default=None, ge=0.0, le=1.0,
     )
 
 
@@ -84,8 +83,8 @@ class ExtractedFinancialMetrics(BaseModel):
     verified_liquid_reserves: float = Field(..., ge=0.0)
     verified_collateral_value: float | None = Field(default=None, ge=0.0)
 
-    pep_or_sanctions_hit: bool = False
-    ubo_verified: bool = True
+    pep_or_sanctions_hit: bool | None = None
+    ubo_verified: bool | None = None
     fraud_metrics: MultimodalFraudMetrics
 
     income_variance_pct: float = Field(..., description="Variance between stated and verified income.")
@@ -114,7 +113,7 @@ class UnderwritingMemo(BaseModel):
     calculated_dscr: float | None = Field(default=None, ge=0.0)
     calculated_ltv: float | None = Field(default=None, ge=0.0)
     liquidity_runway_months: float = Field(..., ge=0.0)
-    overall_fraud_probability: float = Field(default=0.0, ge=0.0, le=1.0)
+    overall_fraud_probability: float | None = Field(default=None, ge=0.0, le=1.0)
 
     approved_loan_amount: float = Field(default=0.0, ge=0.0)
     breached_policies: list[str] = Field(default_factory=list)
@@ -134,7 +133,8 @@ class UnderwritingMemo(BaseModel):
 
         # 2. High fraud probability cannot be auto-approved
         if (
-            self.overall_fraud_probability > settings.max_fraud_probability
+            self.overall_fraud_probability is not None
+            and self.overall_fraud_probability > settings.max_fraud_probability
             and self.decision == UnderwritingDecision.APPROVE
         ):
             raise ValueError(
@@ -157,12 +157,10 @@ class UnderwritingMemo(BaseModel):
 
 
 class UnderwriteRequest(BaseModel):
-    """Incoming application from a frontend or loan origination system.
+    """Reviewer-confirmed financial inputs; verification outcomes are server-owned."""
 
-    Stated figures come from the applicant; verified figures and KYC/fraud scores come from
-    the verification layer (document parsing, KYC vendor). Both are required: the engine will
-    not invent verification results.
-    """
+    model_config = ConfigDict(extra="forbid")
+
     applicant_id: str = Field(..., pattern=ID_PATTERN)
     entity_type: EntityType = EntityType.INDIVIDUAL
     requested_loan_amount: float = Field(..., gt=0.0)
@@ -182,12 +180,6 @@ class UnderwriteRequest(BaseModel):
 
     annual_operating_income: float | None = None
     annual_debt_service: float | None = Field(default=None, ge=0.0)
-
-    kyc_confidence_score: float = Field(..., ge=0.0, le=1.0)
-    document_tampering_score: float = Field(..., ge=0.0, le=1.0)
-    synthetic_voice_probability: float | None = Field(default=None, ge=0.0, le=1.0)
-    pep_or_sanctions_hit: bool = False
-    ubo_verified: bool = True
 
     anomaly_flags: list[Annotated[str, StringConstraints(max_length=200)]] = Field(
         default_factory=list, max_length=25
@@ -324,6 +316,8 @@ class ApplicationCase(BaseModel):
 
 
 class CreateCaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     applicant_id: str = Field(..., pattern=ID_PATTERN)
 
 

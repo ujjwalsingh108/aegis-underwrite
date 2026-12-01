@@ -92,12 +92,12 @@ errors so backend logs can be matched to frontend reports.
 
 ## Important limitation
 
-Independent KYC, sanctions/PEP, fraud and UBO verification is not integrated. Caller-supplied
-scores and flags are **unverified assertions**, not evidence of successful screening. The backend
-currently returns HTTP 503 for evaluation and finalization of otherwise eligible cases, including
-previously evaluated cases and ADMIN users; invalid case states may instead return 409.
-Do not present an approval, fabricate verification scores, offer a bypass,
-or claim the application can be finalized. `/ready` reports ledger connectivity and
+Independent KYC, sanctions/PEP, fraud and UBO providers are not configured. The backend rejects
+caller-supplied verification scores, flags, and verification-result claims; no client endpoint
+creates trusted results. Otherwise eligible cases return HTTP 503 for evaluation and
+finalization, including for ADMIN users; invalid case states may instead return 409. Do not
+present an approval, fabricate verification outcomes, offer a bypass, or claim the application
+can be finalized. `/ready` reports ledger connectivity and
 `independent_verification: "unavailable"`; it does not certify end-to-end readiness.
 
 Vision results are unverified candidates; a reviewer must inspect the original documents and
@@ -134,11 +134,11 @@ are not a replacement for frontend authentication and authorization.
    application's `verified_monthly_income`. The snapshot has an expiry and is returned by
    `GET /cases/{case_id}/snapshot`.
 
-   The current application schema still requires `kyc_confidence_score` and
-   `document_tampering_score`, and defaults `pep_or_sanctions_hit` and `ubo_verified`. These
-   fields do not establish independent verification, regardless of values. Do not invent values
-   to satisfy the schema. Without genuine inputs the confirmation step cannot be completed;
-   the verification gate still blocks all evaluations even if values are supplied.
+   The application schema rejects caller-supplied `kyc_confidence_score`,
+   `document_tampering_score`, `synthetic_voice_probability`, `pep_or_sanctions_hit`,
+   `ubo_verified`, and verification results. Do not send these fields or invent outcomes.
+   Confirmation uses financial and income evidence only; the verification gate still blocks
+   evaluation and finalization.
 
    Salary evidence requires three latest completed months and sufficient matching bank
    statements; business evidence requires two tax years and bank statements. See
@@ -314,11 +314,6 @@ Ratios can be the string `"Infinity"` for zero-debt or zero-income edge cases; r
     "verified_collateral_value": null,
     "annual_operating_income": null,
     "annual_debt_service": null,
-    "kyc_confidence_score": 0.97,
-    "document_tampering_score": 0.02,
-    "synthetic_voice_probability": null,
-    "pep_or_sanctions_hit": false,
-    "ubo_verified": true,
     "anomaly_flags": []
   },
   "income_evidence": {
@@ -346,9 +341,8 @@ Ratios can be the string `"Infinity"` for zero-debt or zero-income edge cases; r
 ```
 
 (`months` above is shortened to one entry; send three.) `month` is the first day of the month.
-`verified_monthly_income` is replaced by the policy-computed income. The KYC/tampering scores
-must be genuine inputs from a real source (see "Important limitation"); the values above are
-placeholders that show the format only.
+`verified_monthly_income` is replaced by the policy-computed income. Do not include
+verification scores or flags; those are not accepted from clients.
 
 Business evidence (`LLC`, `CORP`, `TRUST`): replace `income_evidence` with
 
@@ -368,7 +362,8 @@ Business evidence (`LLC`, `CORP`, `TRUST`): replace `income_evidence` with
 (`years`: exactly two tax years.) ADMIN-only `income_override`:
 `{"monthly_income": "90000", "reason": "written explanation"}`.
 
-`POST /cases/{case_id}/finalize`: `{}` accepts the evaluated decision. An ADMIN change is
+`POST /cases/{case_id}/finalize` is currently blocked with HTTP 503 for otherwise eligible cases.
+If enabled in a future phase, `{}` would accept the evaluated decision. An ADMIN change would be
 `{"decision": "CONDITIONAL_APPROVAL" | "REJECT_CREDIT", "reason": "...", "approved_loan_amount": 1000000}`
 (`approved_loan_amount` > 0, only meaningful for an approval).
 

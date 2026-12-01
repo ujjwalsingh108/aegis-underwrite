@@ -46,6 +46,7 @@ from src.engine.income_policy import (
 )
 from src.engine.pipeline import UnderwritingPipeline
 from src.engine.verification import build_verified_metrics
+from src.engine.verification_policy import VerificationPolicyService
 
 logger = get_logger("orchestrator")
 audit_logger = get_logger("audit")
@@ -96,10 +97,12 @@ class PipelineOrchestrator:
         store: DecisionRepository,
         llm: Any | None = None,
         pipeline: UnderwritingPipeline | None = None,
+        verification_policy: VerificationPolicyService | None = None,
         llm_enabled: bool | None = None,
     ):
         self.store = store
         self.pipeline = pipeline or UnderwritingPipeline()
+        self.verification_policy = verification_policy or VerificationPolicyService()
         self.llm_enabled = settings.llm_review_enabled if llm_enabled is None else llm_enabled
         self._llm = llm
 
@@ -133,11 +136,6 @@ class PipelineOrchestrator:
                 else request.liquid_reserves
             ),
             verified_collateral_value=request.verified_collateral_value,
-            kyc_confidence_score=request.kyc_confidence_score,
-            document_tampering_score=request.document_tampering_score,
-            synthetic_voice_probability=request.synthetic_voice_probability,
-            pep_or_sanctions_hit=request.pep_or_sanctions_hit,
-            ubo_verified=request.ubo_verified,
             supplied_flags=request.anomaly_flags,
         )
 
@@ -297,7 +295,11 @@ class PipelineOrchestrator:
         if changed:
             if role != "ADMIN":
                 raise CaseAuthorizationError("Only an ADMIN may override a decision.")
-            if original == UnderwritingDecision.REJECT_FRAUD or snapshot.application.pep_or_sanctions_hit:
+            trusted_results = await self.store.list_latest_verification_results(case_id)
+            if (
+                original == UnderwritingDecision.REJECT_FRAUD
+                or self.verification_policy.is_protected_rejection(trusted_results)
+            ):
                 raise ApplicationCaseEvidenceError("Fraud or sanctions rejections cannot be overridden.")
             if target not in {
                 UnderwritingDecision.CONDITIONAL_APPROVAL,

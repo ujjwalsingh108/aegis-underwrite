@@ -34,6 +34,7 @@ from src.common.schemas import ApplicantProfile, EntityType  # noqa: E402
 
 PG_URL = os.environ["DATABASE_URL"]
 LEDGER_TABLES = (
+    "verification_history, verification_results, verification_requests, "
     "application_cases, case_documents, case_protected_rejections, case_evaluations, "
     "case_input_snapshots, decisions, document_extractions"
 )
@@ -107,7 +108,5 @@ def underwrite_payload() -> dict:
         "verified_monthly_income": 9500.0,
         "total_monthly_debt": 3000.0,
         "liquid_reserves": 50000.0,
-        "kyc_confidence_score": 0.97,
-        "document_tampering_score": 0.02,
         "anomaly_flags": [],
     }

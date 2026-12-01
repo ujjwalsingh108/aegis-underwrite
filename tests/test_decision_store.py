@@ -457,9 +457,12 @@ async def test_concurrent_cases_cannot_link_the_same_document(store):
 
 
 @requires_db
-async def test_concurrent_cold_starts_create_schema_once():
-    """Several Modal containers starting together must not race on CREATE TABLE."""
-    stores = [PostgresDecisionStore(PG_URL, min_size=0, max_size=1) for _ in range(5)]
+async def test_concurrent_cold_starts_verify_migrated_schema():
+    """Concurrent application startups verify the pre-applied migration revision."""
+    stores = [
+        PostgresDecisionStore(PG_URL, min_size=0, max_size=1)
+        for _ in range(5)
+    ]
     await asyncio.gather(*(s.aopen() for s in stores))
     assert all([await s.aping() for s in stores])
     await asyncio.gather(*(s.aclose() for s in stores))

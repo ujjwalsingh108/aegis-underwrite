@@ -1,192 +1,1308 @@
-# Aegis-Underwrite: Production Readiness Report
+# Aegis Underwrite: Architecture Discovery and Production Readiness
 
-Audit date: 2026-11-20 · Scope: every file in the repository (21 source modules, 9 test modules, config, dataset)
+Assessment date: 2026-12-01
+Repository: `aegis-underwrite`
+Assessment scope: tracked application source, tests, configuration templates, deployment definitions,
+current local configuration presence (values withheld), and read-only Modal app inventory.
 
-> Update, 27 Nov 2026: the original direct-decision routes described in this historical audit
-> are disabled. The API now uses reviewed, income-policy-checked cases with a separate
-> evaluation and finalization step. The Gradio dashboard does not yet support this workflow.
-> Current local changes block eligible case evaluation and finalization with HTTP 503 until independent
-> KYC, sanctions/PEP, fraud and UBO verification is implemented. No ADMIN override bypasses
-> this block. Existing deployed code is not proven to contain this change. Individual reviewer
-> identity, deployed vision GPU, object storage, and the INR-labelled advisory prompt remain
-> unverified. Audio transcription is not implemented.
->
-> Synthetic deployed-vision check: the existing Modal `VisionDocumentExtractor` returned
-> evidence text and currency for three visible INR amounts, but all three values and page
-> numbers were null in two calls. This is a failed extraction check, not production
-> verification. The local changes have not been deployed.
+> **Verdict: not production-ready and not end-to-end usable for underwriting.** The current
+> API deliberately blocks eligible case evaluation and finalization with HTTP 503 because no
+> independent KYC, sanctions/PEP, fraud, or UBO verification integration exists. The user
+> interface is a disabled Gradio placeholder, not a case-management frontend. A deployed Modal
+> app is listed, but that does not verify its code version, required secrets, health, storage,
+> GPU workers, retention job, or complete workflow.
 
-## Verdict
+### Phase 1 implementation update
 
-**Before this work, the repository would not have worked in production.** The gateway booted and `/health` returned 200. But on the deployed GPU image every `/underwrite` call failed: the vLLM worker imported an API that does not exist in the pinned `vllm==0.4.2`. Even with that fixed, the binding decision came from the LLM. It was prompted in a format different from the one it was trained on, and the real rules engine was never called at serve time.
+The verification foundation has since been implemented in the repository: typed verification
+requests/results and per-type status transitions, provider-independent adapter interfaces with
+unconfigured defaults, a fail-closed freshness/trust/completeness policy, case-scoped persistence,
+and Alembic migrations. `UnderwriteRequest` now rejects caller-supplied verification scores,
+flags, and result claims; trusted results cannot be submitted through the API. Startup checks the
+migration revision and no longer mutates the schema. These changes do **not** integrate or
+configure any external KYC, sanctions/PEP, fraud, or UBO provider. Evaluation and finalization
+remain blocked with HTTP 503.
 
-**Current verdict:** Not production-ready. The historical results below describe earlier versions,
-not the current end-to-end deployment. Case evaluation and finalization are deliberately blocked
-without independent verification; the bundled dashboard cannot operate the case workflow.
-Deployed vision, storage, and the full workflow still need verification.
+Current Phase 1 validation used the configured `.env` PostgreSQL database directly (no Docker).
+All test-ledger rows were cleared with explicit authorization; the database is left at Alembic
+revision `0002_verification_persistence` with empty ledger tables. This validates the local
+foundation, not deployment readiness or external-provider behavior.
 
-> What is this system? It is a **loan/credit underwriting engine** (DTI, DSCR, LTV, liquidity, KYC/fraud, sanctions), not an insurance policy system. There is no premium/rating engine and no "list policies" concept. "Policy" here means credit policy. Domain checklist items for insurance pricing are marked N/A below rather than invented.
+## 1. Executive Summary
 
----
+### What exists
 
-## 1. Initial state: what was broken
+- A FastAPI gateway in `src/api/main.py`, deployed as a Modal ASGI function.
+- Shared API-key authentication with ADMIN, UNDERWRITER, and AUDITOR roles. These are shared
+  service identities, not individual human accounts.
+- A PostgreSQL-only decision and case store. Alembic owns schema changes; startup checks the
+  migration revision and does not perform schema DDL.
+- A multi-document case API with evidence upload/linking, human confirmation, expiring input
+  snapshots, optional evaluation records, reviewer finalization, and protected fraud-rejection
+  state.
+- Private S3-compatible object storage support for document originals, and a daily scheduled
+  retention function.
+- A Qwen2-VL Modal GPU worker that returns unverified financial figure candidates, not verified
+  underwriting facts.
+- A separate vLLM text worker intended to provide a non-binding advisory after deterministic
+  rules.
+- Unit and API tests, including synthetic tests for API behavior and local vision-result
+  validation.
 
-### Build & runtime health (before)
+### Verified blockers
 
-| Check | Command | Result | Evidence / file |
-|---|---|---|---|
-| Install | `.venv` present, Python 3.11.9 | PASS (with conflicts) | `pip check`: numpy 1.26.4 vs pyarrow/opencv needing ≥2; protobuf 4.25 vs vllm/opentelemetry |
-| Compile | `python -m compileall src tests` | PASS | n/a |
-| Tests | `pytest` | **FAIL**: 1 collection error, 2 failures, 1 unexpected pass | `tests/test_training.py` could not import (`lora_trainer.py` pulled in `datasets`→`pyarrow`→numpy conflict); `test_api.py` and `test_orchestrator.py` were stale vs code (`.remote` vs `.remote.aio`); xfail in `test_ratio_calculator.py` was already fixed |
-| Lint | `ruff check src tests` | **FAIL**: 101 issues | unused imports, unsorted imports, redefinitions, `raise` without `from` |
-| Typecheck | `mypy src` | not configured | n/a |
-| Start | `uvicorn src.api.main:app` | PASS | `/health` → 200, bad key → 401 |
-| Underwrite on Modal | n/a (static analysis) | **FAIL** | `src/serving/vllm_engine.py` imported `GuidedDecodingParams` and passed `guided_decoding=` to `SamplingParams`. Neither exists in vLLM 0.4.2, which `src/serving/modal_app.py` pins (verified against the v0.4.2 source). Every `generate_memo` call raised `ImportError`. |
-| DB / migrations | n/a | **FAIL**: none | No persistence: decisions could not be retrieved or audited |
-| Env documentation | n/a | **FAIL** | No `.env.example`, and `.gitignore` rule `.env.*` would have ignored one. `config.py` also loaded `.env.example` as a live config fallback. |
+1. `PipelineOrchestrator._require_independent_verification()` always raises
+   `IndependentVerificationUnavailableError`. `evaluate_case()` and `finalize_case()` call it
+   before performing or persisting their work. Valid eligible cases therefore receive HTTP 503
+   for all roles, including ADMIN. Cases failing earlier state/evidence checks can receive 409
+   instead. The gate is explicit code, not an observed provider outage.
+2. Caller-controlled verification trust: **resolved in the Phase 1 implementation update.**
+   The API schema rejects caller-supplied KYC/tampering scores, PEP/sanctions/UBO flags, and
+   result claims; the metrics builder does not consume caller-supplied verification values.
+   No independent provider is configured.
+3. `src/ui/dashboard.py` renders a disabled submit button and a message directing users to the
+   API. There is no separate web frontend in the tracked repository.
+4. The live vision worker was called with synthetic content in an earlier observed check. It
+   quoted the visible amounts and currency but returned null for the amounts and page numbers.
+   The local source now has stronger decoding/parsing and smoke-test assertions, but the
+   deployed app's code version is not established by the read-only app listing. Do not equate
+   that local code with deployed behavior.
+5. The local `.env` was checked without displaying values: environment is `development`, database
+   and object-storage settings are present, and LLM review is enabled. Presence is not
+   connectivity or production validation. Modal lists one deployed `aegis-underwrite` app with
+   zero active tasks; no endpoint, secrets, database, storage, or new GPU health check was
+   performed for this report.
 
-### Critical defects found
+### Validation performed for this assessment
 
-| # | Defect | Location | Impact |
-|---|---|---|---|
-| C1 | vLLM API mismatch (above) | `src/serving/vllm_engine.py` | All LLM inference fails on deploy |
-| C2 | LLM made the binding decision. The deterministic rules engine (`UnderwritingPipeline`), which also generates the training labels, was never called at serve time. Sanctions/fraud rules were not enforced on `/underwrite`, and an LLM `REJECT_*` was passed through as an unexplained adverse action. | `src/api/main.py` | Non-deterministic, unexplainable decisions |
-| C3 | Train/serve prompt skew: the LoRA was trained on the `dataset_generator` format but served three different hand-built prompts | `api/main.py`, `engine/orchestrator.py`, `serving/vllm_engine.py` vs `training/dataset_generator.py` | Adapter sees an out-of-distribution input |
-| C4 | Orchestrator ignored the uploaded document and returned a hardcoded applicant `APP-9921` for every PDF, and it was not wired to any route | `src/engine/orchestrator.py:37-46` | Dead/mock path |
-| C5 | Placeholder API keys (`"MASTER_API_KEY"` etc.) accepted in every environment; duplicate keys silently collapsed roles in the key registry | `src/common/config.py`, `src/api/auth.py` | Privilege escalation |
-| C6 | `500` responses returned `str(e)`; LLM validation errors returned the raw model output (applicant PII) to the client | `src/api/main.py:152-157`, `vllm_engine.py:135` | Internal and PII leakage |
-| C7 | Infinite ratios (zero debt / zero income) serialized as `null`, so a stored memo with infinite runway could not be read back | `src/common/schemas.py` | Data loss / 500s |
-| C8 | Corporate applicant with no financials got `CONDITIONAL_APPROVAL` for the full amount | `src/engine/pipeline.py` waterfall | Credit policy gap |
-| C9 | Ratios computed on *stated* claims; verified figures only affected one income check | `src/engine/ratio_calculator.py` | Applicant-supplied numbers drive DTI/runway |
-| C10 | KYC/tampering defaulted to `0.95` / `0.01` when not supplied | `src/vision/parser.py:55-56` | Fabricated verification results |
-| C11 | `trainer.train(resume_from_checkpoint=True)` raises on a fresh run (no checkpoint) | `src/training/lora_trainer.py:173` | First training run crashes |
-| C12 | Dashboard sent no `X-API-Key` (every call 401), hardcoded a personal Modal URL, showed DTI `0.35` as `0.35%`, and crashed on `null` DTI | `src/ui/dashboard.py` | UI non-functional |
-
-## 2. Completeness audit
-
-| File | Line (before) | Incomplete logic | Severity | Resolution |
-|---|---|---|---|---|
-| `src/engine/orchestrator.py` | 21, 36-46 | Vision agent commented out; hardcoded `parsed_data` placeholder | High | Placeholder removed: figures come from the request, and the PDF text goes to the advisor. **Vision extraction itself remains unimplemented** (manual decision M3). |
-| `src/engine/guardrails.py` | n/a | Empty file | Medium | Implemented LLM-advisory reconciliation guardrail |
-| `src/common/logger.py` | n/a | Empty file | Medium | Implemented structured JSON logger with request-id correlation |
-| `src/vision/__init__.py` | 1 | Milestone note only | Low | Cleaned |
-| `src/api/main.py` | n/a | No decision retrieval/listing, no document upload route, `allow_admin_only` unused | High | Added `/underwrite/document`, `/decisions`, `/decisions/{id}`, `/ready`. Removed unused guard. |
-| `src/vision/parser.py` | 46-57 | Mock default verification scores | High | Scores now required (C10) |
-| Audit logging | n/a | None | High | Ledger + `underwriting_decision` audit log line per decision |
-| Risk scoring | n/a | No `random()`/stub; real ratio + waterfall engine exists | n/a | Kept. No composite credit score exists by design (M5). |
-| Premium / rate engine | n/a | Not part of this product (loan underwriting) | N/A | M6 |
-
-Grep for `TODO|FIXME|XXX|HACK|NotImplemented|APP-9921` in `src/` after the fixes: **0 matches**.
-
-## 3. Duplication report
-
-| Logic | Locations (before) | Kept | Consolidated into |
-|---|---|---|---|
-| Ratio-merge + decision override + memo assembly | `api/main.py:75-151` and `engine/orchestrator.py:59-119` (near-verbatim copies) | Neither; both replaced | `PipelineOrchestrator.underwrite()` + `engine/guardrails.reconcile_with_advisory()` |
-| Prompt construction (4 variants) | `api/main.py:94-110`, `orchestrator.py:63-78`, `vllm_engine.py:153-164`, `dataset_generator.py:62-76` + `lora_trainer.format_prompt` | Training format (what the adapter learned) | `src/common/prompts.py` (`SYSTEM_INSTRUCTION`, `build_input_context`, `to_chatml`, `build_inference_prompt`) |
-| Income variance % | `api/main.py:76-81`, `vision/parser.py:63-68` | parser version (rounded) | `engine/verification.income_variance_pct` |
-| LTV | `engine/pipeline.py:43-45` (unrounded, no zero guard), `ratio_calculator.calculate_ltv` | `ratio_calculator` | Pipeline now uses the ratio engine's value |
-| API-key auth | `api/dependencies.py` (master key only, `!=` comparison) and `api/auth.py` (RBAC, constant-time) | `auth.py` | `dependencies.py` deleted (0 importers) |
-| Fraud-probability aggregation | inline in pipeline | n/a | `pipeline.overall_fraud_probability()` |
-| Thresholds `0.75`, `0.85`, `0.15` | hardcoded in `pipeline.py`, `parser.py` | n/a | `settings.severe_income_shortfall_ratio`, `income_mismatch_flag_ratio`, `tampering_flag_threshold` |
-| `UnderwritingTrainingSample` | in `lora_trainer.py` (with a stray `@dataclass` on a `BaseModel`), never used by the trainer | n/a | `src/common/schemas.py`, now used by `dataset_generator` to validate every row |
-
-There were no `engine_v2` or `old_engine` folders. The duplication was copy-paste between the API and the orchestrator.
-
-## 4. Connections fixed
-
-| From | To | Issue | Fix |
-|---|---|---|---|
-| `POST /underwrite` | `UnderwritingPipeline` | Rules engine not called | Route → `PipelineOrchestrator` → pipeline → guardrail → store |
-| (no route) | `PipelineOrchestrator.process_application` | Orchestrator unreachable | `POST /underwrite/document` |
-| API | persistence | None existed | `DecisionStore`, opened/closed in FastAPI lifespan, injected via `Depends` |
-| `modal_app.gateway_image` | `vision/parser.py` deps | `pypdf`/`pdfplumber` missing from gateway image | Added (the document route would have `ImportError`ed on deploy) |
-| `modal_app.web_endpoint` | Volume | Mounted model volume on a CPU gateway that never reads it | Removed mount |
-| Serving prompt | Training prompt | Skew (C3) | Shared `src/common/prompts.py` |
-| `dataset_generator` | config | Read `os.environ` + `load_dotenv` directly | `settings.groq_api_key` / `settings.groq_model` |
-| `dashboard.py` | API auth | No API key header | `AEGIS_API_KEY` header + new response envelope |
-| `pyproject.toml` | runtime | `python-multipart` (needed for uploads) undeclared | Declared |
-
-## 5. Hardening applied
-
-| Area | What was added | Where |
+| Check | Result | Scope and limitation |
 |---|---|---|
-| Config | Single validated settings object; env aliases; `SecretStr` keys; startup failure on placeholder/short/duplicate keys outside dev; `*` CORS rejected outside dev; bounded thresholds; `extra="ignore"` | `src/common/config.py` |
-| Validation | Bounds on every numeric input (`ge`/`gt`/`le`), ID pattern, flag count/length limits, required KYC/tampering scores, PDF magic-byte + size checks | `src/common/schemas.py`, `src/api/main.py` |
-| Error handling | Global error boundary returning `{"detail","request_id"}` with server-side traceback; LLM errors no longer carry raw output | `src/api/main.py`, `src/serving/vllm_engine.py` |
-| Logging | JSON logs, request-id correlation, access log, per-decision audit event; all `print` removed | `src/common/logger.py`, `src/api/middleware.py` |
-| Security headers | nosniff, frame DENY, no-referrer, CORP, HSTS, `Cache-Control: no-store` (Helmet-equivalent) | `src/api/middleware.py` |
-| CORS | Explicit methods/headers, `X-Request-ID` exposed | `src/api/main.py` |
-| Rate limiting | Sliding window per API identity on underwriting routes (429 + `Retry-After`) | `src/api/middleware.py` |
-| Auth | Constant-time comparison over all keys, bytes-safe (non-ASCII keys no longer 500) | `src/api/auth.py` |
-| Probes | `/health` (liveness), `/ready` (ledger reachable; does not wake the GPU) | `src/api/main.py` |
-| Shutdown | Lifespan closes the store after uvicorn drains requests; vLLM `@modal.exit` retained | `src/api/main.py` |
-| OpenAPI | Tagged routes, typed responses; docs off by default in production | `src/api/main.py` |
-| Explainability | `decision_rule` (stable IDs R1–R7, G1), `decision_reasons`, audit trail entries, `llm_advisory` block | `src/engine/pipeline.py`, `guardrails.py` |
-| Resilience | LLM call has a timeout; LLM failure never fails the request | `src/engine/orchestrator.py` |
-| vLLM compatibility | Structured-output kwargs resolved for any vLLM version (`StructuredOutputsParams` → `GuidedDecodingParams` → Pydantic-only) | `src/serving/vllm_engine.py` |
-| Non-blocking I/O | asyncpg pool for the ledger; PDF parsing runs in worker threads | `decision_store.py`, `orchestrator.py` |
+| Earlier baseline: `python -m pytest -q` without a database URL | 78 passed, 51 skipped | Historical run; PostgreSQL integration tests were skipped. |
+| Earlier baseline: `python -m pytest -q` with `.env` | 128 passed, 1 failed | Historical test-isolation failure, superseded by the passing Phase 1 run below. |
+| Phase 1: `python -m pytest -q` with configured `.env` PostgreSQL | **164 passed, 0 failed, 0 errors, 0 skipped** | Includes unit/API-negative tests, PostgreSQL persistence, clean/legacy migration, downgrade/re-upgrade, and isolated-storage coverage. No Docker was used. |
+| `python -m ruff check src tests` | **Passed** | Final repository lint command. |
+| `python -m mypy src` | **Passed** | 35 source files; mypy notes that untyped function bodies are not checked by default. |
+| Alembic database revision | **`0002_verification_persistence`** | Directly verified after the test run; all ledger tables were empty after authorized cleanup. |
+| Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
+| Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
+| Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
 
-## 6. Final verification (after)
+The historical baseline run used the configured `.env` `DATABASE_URL`; its fixture truncated
+ledger tables. The current Phase 1 run was separately authorized against that same database after
+the user confirmed the ledger was disposable. The fixture truncates all case, document, decision,
+and verification tables before database tests. A final cleanup left those tables empty, and the
+database remains migrated at `0002_verification_persistence`. Never use these fixtures on an
+application or production database without explicit authorization. No connection string or other
+secret is included here.
 
-| Check | Command | Result |
-|---|---|---|
-| Compile | `python -m compileall -q src tests` | PASS |
-| Lint | `ruff check src tests` | PASS: "All checks passed!" |
-| Typecheck | `mypy src --exclude src/ui` | PASS: "no issues found in 26 source files" |
-| Tests | `pytest --cov=src` | PASS: **54 passed**, 73% coverage (uncovered: Modal/GPU/Gradio modules) |
-| Start | `uvicorn src.api.main:app` (ENVIRONMENT=staging, LLM off) | PASS |
-| Existing `.env` | load settings with new validation | PASS (values not printed) |
+## 2. Scope and Assessment Methodology
 
-Live smoke test against the running server:
+The repository was inspected by tracing API route handlers into the orchestrator, income policy,
+deterministic engine, repository transactions, document service, Modal workers, and tests. The
+assessment distinguishes source implementation from a successful deployed test. Configuration
+presence was checked through booleans only; secret values were neither copied nor included.
 
+The reviewed application tree is `src/api`, `src/common`, `src/engine`, `src/serving`,
+`src/training`, `src/ui`, and `src/vision`, plus `tests/`, `pyproject.toml`, `.env.example`,
+`README.md`, and this report. `.env` is local and is not tracked. A frontend application and queue
+definition are absent. Versioned Alembic migrations and provider-independent verification
+adapter interfaces are now present; concrete external verification providers remain unconfigured.
+
+The earlier sections of this report contained results from prior repository states, including
+historical smoke-test claims. Those are not treated as current evidence unless repeated and
+dated here. In particular, a previously recorded successful text-worker smoke test does not
+prove the current deployment's model, code version, or end-to-end workflow.
+
+Evidence labels used below:
+
+- **Implemented** means the path is present in source. It does not imply a deployed test.
+- **Verified** means an explicit test or observed execution supports the stated behavior.
+- **Unverified** means the code/configuration exists but the claimed environment or operational
+  behavior was not tested.
+- **Proposed** means target architecture, not current functionality.
+
+## 3. Application Overview
+
+Aegis is a loan/credit underwriting service. Its API accepts an applicant's stated information,
+uploads documents, requests human-entered evidence confirmation, and defines deterministic
+credit rules with an optional LLM advisory. It is not an insurance premium/rating engine.
+
+The current case workflow is intended to be:
+
+1. Authenticate a request with an API key and resolve a shared role.
+2. Create a draft case for an applicant.
+3. Upload and link one or more PDF, PNG, or JPEG documents.
+4. Render pages, request Vision candidates, persist candidate metadata and the original file.
+5. Let a reviewer inspect the original and manually enter structured application and income data.
+6. Confirm an INR-only, expiring input snapshot and run deterministic income-policy checks.
+7. Evaluate the snapshot through the underwriting rules and optional LLM advisory.
+8. Have a human reviewer finalize a record into the durable decision ledger.
+
+Steps 1-6 are implemented in code, subject to database/storage configuration and human actions.
+Step 7 is intentionally blocked before rule evaluation by the independent-verification gate.
+Step 8 is likewise blocked for eligible cases. The frontend needed to operate the workflow is
+absent.
+
+## 4. Existing Architecture
+
+### 4.1 Existing system context
+
+```mermaid
+flowchart LR
+    U[Underwriter or auditor]
+    BFF[External frontend or BFF - not in repository]
+    TRAIN[Offline dataset and Modal training path]
+    API[FastAPI gateway on Modal]
+    DB[(Neon PostgreSQL)]
+    OBJ[(Private Neon Object Storage)]
+    VIS[Modal Qwen2-VL GPU worker]
+    LLM[Modal vLLM text worker]
+    HF[Hugging Face model registry]
+    GROQ[Groq API - offline dataset generation only]
+    VERIFY[Independent KYC, AML, sanctions, fraud, UBO providers - missing]
+    AUDIO[Speech-to-text provider - missing]
+
+    U --> BFF
+    BFF -->|X-API-Key; API contract documented| API
+    API --> DB
+    API --> OBJ
+    API --> VIS
+    API -.->|case evaluation blocked before advisory| LLM
+    VIS --> HF
+    LLM --> HF
+    GROQ -->|synthetic training data only| TRAIN
+    TRAIN -.->|adapter stored on Modal volume| LLM
+    API -.->|not integrated| VERIFY
+    API -.->|not integrated| AUDIO
 ```
-GET  /health  -> {"status":"ok","environment":"staging"}
-GET  /ready   -> {"status":"ready","llm_review":false}
-POST /underwrite (individual, clean)
-     -> APPROVE  rule=R7_ALL_POLICIES_PASSED  dti=0.2966  runway=17.14  fraud=0.03  approved=250000.0
-POST /underwrite (LLC, sanctions hit)
-     -> REJECT_FRAUD  rule=R1_SANCTIONS_HIT  approved=0.0
-        reasons=['Applicant or beneficial owner matched a sanctions/PEP watchlist.']
-GET  /decisions/{id} (auditor)        -> 200
-GET  /decisions?limit=10 (auditor)    -> total 2 ['REJECT_FRAUD', 'APPROVE']
-POST /underwrite as auditor           -> 403
-POST /underwrite invalid payload      -> 422
-headers: x-request-id, x-content-type-options: nosniff, x-frame-options: DENY, cache-control: no-store
-audit log: {"logger":"aegis.audit","msg":"underwriting_decision","decision_id":"bad273ab-…",
-            "applicant_id":"APP-SMOKE-1","decision":"APPROVE","decision_rule":"R7_ALL_POLICIES_PASSED",…}
+
+### 4.2 Existing component architecture
+
+```mermaid
+flowchart TB
+    subgraph Existing[Existing repository components]
+      ROUTES[FastAPI routes and dependency injection]
+      AUTH[Static API-key role authentication]
+      ORCH[PipelineOrchestrator]
+      INCOME[Income policy]
+      RULES[Deterministic ratio and decision engine]
+      GUARD[LLM advisory reconciliation]
+      REPO[DecisionRepository protocol and PostgreSQL implementation]
+      DOCS[Document validation and page rendering]
+      PARSE[Vision candidate parsing]
+      VISION[Modal Qwen2-VL worker]
+      TEXT[Modal vLLM advisory worker]
+      UI[Gradio placeholder; submit disabled]
+      SCHED[Modal daily cleanup function]
+    end
+    subgraph Infra[Configured infrastructure dependencies]
+      PG[(PostgreSQL)]
+      S3[(S3-compatible private object storage)]
+      GPU[Modal GPU containers]
+    end
+    subgraph Missing[Missing or explicitly blocked]
+      VER[Independent verification adapters]
+      WEB[Case-management frontend]
+      QUEUE[Durable queue and dead-letter handling]
+      AUDIO[Audio transcription]
+    end
+
+    ROUTES --> AUTH
+    ROUTES --> ORCH
+    ORCH --> INCOME
+    ORCH --> RULES
+    ORCH -.->|not reached while gate raises| GUARD
+    ORCH --> REPO
+    ROUTES --> DOCS
+    DOCS --> VISION
+    VISION --> PARSE
+    ROUTES --> REPO
+    REPO --> PG
+    DOCS --> S3
+    VISION --> GPU
+    TEXT --> GPU
+    SCHED --> REPO
+    SCHED --> S3
+    ROUTES -.-> VER
+    UI -.-> WEB
+    ROUTES -.-> QUEUE
+    ROUTES -.-> AUDIO
 ```
 
-**Not verified here:** `modal deploy`, the Qwen2-VL synthetic GPU smoke test (M3), the LoRA training job, the Gradio UI, and graceful shutdown on SIGTERM (Windows `kill` hard-terminates; lifespan shutdown is exercised by the test client). The M2 text-inference smoke test passed separately on Modal.
+### 4.3 Entry points and components
 
-## 7. Remaining manual decisions
+| Entry point / module | Actual responsibility |
+|---|---|
+| `src/api/main.py` | FastAPI app, lifespan, error handling, middleware installation, routes and repository dependency injection. |
+| `src/serving/modal_app.py` | Modal images, secrets, ASGI gateway function, and daily retention function. |
+| `src/serving/vllm_engine.py` | Text-generation Modal class; imports the Vision worker so both workers are registered for deployment. |
+| `src/serving/vision_engine.py` | Qwen2-VL Modal class and synthetic local entrypoint for extraction checks. |
+| `src/ui/dashboard.py` | Gradio placeholder. Its underwriting callback is nonfunctional and its submit button is disabled. |
+| `src/training/dataset_generator.py` | Calls Groq to create synthetic profile/metric examples, labels with the deterministic pipeline, and writes JSONL splits. |
+| `src/training/modal_train.py` | Modal entrypoint loading train/eval JSONL from a Modal volume and saving the LoRA adapter to that volume. |
+| `src/engine/decision_store.py` | PostgreSQL repository, case/document/snapshot/evaluation/decision persistence, and transactions. |
+| `src/vision/document_service.py` | Document validation/rendering, private S3-compatible storage, worker invocation, and expired-object cleanup. |
 
-| # | Decision | Why it needs an owner |
+## 5. Existing Component Inventory
+
+| Component | Source | Current implementation and limitations |
 |---|---|---|
-| M1 | **Durable decision database. Code done (26 Nov 2026), infrastructure pending.** `PostgresDecisionStore` (asyncpg) is used when `DATABASE_URL` is set, and production refuses to start without it. Remaining: provision a managed Postgres reachable from Modal, create the `aegis-database` Modal secret, set backup/retention, and decide on a pooled endpoint if many containers are expected. | Infra/compliance; record-retention rules |
-| M2 | **Complete: Modal GPU text-inference smoke test passed (26 Nov 2026).** After upgrading to vLLM 0.8.5.post1 / PyTorch 2.6.0 with a matching FlashAttention wheel and removing the `torch.load` safety bypass, `generate_memo` logged `smoke_test_ok`; the Modal dashboard confirms the call succeeded on A10G (2m32s cold start, 7.43s execution). This resolves the original Punica failure for the 8960-wide Qwen2.5-1.5B MLP projection. Vision/PDF/image extraction remains out of scope here and is tracked under M3. | GPU smoke verified |
-| M3 | **Implemented; deployed extraction check failed.** The deployed worker returned null amounts and page numbers for a synthetic image despite quoting the visible figures. PDF/PNG/JPEG extraction returns unverified Qwen2-VL candidates; the case workflow requires reviewer-confirmed evidence. Source files, candidates and snapshots have retention metadata and a daily cleanup job, but deployed storage, cleanup and end-to-end operation have not been verified. A successful synthetic test must check actual amounts and page references, not just worker invocation. | Model, storage and deployed workflow verification |
-| M4 | **API contract change.** Direct-decision routes now return HTTP 410; clients must migrate to the multi-document case workflow. The bundled dashboard cannot yet submit cases. | Client coordination |
-| M5 | **Credit-policy sign-off** on behaviour introduced or made explicit: conservative qualifying figures; corporate-without-financials → MANUAL_REVIEW; LLM may only escalate to MANUAL_REVIEW; LLM failure keeps the deterministic decision. Whether to add a composite numeric risk score (none exists; inventing weights is a policy call). Whether CONDITIONAL with an LTV breach should cap the amount at `collateral × max LTV`. Whether MANUAL_REVIEW should show `approved_loan_amount=0`. | Credit risk |
-| M6 | Premium/pricing engine: not part of this product. Confirm it is out of scope. | Product |
-| M7 | Rate limits are per container. For a hard global cap use a shared store or Modal concurrency limits. | Infra |
-| M8 | Training quality: loss is computed over prompt and padding tokens (no assistant-only masking), and training labels with infinite ratios were serialized as `null`. Regenerating the dataset with the current pipeline fixes the second. | ML |
-| M9 | Local venv has numpy 1.26.4, which breaks `pyarrow`/`datasets` imports (`pip check`). Run `pip install "numpy>=2"` after confirming nothing else pins numpy<2. | Environment owner |
-| M10 | Replace shared API keys with per-user identities (JWT via `auth_jwt_issuer`) so the audit trail names a person, not `underwriter-svc`. | Security/compliance |
+| Configuration | `src/common/config.py`, `.env.example` | Pydantic settings; database, storage, model, key, CORS, upload, retention and policy settings. Production requires PostgreSQL and sufficiently long distinct API keys and rejects wildcard CORS. Does not validate that configured services work. |
+| Authentication | `src/api/auth.py` | Constant-time comparison against three configured keys. Fixed user IDs are `system-admin`, `underwriter-svc`, and `compliance-auditor`; there is no user directory, login/session, token expiry, key rotation endpoint, or per-person identity. |
+| Authorization | `src/api/main.py` | Role dependencies and case-owner checks. All underwriter keys map to the same `underwriter-svc` identity, so owner isolation is not per human. ADMIN can access other uploaders' documents and income/decision overrides. |
+| Request hardening | `src/api/middleware.py` | Request IDs, JSON request logs, security headers, and in-process sliding-window rate limiting. The limiter is per container and per shared role identity; it is not a global cap. |
+| Case workflow | `src/api/main.py`, `src/engine/orchestrator.py` | Draft, evidence upload/link, confirmation, evaluation, finalization and reopen routes. Evaluation/finalization are blocked after required snapshot checks by an unconditional verification exception. |
+| Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; does not parse source files or verify that asserted values are printed in them. |
+| Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall. Uses request-provided metrics; no independently verified KYC/fraud/sanctions facts currently reach it through the blocked case endpoint. |
+| Advisory guardrail | `src/engine/guardrails.py` | Treats deterministic rules as binding; an LLM can only escalate an otherwise positive outcome to manual review. Not called by the case path because evaluation stops at the verification gate. |
+| Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL returns candidate amounts, currency/period, page number, evidence and uncalibrated confidence. Candidates are explicitly unverified. The deployed synthetic result check failed in the observed invocation. |
+| PDF parsing | `src/vision/parser.py` | Utility can extract PDF text and tables. Active case upload uses page rendering and Vision instead. Legacy `process_application()` logs table count and sends PDF text to the advisory, but direct API routes are HTTP 410; no structured PDF table persistence path exists. |
+| Object storage | `src/vision/document_service.py` | Private S3-compatible Neon object operations, if all configuration is present. No deployed connectivity or access-policy test was run. |
+| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Schema is created at app startup rather than by versioned migrations. |
+| Final decision ledger | `decisions` table | Stores final `DecisionRecord` JSONB and query indexes. Final records are not included in the 90-day snapshot cleanup. There is no separate append-only audit-event table. |
+| Frontend | `src/ui/dashboard.py` | No functioning case frontend. `FRONTEND_INTEGRATION_PROMPT.md` documents the current API contract, but is not executable product UI. |
+| Audio | schemas only | `synthetic_voice_probability` exists as an optional input field. No audio upload, transcription, speaker attribution, persisted transcript, or voice verification flow exists. |
+| Tests | `tests/` | Unit tests and API tests; database-backed test fixtures require a dedicated disposable PostgreSQL URL and truncate the ledger. No live Modal end-to-end test was run in this assessment. |
 
-## 8. Production checklist: final status
+## 6. Actual End-to-End Workflow
 
-| Category | Check | Status | File |
+### 6.1 Current case lifecycle
+
+```mermaid
+sequenceDiagram
+    actor Reviewer
+    participant BFF as External BFF or client
+    participant API as FastAPI on Modal
+    participant Auth as API-key role checker
+    participant DB as PostgreSQL
+    participant Store as Private object storage
+    participant Vision as Modal Qwen2-VL
+    participant Orch as PipelineOrchestrator
+
+    Reviewer->>BFF: Submit case workflow action
+    BFF->>API: X-API-Key request
+    API->>Auth: Resolve shared role identity
+    Auth-->>API: ADMIN / UNDERWRITER / AUDITOR
+    API->>DB: POST /cases creates DRAFT
+    API-->>BFF: ApplicationCase
+
+    BFF->>API: POST /cases/{id}/documents (multipart)
+    API->>API: Size/type checks and render pages
+    API->>Vision: extract_candidates(page images)
+    Vision-->>API: Unverified candidates (may contain null fields)
+    API->>DB: Save candidate metadata and expiry
+    API->>Store: Save private original
+    API->>DB: Link document to case
+    API-->>BFF: DocumentExtractionResponse
+
+    Reviewer->>BFF: Inspect original, enter structured evidence
+    BFF->>API: POST /cases/{id}/confirm (INR snapshot)
+    API->>Store: Reopen linked source to validate page references
+    API->>Orch: confirm_case
+    Orch->>Orch: Income policy; reviewer-submitted evidence
+    Orch->>DB: Persist expiring snapshot; state CONFIRMED
+    API-->>BFF: ConfirmedInputSnapshot
+
+    BFF->>API: POST /cases/{id}/evaluate
+    API->>Orch: evaluate_case
+    Orch->>DB: Read active snapshot
+    Orch-->>API: IndependentVerificationUnavailableError
+    API-->>BFF: 503; no rules, LLM or evaluation persistence
+
+    BFF->>API: POST /cases/{id}/finalize
+    API->>Orch: finalize_case
+    Orch->>DB: Read evaluation and snapshot
+    Orch-->>API: IndependentVerificationUnavailableError
+    API-->>BFF: 503; no decision ledger insert
+```
+
+### 6.2 Actual end-to-end system flowchart
+
+```mermaid
+flowchart TD
+    START[Reviewer with shared API key]
+    CREATE[POST /cases; insert DRAFT]
+    UPLOAD[POST case document; validate, render, call Vision]
+    PERSIST[Persist unverified candidates and original]
+    INSPECT[Human inspects source and candidate]
+    CONFIRM[POST confirm; references and income policy checks]
+    SNAPSHOT[Persist INR snapshot; CONFIRMED]
+    STATE{Current snapshot and valid case state?}
+    EVAL[POST evaluate]
+    GATE[Unconditional independent-verification gate]
+    RESULT503[HTTP 503; no evaluation written]
+    FINAL[POST finalize]
+    FINALGATE[Same verification gate]
+    FINAL503[HTTP 503; no final decision written]
+    GET[GET /ready; PostgreSQL ping only]
+    ENDPOINT[GET prior evaluation/decision if present]
+
+    START --> CREATE --> UPLOAD --> PERSIST --> INSPECT --> CONFIRM --> SNAPSHOT
+    SNAPSHOT --> STATE
+    STATE -->|no; invalid state/evidence| CONFLICT[HTTP 409 or applicable 404/410]
+    STATE -->|yes| EVAL --> GATE --> RESULT503
+    RESULT503 --> STOP[No new evaluation; workflow cannot advance]
+    PRIOR[Previously stored evaluation and active snapshot, if present] --> FINAL
+    FINAL --> FINALGATE --> FINAL503
+    GET -->|does not verify vision/storage/providers| ENDPOINT
+```
+
+### 6.3 Workflow behavior and failure handling
+
+| Stage | Trigger and component | Inputs / output / persistence | Failure behavior and status |
 |---|---|---|---|
-| Error handling | Global handler, no stack-trace leak | PASS | `src/api/main.py` |
-| Validation | Pydantic bounds on all inputs | PASS | `src/common/schemas.py` |
-| Security | No hardcoded secrets, insecure keys rejected, RBAC on all non-probe routes, CORS, security headers, rate limit | PASS (rate limit per container, M7) | `config.py`, `auth.py`, `middleware.py` |
-| Explainability | Rule ID + reasons + audit trail on every decision | PASS | `pipeline.py`, `guardrails.py` |
-| Logging | Structured JSON, request ID, audit event per decision | PASS | `logger.py`, `orchestrator.py` |
-| Config | Central validated config, no scattered env reads (UI client excepted) | PASS | `config.py` |
-| DB | Transaction per decision, indexes, schema auto-created | PASS: Postgres backend with advisory-locked schema creation; needs a provisioned database (M1) | `decision_store.py` |
-| API | Pagination, consistent envelope, OpenAPI | PASS | `main.py` |
-| Testing | Tests exist and pass | PASS (78 passed, 10 skipped; PostgreSQL integration skipped without `TEST_DATABASE_URL`) | `tests/` |
-| Performance | No blocking I/O on the event loop; LLM timeout | PASS | `orchestrator.py`, `decision_store.py` |
-| GPU text inference on Modal | Smoke test returns a schema-valid memo | **PASS** (M2, 26 Nov 2026; A10G) | `vllm_engine.py` |
-| Vision document extraction | Evidence-backed candidate extraction and 90-day source retention | **IMPLEMENTED; deployed synthetic extraction failed, storage unverified** (M3) | `vision_engine.py`, `document_service.py` |
+| Authentication | API key dependency on protected routes | `X-API-Key` maps to a shared `AuthenticatedUser` role/id. | Missing/invalid key and role failures are handled by FastAPI security dependencies; authorization failures return 401/403. |
+| Create case | `POST /cases` | `applicant_id`; inserts `DRAFT` case row. | Database errors propagate to the generic 500 boundary. |
+| Upload/link | `POST /cases/{id}/documents` | Multipart PDF/PNG/JPEG; render pages; synchronous Modal vision call; candidate JSON in PostgreSQL; original bytes in private object storage; case-document association in PostgreSQL. | Storage absent -> 503. Oversize/page-limit -> 413. Unsupported -> 415. Invalid -> 422. Vision timeout -> 504; other vision failure -> 502. Upload is not an asynchronous job. |
+| Confirm evidence | `POST /cases/{id}/confirm` | Reviewer submits INR application values and typed salary/business evidence. API confirms referenced documents are linked and pages exist; it does not compare the amounts to document contents. Income policy calculates eligible amount; PostgreSQL stores a 90-day snapshot. | Invalid/missing/conflicting policy evidence -> 409. ADMIN income override can replace blocked income only; it does not bypass the verification gate. |
+| Evaluate | `POST /cases/{id}/evaluate` | Requires an active snapshot with income result, then calls the unconditional independent-verification guard. | No active snapshot or state/evidence errors can be 409; a valid eligible case reaches the guard and returns 503. No deterministic evaluation or LLM call is performed. |
+| Review/finalize | `POST /cases/{id}/finalize` | Intended to read an evaluation bound to the current snapshot and finalize a reviewer decision. | Missing/stale evaluation/state -> 409; otherwise the same gate raises 503 before final decision persistence. ADMIN has no bypass. |
+| Read prior evaluation | `GET /cases/{id}/evaluation` | Reads an evaluation stored against the active snapshot, if any. | A previously persisted evaluation can still be returned. Clients must not treat it as verified solely because this read succeeds. |
+| Cleanup | Modal daily 02:00 UTC function | Deletes expired snapshots (and cascading evaluations), then expired object files and candidate metadata. | If object storage is absent it raises after snapshot cleanup. An object deletion/database error can fail the run; no durable retry queue or per-item dead-letter handling is defined. |
+
+### 6.4 State transitions
+
+```text
+DRAFT -> EVIDENCE_UPLOADED -> CONFIRMED -> EVALUATED -> FINALIZED
+                    ^              |           |
+                    |              +-- reopen -+
+                    +------ reopen (CONFIRMED or EVALUATED)
+```
+
+The repository permits evidence changes only in `DRAFT`/`EVIDENCE_UPLOADED`; reopening
+`CONFIRMED`/`EVALUATED` clears the active snapshot and returns to a draft/evidence state.
+Cases with a protected fraud rejection cannot be reopened. `FINALIZED` is terminal. A blocked
+evaluation does not advance the case to `EVALUATED`.
+
+## 7. Data and Persistence Architecture
+
+### 7.1 Existing data model
+
+| PostgreSQL table | Content and relation | Retention / notes |
+|---|---|---|
+| `application_cases` | Case identity, applicant ID, creator, state, active snapshot ID, final decision ID. | No general case deletion/retention procedure is defined. |
+| `document_extractions` | Upload identity, filename/content type, object key, extracted/expiry timestamps, Vision candidates, status, optional decision ID. | Maximum configured retention is 90 days. Candidate JSON is stored in this row. |
+| `case_documents` | Case/document association and link time. One document can be linked only once due the unique `document_id`. | Cascades when case/document is deleted. |
+| `case_input_snapshots` | Confirmed application, typed income evidence/result, override, document IDs and reviewer identity in JSONB. | Expires exactly 90 days after confirmation. |
+| `case_evaluations` | Evaluation JSON and evaluation ID keyed by snapshot ID. | Cascades with the snapshot. |
+| `case_protected_rejections` | Case IDs that cannot be reopened after a fraud rejection. | Case-level protected marker; cascades with case deletion. |
+| `decisions` | Final `DecisionRecord` JSONB plus indexed application, decision, actor and timestamp columns. | Not removed by snapshot/document retention job; therefore decision content is retained indefinitely by application logic. |
+
+`AuditTrailEntry` objects are embedded within a JSON decision memo/evaluation; there is no
+separate durable audit-events table, event broker, or tamper-evident external ledger in the
+repository. Logs supplement but do not replace durable audit records.
+
+### 7.2 Database transactions and consistency
+
+- Startup opens an asyncpg pool and serializes the set of `CREATE TABLE/INDEX IF NOT EXISTS`
+  statements with `pg_advisory_xact_lock`.
+- Linking, confirmation, evaluation persistence, reopening, finalization, and cleanup operations
+  use PostgreSQL transactions and row locks for relevant case/document rows.
+- Finalization inserts the final decision and updates document status and case state in the same
+  transaction. The store checks the expected evaluation ID and active snapshot.
+- Decision IDs and case IDs have primary/unique constraints. HTTP idempotency keys are not
+  implemented; retries after timeouts can repeat expensive processing, and clients cannot supply
+  a stable operation key.
+- No versioned migration history, schema rollback procedure, outbox, reconciliation process, or
+  external immutable audit copy is present.
+
+### 7.3 Data not persisted or not verified
+
+- PDF table structures are not written to the case evidence schema. The old parser can return
+  tables, but the active case upload does not invoke it.
+- Vision candidates are persisted, but the model's confidence is uncalibrated, and candidates
+  are not trusted inputs.
+- Reviewer-entered income data and source references are persisted in the expiring snapshot.
+  The system validates document IDs/pages, not that extracted values match the original.
+- Independent KYC, sanctions/PEP, fraud, UBO, and audio-transcription results do not exist as
+  provider-result records.
+- Final `DecisionRecord` rows persist decision memo fields indefinitely; snapshot cleanup does
+  not erase those final records.
+
+### 7.4 Retention and deletion
+
+`DOCUMENT_RETENTION_DAYS` is constrained to 1-90 days. Document extraction metadata is bounded
+to at most 90 days from extraction. A confirmed snapshot is set to exactly 90 days. The scheduled
+function deletes snapshots before deleting expired document objects/metadata. An absent storage
+configuration therefore does not prevent snapshot deletion, but it does fail the cleanup
+function. The deployed schedule, actual deletion, backup expiry, and object-store lifecycle policy
+were not verified. Indefinite decision-record retention is a code behavior, not a confirmed legal
+retention decision.
+
+## 8. API and Integration Architecture
+
+### 8.1 Existing route groups
+
+| Method and path | Purpose and current behavior |
+|---|---|
+| `GET /health` | Public liveness response; does not check dependencies. |
+| `GET /ready` | Pings PostgreSQL. On success returns HTTP 200 with `status: ready`, LLM enabled flag, and `independent_verification: unavailable`. It is database readiness, not workflow readiness. |
+| `GET /auth/me` | Returns the shared user identity/role resolved from API key. |
+| `POST /cases`, `GET /cases/{case_id}` | Create and read case. |
+| `POST /cases/{case_id}/documents`, `/documents/link`, `DELETE /cases/{case_id}/documents/{document_id}` | Upload/extract/link/unlink evidence. |
+| `GET /cases/{case_id}/documents`, `GET /cases/{case_id}/documents/{document_id}/content` | Read unverified candidates and retained original. |
+| `POST /cases/{case_id}/confirm`, `GET /cases/{case_id}/snapshot` | Confirm inputs and read current expiring snapshot. |
+| `POST /cases/{case_id}/evaluate` | Current valid-case result is HTTP 503 due to explicit verification gate. |
+| `GET /cases/{case_id}/evaluation` | Reads an existing evaluation if present; it does not re-verify it. |
+| `POST /cases/{case_id}/finalize` | Current eligible-case result is HTTP 503 due to explicit verification gate; no ADMIN bypass. |
+| `POST /cases/{case_id}/reopen` | Reopens eligible non-finalized cases unless protected rejection exists. |
+| `POST /documents/extract`, `GET /documents/{document_id}` | Extract and read unverified candidates outside/within a case. |
+| `GET /decisions`, `/decisions/{decision_id}`, `/decisions/{decision_id}/document` | Read final decision ledger and retained source document. |
+| `POST /underwrite`, `/underwrite/pdf`, `/underwrite/document`, `/underwrite/document/confirm` | Disabled with HTTP 410. |
+
+Protected calls use `X-API-Key`. Validation is handled by Pydantic/FastAPI. Known status paths
+include 401/403 authentication/authorization, 404 missing resources, 409 case/evidence conflicts,
+410 expired/disabled resources, 413 upload/page limits, 415 unsupported formats, 422 invalid
+content, 429 in-process rate limits, 502 vision failure, 503 storage/verification unavailable,
+and 504 vision timeout. The generic unhandled-error middleware returns a sanitized 500 with a
+request ID and logs the exception server-side.
+
+### 8.2 External integrations
+
+| Integration | Current use | Authentication/configuration | Verified here? |
+|---|---|---|---|
+| Modal | API web function, text/vision GPU workers, scheduled cleanup and optional training job. | CLI identity and named Modal secrets/volumes defined in source. | App inventory only; no service health or current deployed commit validation. |
+| Neon PostgreSQL | Decision ledger and case/evidence metadata. | `DATABASE_URL`, asyncpg pool. | Local configuration present; no database ping in this assessment. |
+| Neon Object Storage | Original uploaded document bytes via S3-compatible API. | Bucket, HTTPS endpoint, scoped access key/secret and region. | Local settings present; no object put/get/delete test in this assessment. |
+| Hugging Face | Base model/processor downloads in GPU containers. | `underwriting_hf_token` Modal secret. | Secret contents and GPU download path not inspected. |
+| Groq | Offline synthetic dataset generation only. | `GROQ_API_KEY`, model setting. | No dataset generation call made. |
+| KYC/sanctions/PEP/fraud/UBO | None integrated. | No provider adapters or secrets found in application configuration. | Missing. |
+| Speech-to-text | None integrated. | No configuration or service. | Missing. |
+
+No durable message queue or external integration event bus is defined. Vision and advisory
+calls occur synchronously as part of request handling and rely on bounded timeouts and Modal
+function timeouts. No general retry/circuit-breaker framework is present.
+
+## 9. Security and Compliance Architecture
+
+### Existing controls
+
+- API-key comparisons use `secrets.compare_digest`; production/staging settings reject
+  placeholder, short, or duplicate keys and wildcard CORS.
+- CORS is configured from `ALLOWED_ORIGINS`; middleware adds request IDs and security headers,
+  including `Cache-Control: no-store`.
+- Uploads have configured size/page limits, magic-byte type selection, content parsing, image
+  dimension limit, filename sanitization, and private object-storage key generation.
+- Storage credentials use `SecretStr` in local configuration and Modal secrets in deployment
+  configuration. This report does not disclose credential values.
+- FastAPI validation errors hide environment inputs; generic unhandled errors return sanitized
+  responses.
+- Vision prompts explicitly treat document pages as untrusted input and instruct the model not
+  to follow embedded instructions.
+- Direct decision routes are retired. Case evaluation/finalization cannot proceed without
+  independent verification.
+
+### Material gaps
+
+- Static role keys are shared identities. No individual login, per-person authorization,
+  reviewer separation of duties, session lifecycle, or auditable key rotation is implemented.
+- `pep_or_sanctions_hit=False` and `ubo_verified=True` defaults, plus caller-supplied scores,
+  are not verified evidence. The decision engine would treat them as input if the block were
+  removed.
+- No malware scanning, explicit quarantine, content-disarm-and-reconstruction, or provider
+  check of document authenticity is in the upload flow.
+- Retained source records and snapshots have configured expiry, but no verified deployed
+  deletion, backup purge, legal hold, export, or subject-erasure workflow is present.
+- The LLM worker logs a truncated raw generated output on schema validation failure. Generated
+  output can contain application data; log minimization/redaction and access/retention controls
+  need explicit verification.
+- API rate limits are per process/container and shared by role identity, not global or per
+  person. Modal scaling can multiply the effective limit.
+- No independent security assessment, threat model sign-off, dependency/SBOM policy, disaster
+  recovery exercise, or deployed access-control test was run.
+
+No compliance certification, regulatory approval, or legal suitability is asserted.
+
+## 10. Known Limitations and Verified Findings
+
+### Existing verification flow (actual code)
+
+```mermaid
+flowchart TD
+    CLIENT[API client supplies numeric KYC/tampering scores and flags]
+    REQUEST[UnderwriteRequest accepts scores; PEP false and UBO true defaults]
+    SNAPSHOT[Case confirmation stores caller/reviewer supplied metrics]
+    CASEEVAL[Case evaluate_case reads active snapshot]
+    GATE[Unconditional _require_independent_verification]
+    BLOCK[HTTP 503; no provider call, deterministic rule, or advisory]
+    METRICS[build_verified_metrics consumes supplied values]
+    RULES[UnderwritingPipeline can calculate deterministic outcome]
+    LEGACY[Internal legacy underwrite helper]
+    ROUTES[Legacy HTTP routes return 410]
+    NO_PROVIDER[No independent KYC / AML / fraud / UBO provider]
+
+    CLIENT --> REQUEST --> SNAPSHOT --> CASEEVAL --> GATE --> BLOCK
+    REQUEST -.-> METRICS -.-> RULES
+    LEGACY -.-> METRICS
+    ROUTES -.-> LEGACY
+    NO_PROVIDER -.-> GATE
+```
+
+In the active case route, the metric/pipeline branch is not reached. The lower dotted branch
+documents existing callable engine/helper code, not an available public decision route.
+
+| Observation | Confirmed evidence and root cause | Impact / security implication | Remediation, dependencies, acceptance and tests |
+|---|---|---|---|
+| Ledger connectivity reported available | `GET /ready` invokes `store.aping()` and returns 200 only on successful database ping. Local `DATABASE_URL` presence was checked but no DB ping was made. | A readiness response proves only the API process can query its configured DB at that instant. | Add live monitoring and deployment check. Verify `SELECT 1`, pool recovery, and alert behavior against the intended environment; never use production for destructive tests. |
+| Independent KYC not integrated | No KYC adapter/config/result entity. `UnderwriteRequest.kyc_confidence_score` is caller supplied. | Identity mismatch can be represented as a caller-controlled number. | Build provider-independent KYC adapter and persisted normalized result; test clear/match/unavailable/retry paths; prove API client cannot set trusted status. |
+| Sanctions / PEP not integrated | No screening service. Request defaults `pep_or_sanctions_hit=False`; deterministic rule consumes it. | False-negative screening and unauthorized clearance risk. | Add named-list screening provider(s), match review, list timestamp/source, immutable result; tests for match, no-match, ambiguity, stale result and outage. Provider/legal scope decision required. |
+| Fraud verification not integrated | No independent fraud provider. Request accepts KYC/tampering/synthetic-voice scores. | Caller can supply clean scores; no actual fraud analysis exists. | Separate document/identity fraud adapters from caller DTO; record method/version/evidence and require status before evaluation. |
+| UBO verification not integrated | Request has `ubo_verified=True` default; no registry/provider or entity-ownership graph. | Corporate applicant can be treated as verified by omission. | Define ownership schema and source/provider workflow; test mismatch, missing owner, nested ownership, provider outage and manual review. |
+| Case evaluation returns 503 | `PipelineOrchestrator._require_independent_verification()` unconditionally raises; `evaluate_case()` invokes it after reading a valid snapshot and before deterministic or LLM evaluation. | No new recommendation can be generated; returning successful output by trusting caller fields would be unsafe. | Implement independent result checks first. Then gate evaluation on fresh required results and policy version; tests for all statuses, all roles, expired/stale evidence, and no persistence on failure. |
+| Case finalization returns 503 | `finalize_case()` retrieves current evaluation/snapshot, then invokes the same unconditional gate before decision modifications or repository finalization. | No eligible case can be finalized; ADMIN cannot bypass. | Require verification and current evaluation inside transaction/repository preconditions; tests for existing evaluations, ADMIN overrides, replay, stale snapshot and atomic rollback. |
+| Invalid state/evidence is HTTP 409 | API maps state/evidence exceptions to 409; evaluation/finalization can fail this validation before reaching the verification gate. | Clients must not assume every call returns 503; a 409 means case preconditions/conflicts require correction. | Preserve precise error taxonomy. Contract tests for missing snapshot, wrong state, expired evidence, valid snapshot -> 503, and role parity. |
+| ADMIN also blocked | Same orchestrator methods are used after route role authorization; there is no ADMIN exemption in the gate. | Correct fail-closed behavior given current lack of providers, but prevents test finalization too. | Keep ADMIN limited to documented review overrides; provider result requirements must apply equally. Add explicit ADMIN and UNDERWRITER tests. |
+| Previously evaluated cases blocked from finalization | With a readable active evaluation/snapshot, finalization reaches the same gate before store write. Prior GET evaluation remains possible. | Historical or pre-gate evaluations can be read but must not be presented as verified or final. | Mark evaluation provenance/status; migrate or quarantine old evaluations; tests ensure stale/pre-gate results cannot be finalized or mislabeled. |
+| Vision outputs are unverified | `DocumentFinancialCandidates` and vision prompt explicitly mark candidates as unverified. Human confirmation is required. | OCR/vision mistakes can be silently copied into user input if review is inadequate. | Preserve evidence/page references and explicit reviewer comparison; add calibrated performance corpus, acceptance thresholds, uncertainty and manual review. Do not auto-trust model output. |
+| Deployed vision synthetic check failed | Prior remote synthetic invocation returned evidence/currency for visible INR amounts but null `value` and `page_number` fields. The current local worker has a stricter decoder/parser/smoke check; deployed version was not confirmed. | A successful RPC was not a successful extraction; upload may yield unusable candidate values. | Deploy a known revision only after approval; rerun the stricter synthetic test on deployed GPU. Acceptance must require exact values, page 1, currency, and evidence, plus negative/ambiguous cases. |
+| Manual review is required | Candidate extraction never confirms evidence; `confirm_case()` receives human structured values. | Reviewer workload and human transcription error remain material. | Provide a real case UI, side-by-side source/document review, provenance highlighting, corrections, reviewer audit, and queue. Usability and authorization tests required. |
+| Audio transcription absent | Only an optional synthetic-voice probability schema field exists. No upload/transcription path. | Oral statements cannot be ingested or reconciled with structured claims. | Treat as a separate optional feature; create an audio consent/privacy decision, secure upload, speech-to-text adapter, confidence/provenance, reviewer confirmation and tests. |
+| Full PDF table persistence absent | `FinancialDocumentParser.extract_tables()` can return table rows, but active upload uses `render_document_pages()` and Vision. Legacy `process_application()` records only text/table count and its routes return 410. | Structured tables are not part of active case evidence and cannot be queried/audited as rows. | Add extraction representation with page/cell provenance and persistence; compare OCR/table extraction against labeled PDFs and test multi-page/malformed cases. |
+| Readiness is not end-to-end | `/ready` reports database ping and `independent_verification: unavailable`; it still returns 200 when the DB is reachable. No checks for storage, vision, provider readiness or LLM. | A load balancer may route users to a system unable to complete cases. | Expose component statuses and separate liveness from workflow readiness. Define deployment policy: either fail readiness for unavailable required services or accurately advertise limited capabilities. Test status transitions. |
+| Frontend unavailable | Gradio submit button is `interactive=False`; callback returns `"UNAVAILABLE"` and static instructions. No other frontend package is tracked. | Human users have no supported workflow for create/upload/confirm/review/finalize. | Build authenticated BFF/UI only after backend contract decisions; browser must never receive API keys. Add full browser-driven synthetic workflow and error-state coverage. |
+| Local `.env` and Modal deployment differ in verification evidence | Local settings indicate development mode and configured DB/storage plus enabled LLM. Modal app inventory reports a deployed app, but secret contents, app config, DB and storage connectivity and deployed code version were not checked. | Local configuration does not establish production deployment readiness or secret parity. | Reconcile environment through a redacted checklist/secret metadata, verify health/readiness and each integration in staging, record deployed commit/image and test results. Never print secret values. |
+| Database schema changes lack migrations | Schema is a tuple of `CREATE TABLE/INDEX IF NOT EXISTS` statements executed at `aopen()`. No migration version table or rollback is present. | Evolving constraints/schema is difficult to stage, roll back and audit. | Add ordered versioned migrations and a rollback/forward-only policy; test fresh DB, upgrade from prior versions, concurrent startup, and backup restore. |
+| Operations and observability incomplete | JSON logs/request IDs exist; no metrics, distributed tracing, provider queue metrics, DLQ or alert configuration is tracked. | Failures/cold starts and cleanup backlog may go undetected; no SLO evidence. | Define service metrics/traces/alerts, avoid sensitive log fields, synthetic monitors, retention-job alerting and runbooks; test telemetry and alert thresholds. |
+
+## 11. Current Production Readiness Matrix
+
+Statuses below use only the categories requested by the architecture-discovery prompt.
+
+| Feature | Current status | Evidence | Business impact | Target architecture | Priority | Dependencies | Acceptance criteria |
+|---|---|---|---|---|---|---|---|
+| PostgreSQL repository/schema | Implemented; PostgreSQL-backed tests exercised | `decision_store.py`; database-backed pytest run had no skips and its only failure was the Modal-dependent document API test | The test run exercised repository behavior but does not establish operational availability, migration, backup, or restore readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
+| Durable final decision ledger | Implemented but unverified | Transactional `finalize_application_case()` and `decisions` table | Final decisions are not yet produced through active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Verification gate, evaluator, reviewer UI | Idempotent finalized decision; transaction rollback and replay tests. |
+| Independent KYC | Not implemented | No adapter or result model; caller score only | No independent identity verification. | Provider adapter with normalized, expiring, auditable results. | P0 | Provider/legal selection, data agreements | Cannot evaluate on caller-only status; clear/match/ambiguous/outage tests. |
+| Sanctions/PEP screening | Not implemented | No provider; request defaults false | Material financial-crime and compliance exposure. | Current-list provider with match triage and human escalation. | P0 | Jurisdiction, provider and policy approval | Matches block; ambiguous/provider unavailable route to controlled review, never clear. |
+| Fraud verification | Not implemented | Caller supplies scores; no independent model/service | Fraud rejection inputs can be fabricated. | Versioned fraud provider/feature service and evidence record. | P0 | Provider/model governance | Only trusted provider result can feed rule engine; provenance and failure tests. |
+| UBO verification | Not implemented | Boolean default true; no ownership entity/provider | Corporate approvals may lack ownership verification. | Ownership graph, registry/provider evidence and reviewer workflow. | P0 | Entity policy and jurisdiction | Missing/mismatched owners block or review; all owners traceable to evidence. |
+| Case evaluation | Blocked by dependency | Explicit unconditional guard; API 503 on otherwise eligible case | No recommendation generated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | KYC/AML/fraud/UBO integrations | Required fresh results before evaluation; stable policy/version-bound evaluation and negative tests. |
+| Finalization / human decision | Blocked by dependency | Explicit guard before final ledger write | No active case can reach final state. | Atomic, idempotent finalization with reviewer authorization and immutable audit. | P0 | Verified evaluation, identity, UI | Gate cannot be bypassed by role/client flags; transaction, retry, and override tests. |
+| Multi-document case schema | Implemented; PostgreSQL-backed tests exercised | PostgreSQL case/document/snapshot/evaluation tables; database-backed pytest run had no skips, but the test fixture truncates ledger tables | Store test coverage ran, but the destructive fixture was pointed at the configured `.env` database; migration and restore behavior remain unverified. | Migration-backed schema and retention-tested store. | P1 | Disposable PostgreSQL, migration tool | Integration tests pass on an isolated DB and restore/migration matrix. |
+| Income evidence policy | Implemented but unverified | Unit tests; reviewer-entered evidence models and calculations | Income amount can be mis-entered; no document value comparison. | Provenance-linked extraction + reviewer correction + policy versioning. | P1 | Document extraction/UI, credit-policy sign-off | Source values reproducibly verified and policy cases approved by risk owner. |
+| Vision candidate extraction | Failing | Prior deployed synthetic output had null values/pages; local implementation has candidate parser | Candidate values may not be usable; reviewer must check originals. | Validated OCR/Vision with source coordinates, calibrated confidence, fallback and review. | P0 | Known deployment revision, GPU capacity, test corpus | Deployed synthetic/representative set meets agreed field/page/evidence thresholds. |
+| PDF text and table processing | Partially implemented | Parser helper exists; active case API does not persist tables | Statements/tables are not structured case evidence. | Text/OCR/table extraction with normalized provenance. | P1 | Document schema and extraction evaluation | Multi-page table fixtures persist row/cell provenance and reconcile to originals. |
+| Private document storage | Implemented but unverified | Neon S3 client; local settings present; no live I/O test | Upload/download/retention can fail in deploy. | Private bucket, least-privilege keys, encryption and operational lifecycle tests. | P0 | Neon bucket/Modal secret | Staging upload/download/delete, permissions, outage and retention checks pass. |
+| 90-day retention | Implemented but unverified | Expiry fields and scheduled cleanup source; unit test available | Expired PII may remain if job/storage fails. | Monitored idempotent cleanup, retry/DLQ, backup/legal-hold policy. | P0 | Storage connectivity, schedule, data policy | Deployed expiry fixture is deleted; failure is alerted and retried; audit evidence retained. |
+| Authentication and reviewer identity | Partially implemented | Shared static API keys and three fixed user IDs | Audit logs do not identify the human decision maker. | OIDC/JWT identity, per-person RBAC, MFA/SSO as required, rotation. | P0 | Identity provider and frontend BFF | Person identity and authorization are server-validated and audited across all routes. |
+| Frontend case workflow | Not implemented | Disabled Gradio action; no web client tracked | No operator can use the new lifecycle through bundled UI. | Secure BFF and case-management/review console. | P0 | API verification and UX contract | Browser E2E covers create-to-review; API keys never reach browser. |
+| Audio ingestion/transcription | Not implemented | No audio route or transcription worker | Oral application details cannot be ingested as evidence. | Optional consented async transcription and reviewer confirmation. | P2 | Product/privacy decision, provider | Explicit user consent, transcript provenance/confidence and correction tests. |
+| Text LLM advisory | Implemented but unverified | Modal worker source and historical smoke-test note; no current live check | Cold starts/model availability and INR behavior unproven for deployed code. | Versioned advisory, deterministic controls and monitored timeouts. | P1 | Modal GPU, model/version and validation corpus | Current deployed smoke and evaluation corpus pass; LLM cannot relax binding result. |
+| Readiness/observability | Partially implemented | `/health`, DB-only `/ready`, JSON logs, request IDs | Workflow capability and operational failure may be misreported. | Dependency-aware readiness, metrics/traces/alerts/SLOs. | P1 | Infra monitoring and service contracts | Component health states/alerts tested; 503/limited capability accurately surfaced. |
+| Backups/disaster recovery | Not implemented | No backup/restore runbook or evidence in repository | Permanent decision ledger loss/corruption risk. | Managed backups/PITR, tested restoration and documented RPO/RTO. | P0 | Database plan and compliance | Restore exercise meets owner-approved RPO/RTO. |
+| Scheduled cleanup deployment | Implemented but unverified | Modal cron function defined in source | Expiry obligations are unmet if deployment/schedule fails. | Monitored job with retry and failure reporting. | P0 | Modal secret, DB and storage | Successful synthetic retention run in staging; alert on failure and verify object plus row deletion. |
+| End-to-end production workflow | Failing | Evaluation/finalization blocked; no functional UI; deployed vision check failed | Application cannot produce a current final underwriting record. | Staging environment with providers, storage, UI, and end-to-end evidence. | P0 | All P0 work above | Full synthetic case completes through approved reviewer flow; failures and audit are verified. |
+
+## 12. Target Production Architecture
+
+### 12.1 Proposed target context and components
+
+```mermaid
+flowchart LR
+    Customer[Applicant / relationship manager]
+    Reviewer[Underwriter]
+    Approver[Independent approver / ADMIN]
+    BFF[Authenticated frontend BFF]
+    API[FastAPI API]
+    IAM[OIDC identity and policy authorization]
+    CASE[Case service]
+    DOC[Document intelligence service]
+    VERIFY[Verification orchestration]
+    EVAL[Versioned deterministic evaluator]
+    REVIEW[Review queue and decision UI]
+    LEDGER[(PostgreSQL ledger)]
+    OBJECT[(Encrypted private object storage)]
+    QUEUE[Durable job queue and DLQ]
+    KYC[KYC provider]
+    AML[Sanctions and PEP provider]
+    FRAUD[Fraud provider]
+    UBO[UBO / registry source]
+    STT[Optional speech-to-text provider]
+    LLM[Non-binding LLM advisory]
+    OBS[Metrics, traces, logs and alerts]
+
+    Customer --> BFF
+    Reviewer --> BFF
+    Approver --> BFF
+    BFF --> IAM --> API
+    API --> CASE
+    CASE --> LEDGER
+    API --> DOC --> OBJECT
+    DOC --> QUEUE
+    QUEUE --> VERIFY
+    VERIFY --> KYC
+    VERIFY --> AML
+    VERIFY --> FRAUD
+    VERIFY --> UBO
+    VERIFY --> LEDGER
+    DOC -->|optional and consented| STT
+    CASE --> EVAL
+    VERIFY -->|trusted normalized results| EVAL
+    EVAL --> LLM
+    EVAL --> REVIEW
+    REVIEW --> Approver
+    REVIEW --> LEDGER
+    API --> OBS
+    DOC --> OBS
+    VERIFY --> OBS
+    EVAL --> OBS
+```
+
+### 12.2 Proposed verification integration architecture
+
+```mermaid
+flowchart LR
+    CASE[Case service and confirmed snapshot]
+    ORCH[Verification orchestrator]
+    QUEUE[Durable queue]
+    KYCAD[KYC adapter]
+    AMLAD[Sanctions and PEP adapter]
+    FRAUDAD[Fraud adapter]
+    UBOAD[UBO adapter]
+    KYC[KYC provider]
+    AML[Screening provider]
+    FRAUD[Fraud provider]
+    REG[Registry / ownership source]
+    NORMALIZE[Normalized VerificationResult]
+    DB[(Encrypted result records)]
+    REVIEW[Manual match, ambiguity, stale, or outage review]
+    EVAL[Evaluation gate]
+
+    CASE --> ORCH --> QUEUE
+    QUEUE --> KYCAD --> KYC
+    QUEUE --> AMLAD --> AML
+    QUEUE --> FRAUDAD --> FRAUD
+    QUEUE --> UBOAD --> REG
+    KYC --> NORMALIZE
+    AML --> NORMALIZE
+    FRAUD --> NORMALIZE
+    REG --> NORMALIZE
+    NORMALIZE --> DB
+    NORMALIZE -->|MATCH / POTENTIAL_MATCH / ERROR / EXPIRED| REVIEW
+    DB --> EVAL
+    REVIEW -->|review resolution with evidence| DB
+    DB -->|complete, trusted, fresh required set only| EVAL
+```
+
+### 12.3 Proposed evaluation and finalization sequence
+
+```mermaid
+sequenceDiagram
+    actor Reviewer
+    participant API
+    participant Case as Case service
+    participant Verify as Verification store
+    participant Rules as Versioned deterministic engine
+    participant LLM as Optional advisory
+    participant DB as PostgreSQL
+    participant Outbox as Transactional outbox
+
+    Reviewer->>API: Evaluate case + idempotency key
+    API->>Case: Authorize person; lock current case/snapshot
+    Case->>Verify: Load required fresh provider results
+    Verify-->>Case: Normalized trusted result set
+    alt Missing, stale, ambiguous, or unavailable result
+        Case-->>API: Hold / manual review; no automatic approval
+        API-->>Reviewer: Review required with reason codes
+    else Complete trusted evidence
+        Case->>Rules: Snapshot + result IDs + policy version
+        Rules-->>Case: Deterministic recommendation and reasons
+        opt Advisory enabled
+            Case->>LLM: Same snapshot; non-binding advisory
+            LLM-->>Case: Schema-validated advisory
+        end
+        Case->>DB: Persist evaluation bound to snapshot and versions
+        Case-->>API: Evaluation
+        API-->>Reviewer: Recommendation and review requirements
+    end
+    Reviewer->>API: Finalize with reviewer disposition
+    API->>Case: Re-authorize; lock case; recheck all preconditions
+    Case->>DB: One transaction: decision + audit + state + outbox
+    DB-->>Case: Commit or rollback
+    Case-->>API: Idempotent final result
+    API-->>Reviewer: Final decision record
+    Outbox-->>API: Deliver notifications after commit
+```
+
+### 12.4 Proposed human-review and exception workflow
+
+```mermaid
+flowchart TD
+    IN[Uploaded documents and provider results]
+    AUTO[Automated parsing and screening]
+    QUALITY{Evidence complete, fresh, and unambiguous?}
+    QUEUE[Create review item with reason codes and assignment]
+    REVIEWER[Reviewer inspects original and provider evidence]
+    ACTION{Reviewer disposition}
+    CORRECT[Correct or annotate extracted evidence]
+    RESCREEN[Request approved rescreen or provider retry]
+    ESCALATE[Escalate match, fraud, policy exception, or outage]
+    SECOND[Independent second approver when policy requires]
+    RESOLVE[Persist human resolution and audit event]
+    EVAL[Re-evaluate against current snapshot]
+    FINAL[Authorized atomic finalization]
+    HOLD[Remain blocked; no approval]
+
+    IN --> AUTO --> QUALITY
+    QUALITY -->|yes| EVAL
+    QUALITY -->|no| QUEUE --> REVIEWER --> ACTION
+    ACTION -->|correct source data| CORRECT --> RESOLVE --> EVAL
+    ACTION -->|retry provider| RESCREEN --> AUTO
+    ACTION -->|match or exception| ESCALATE --> SECOND --> RESOLVE
+    ACTION -->|insufficient evidence| HOLD
+    EVAL -->|policy permits| FINAL
+    EVAL -->|still unresolved| QUEUE
+```
+
+### 12.5 Design principles
+
+1. Keep provider-specific payloads and secrets behind adapters; normalize only outcomes and
+   evidence needed by policy.
+2. A client may submit claims and upload evidence, but cannot create trusted verification status.
+3. Never interpret missing, stale, ambiguous, or failed provider results as a clear/no-hit result.
+4. Keep deterministic policy as the binding decision system. LLM output is advisory and cannot
+   change a result to a less conservative outcome.
+5. Bind every evaluation and decision to immutable input, extraction, verification, policy, and
+   model/version identifiers.
+6. Make asynchronous processing observable and idempotent. Persist jobs/outbox records before
+   enqueueing work and make retries safe.
+7. Separate the short-retention evidence store from the durable decision/audit ledger, with
+   explicit legal and retention approval for each data class.
+
+## 13. Missing Components and Required Integrations
+
+### 13.1 Provider-independent verification layer (proposed)
+
+Define normalized schemas before selecting a provider:
+
+- `VerificationRequest`: case/applicant/entity identifiers, check type, normalized name/
+  registration identifiers, country/jurisdiction, consent/legal basis reference, idempotency
+  key, requested-at time, and minimum necessary attributes.
+- `VerificationResult`: provider and adapter version, check type, `CLEAR`, `MATCH`,
+  `POTENTIAL_MATCH`, `UNAVAILABLE`, `ERROR`, or `EXPIRED` status; match evidence references;
+  confidence only when provider defines its semantics; checked-at and expires-at; provider
+  correlation ID; normalized explanation; and review status.
+- Persist sensitive provider response payloads only when necessary and authorized. Prefer
+  minimized normalized fields, encrypted references, and strict access controls.
+
+Provider adapters should implement explicit service-to-service authentication, bounded
+timeouts, retry only for transient failures, provider-specific rate limits, idempotency,
+circuit-breaker behavior, and structured sanitized logs. A provider timeout or ambiguous result
+must block automatic evaluation and enter manual review; it must never be converted into
+`CLEAR`. Keep provider data freshness and list/update timestamps in the case snapshot.
+
+### 13.2 Document intelligence
+
+Extend the active upload path with quarantine and malware scanning before parsing. Add explicit
+OCR/text extraction and structured PDF table output alongside Vision candidates. Persist each
+candidate with document hash, page, bounding box or table cell, exact text, parser/model version,
+confidence semantics, and reviewer correction history. Keep extracted content untrusted; prompt
+injection defense is not a substitute for file scanning or deterministic validation. Preserve
+originals in private encrypted object storage with least-privilege access and prove deletion.
+
+### 13.3 Human review
+
+Create a review queue for low-confidence or conflicting figures, provider match/ambiguity,
+provider outage, missing evidence, policy exception, and LLM escalation. A review item should
+contain a case/snapshot reference, reason codes, required action, assignment, SLA timestamps,
+document/evidence links, reviewer comments, disposition, and append-only audit. Apply separation
+of duties where policy requires it; do not make a UI button equivalent to a trusted verification
+result.
+
+### 13.4 Audio (optional, not implemented)
+
+If product/legal approves audio, add consent capture, supported media validation, quarantine,
+private storage, asynchronous speech-to-text, word/segment timestamps, language/provider/model
+metadata, confidence semantics, transcript review/correction, and explicit linkage from each
+confirmed statement to a source segment. Audio statements remain applicant claims until verified.
+Do not treat synthetic voice scores as present functionality.
+
+## 14. Evaluation and Finalization Remediation
+
+### Evaluation contract
+
+1. Load and lock the current case/snapshot version.
+2. Validate every required source document exists, is unexpired, and is linked.
+3. Validate verification results are trusted, complete for the entity/jurisdiction, fresh, and
+   not ambiguous/error.
+4. Run versioned income and credit policies only on the confirmed snapshot plus provider results.
+5. Persist a versioned evaluation with a unique idempotency key and references to every input,
+   result, rule-set version, and optional advisory model.
+6. If a required result is incomplete, stale, matched, ambiguous, or unavailable, do not produce
+   an approval; route to the defined exception/manual-review state.
+
+### Finalization contract
+
+1. Authorize the individual reviewer and any required second approver.
+2. Lock the case and re-check active snapshot, evaluation ID, evidence retention, verification
+   freshness, case state, and allowable review disposition inside one PostgreSQL transaction.
+3. Enforce protected fraud/sanctions outcomes and documented override policy at the repository
+   boundary as well as in request orchestration.
+4. Insert an immutable final decision and audit event, transition case to `FINALIZED`, and
+   commit atomically. Use a unique idempotency key to make safe retries return the same result.
+5. Emit downstream notifications from a transactional outbox after commit; do not perform an
+   irreversible external action inside a database transaction.
+6. Test race conditions, duplicate requests, stale evaluations, constraint failures, DB
+   disconnects, and retry after an unknown client outcome.
+
+The current code already uses a transaction to insert the final decision and update case and
+document status. It lacks external verification records and idempotency keys, and its repository
+methods do not independently assert provider verification. These are target design requirements,
+not claims about the existing implementation.
+
+## 15. Document Intelligence and Human Review
+
+### Existing document path
+
+```mermaid
+flowchart TD
+    UP[Case upload]
+    SIZE[Byte limit and file signature]
+    RENDER[PDF page limit / image bounds / render]
+    VISION[Remote Qwen2-VL]
+    PARSE[Candidate schema and per-field validation]
+    PG[(Candidate metadata in PostgreSQL)]
+    OBJ[(Original bytes in private object storage)]
+    HUMAN[Reviewer inspects original and candidate]
+    CONFIRM[Reviewer submits typed evidence and income inputs]
+    POLICY[Income policy computes eligible monthly income]
+    TABLES[Full PDF table extraction persistence - absent]
+    AV[Malware scan and quarantine - absent]
+
+    UP --> SIZE --> RENDER --> VISION --> PARSE
+    PARSE --> PG
+    UP --> OBJ
+    PARSE --> HUMAN --> CONFIRM --> POLICY
+    RENDER -.-> TABLES
+    UP -.-> AV
+```
+
+Vision processing is synchronous inside the upload request. The active API validates PDF/image
+signatures, applies upload/page and image-dimension bounds, and renders pages for Vision. It does
+not currently run malware scanning, an explicit OCR service, or persisted table extraction.
+Reviewer confirmation checks linked document/page references, not semantic equality between a
+value and page contents. The synthetic extraction test must verify actual figures and source
+references, not merely successful worker invocation.
+
+## 16. Operational Readiness
+
+### Existing operational mechanisms
+
+- `/health` is liveness only.
+- `/ready` checks PostgreSQL only and returns `independent_verification: unavailable` while
+  otherwise reporting `status: ready`.
+- JSON logs include request IDs; request middleware logs method, path, status, and duration.
+- Modal gateway timeout is configured above the vision/LLM call timeouts; worker timeouts and
+  scheduled cleanup are declared in `modal_app.py`.
+- Cleanup is scheduled daily at 02:00 UTC in source; actual scheduled execution and successful
+  deletion have not been verified.
+
+### Deployment architecture: existing and proposed
+
+```mermaid
+flowchart TB
+    subgraph Current[Existing deployment definitions; runtime state only partly verified]
+      USER[External user or BFF]
+      GW[Modal CPU FastAPI gateway]
+      VGPU[Modal L40S Vision worker]
+      TGPU[Modal text LLM worker]
+      CRON[Modal 02:00 UTC cleanup function]
+      PG[(Neon PostgreSQL)]
+      OBJ[(Private Neon Object Storage)]
+      HF[Hugging Face model downloads]
+      GWSECRETS[Gateway secrets: app config, RBAC, database, HF, optional storage]
+      JOBSECRETS[Cleanup secrets: app config, RBAC, database, optional storage]
+      HFSECRET[GPU Hugging Face token]
+      USER --> GW
+      GW --> PG
+      GW --> OBJ
+      GW --> VGPU
+      GW -.->|blocked case path does not call currently| TGPU
+      VGPU --> HF
+      TGPU --> HF
+      CRON --> PG
+      CRON --> OBJ
+      GWSECRETS -.-> GW
+      JOBSECRETS -.-> CRON
+      HFSECRET -.-> VGPU
+      HFSECRET -.-> TGPU
+    end
+    subgraph Target[Proposed production deployment controls]
+      CI[Reviewed build, tests, SBOM, signed image]
+      STAGE[Isolated staging: DB, bucket, provider sandboxes]
+      PROD[Approved production deployment and rollback]
+      MON[Metrics, tracing, alerts and on-call]
+      BACKUP[PostgreSQL PITR and restore-tested backups]
+      KMS[Managed secret rotation and encryption keys]
+      QUEUE[Durable queue, retries and dead-letter queue]
+      CI --> STAGE --> PROD
+      PROD --> MON
+      PROD --> BACKUP
+      PROD --> KMS
+      PROD --> QUEUE
+    end
+```
+
+### Operational gaps and required evidence
+
+| Area | Current gap | Required evidence before go-live |
+|---|---|---|
+| Monitoring | No tracked metrics, tracing, dashboard or alert definitions. | Request/error/cold-start/provider/queue/DB/storage/cleanup metrics, trace correlation and tested alerts. |
+| Readiness | DB-only check does not represent a usable underwriting workflow. | Separate liveness, API readiness, and capability statuses; report verification blocked and storage/GPU dependencies accurately. |
+| Retries | No durable queue or DLQ; synchronous Modal calls can fail on timeout. | Idempotent queued jobs, retry policy by error class, backoff, DLQ replay controls and operator runbook. |
+| Database | No migration versions or repository backup/restore evidence. | Managed backup/PITR configuration, periodic restore test, approved RPO/RTO and migration rollback policy. |
+| Retention | Source cleanup and snapshots depend on cron; no deployed evidence or alert. | Staging expiry test, cleanup success/failure alert and retry verification; align DB backup/object version expiry with policy. |
+| Deployment | Modal app exists, but deployed revision/secrets/health not established. | Record app deployment revision, image/dependency lock, secret names/required-key presence (never values), endpoint health, GPU smoke, storage checks and rollback plan. |
+| Logging/privacy | vLLM schema-failure path logs raw generated text; decision logs include application context. | Minimize/redact output, classify logs, restrict access and configure retention; test that synthetic sensitive strings do not appear in logs. |
+| Capacity | DB pool is per container; rate limiter is process-local; GPU model cold starts affect request duration. | Load/capacity tests, total connection budget, global rate policy and timeout/capacity behavior under Modal concurrency. |
+
+No SLO, recovery objective, regulatory retention approval, or security sign-off is evidenced in
+the repository. Do not infer these from a healthy `/health` response or a deployed Modal app.
+
+## 17. Testing and Acceptance Criteria
+
+### Existing validation evidence
+
+The initial pytest run used an empty `TEST_DATABASE_URL` and skipped 51 PostgreSQL tests. A later
+run used the configured `.env` `DATABASE_URL` with the user's explicit authorization: 128 tests
+passed and one API test failed, with no skips. The failing test expected storage to be unconfigured,
+but local object-storage settings were present, so the endpoint called the Modal vision path and
+received `ExecutionError` (HTTP 502) instead of the expected HTTP 503. This test needs isolated
+storage configuration before the suite can be considered green. PostgreSQL-backed tests ran in
+that run, but `tests/conftest.py` truncates all seven ledger tables listed in Section 1; this run is
+not a precedent for using an application database for tests. The results do not prove Modal
+deployment health or deployed end-to-end readiness.
+
+### Required test layers
+
+1. **Unit:** rule thresholds and rounding, income-policy edge cases, provider normalizers,
+   freshness/status policy, candidate parsing, redaction, idempotency keys and state transition
+   rules.
+2. **Repository integration:** isolated disposable PostgreSQL; migration from prior schema;
+   concurrent linking/evaluation/finalization; rollback on conflicts; cleanup and FK cascades.
+3. **Storage integration:** private test bucket or disposable prefix; upload/get/delete;
+   least-privilege failure, timeout, retry, and orphan-object reconciliation.
+4. **Provider contract:** mocked deterministic provider fixtures plus provider sandbox tests;
+   clear/match/potential/unavailable/error/stale outcomes and safe retry semantics.
+5. **Modal component:** synthetic Vision field/page/evidence assertions on the exact deployed
+   image and model; text advisory schema and timeout check; worker cold-start and failure check.
+6. **API integration:** all roles, ownership, 409 vs 503 precedence, candidate not trusted,
+   ADMIN override limitations, duplicate requests, and no final decision writes when gates fail.
+7. **Browser end-to-end:** create case, upload synthetic document, inspect/correct candidate,
+   confirm, simulate verification, evaluate, manual review, finalize, read ledger, and verify
+   redacted failures. This must use synthetic data and a staging database/storage scope.
+8. **Operational:** backup restore, migration deployment/rollback, cleanup schedule, alerting,
+   failover, log redaction, rate/concurrency limits and dependency outage drills.
+
+### Diagram and path verification
+
+The Mermaid diagrams in this report were manually checked for syntax and correspondence with
+the inspected source. No Mermaid renderer was run. Paths and line anchors in Section 21 point to
+current symbols; they should be rechecked whenever application code changes.
+
+## 18. Dependency-Aware Implementation Roadmap
+
+No delivery dates or effort estimates are assigned. Complete items in dependency order; retain
+the fail-closed evaluation/finalization behavior until the necessary integrations and tests pass.
+
+### 18.1 Critical backend blockers
+
+**Phase 1 foundation implemented; provider integration remains blocked**
+
+- Implemented foundation: `src/common/verification_schemas.py`, provider-independent interfaces
+  in `src/engine/verification_adapters.py`, fail-closed assessment in
+  `src/engine/verification_policy.py`, and case-scoped persistence in
+  `src/engine/decision_store.py`.
+- Implemented security boundary: public underwriting input rejects caller verification scores,
+  flags, and result claims; no client route creates trusted verification results.
+- Implemented database changes: Alembic baseline adoption plus verification persistence tables,
+  with schema changes decoupled from application startup.
+- Still blocked: no external KYC, sanctions/PEP, fraud, or UBO providers, credentials,
+  jurisdiction/legal approvals, provider sandbox checks, or production runbook are configured.
+  Evaluation and finalization deliberately remain HTTP 503 for all roles.
+- Next acceptance work: choose and contract real providers; verify consent, data minimization,
+  provider-specific error/match handling and retention; then add sandbox/integration and deployed
+  workflow checks before any decision gate is enabled.
+
+### 18.2 Security and access control
+
+**Replace shared role keys with individual identity**
+
+- Existing: `src/api/auth.py`, `src/api/main.py`, `src/common/config.py`.
+- New: OIDC/JWT verifier or trusted BFF identity module, user/role mapping, key rotation and
+  audit identity persistence.
+- Dependencies: identity provider, role owners and frontend architecture.
+- API/database: derive `user_id` from signed claims, not a role key; preserve role-specific
+  permissions and least privilege.
+- Acceptance/tests: forged/expired tokens fail; per-person case ownership, reviewer action and
+  administrator override are auditable; all API endpoints have explicit authorization tests.
+
+**Harden upload and sensitive-data operations**
+
+- Existing: `src/vision/document_service.py`, `src/api/main.py`, `src/common/logger.py`,
+  `src/serving/vllm_engine.py`.
+- New: malware scan/quarantine and retention/backup controls.
+- Dependencies: scanner selection, object-store lifecycle/backup policy and privacy review.
+- API/database: upload quarantine state and scan outcome; no parsing until scan passes.
+- Acceptance/tests: malicious file fixture rejected; storage ACL enforced; logs contain no
+  document text, keys, raw model output or unnecessary financial PII.
+
+### 18.3 Independent verification integrations
+
+**Implement KYC, sanctions/PEP, fraud and UBO adapters**
+
+- Existing: `src/engine/verification.py`, `src/common/schemas.py`,
+  `src/engine/pipeline.py`.
+- New: one adapter/service per provider domain plus shared normalized result models and
+  provider settings/secrets.
+- Dependencies: provider procurement, supported jurisdictions, matching thresholds,
+  compliance/legal policy and data-retention agreement.
+- API/database: record provider/status/timestamps/evidence refs and freshness; client cannot set
+  trusted state.
+- Acceptance/tests: adapter contract and sandbox tests; mismatch, match, ambiguity, timeout,
+  rate-limit and stale-data tests; outages remain non-clear and escalate safely.
+
+### 18.4 Document intelligence and evidence persistence
+
+**Persist structured text/tables and reviewer correction provenance**
+
+- Existing: `src/vision/parser.py`, `src/vision/candidate_parsing.py`,
+  `src/vision/document_service.py`, `src/serving/vision_engine.py`,
+  `src/common/schemas.py`.
+- New: OCR/text extraction and normalized table/evidence schema, extraction job handler and
+  confidence evaluation harness.
+- Dependencies: labeled representative documents, expected field definitions, OCR/GPU capacity
+  and privacy review.
+- API/database: extraction job/status and per-field/table provenance; reviewer changes stored as
+  a correction record rather than overwriting model output.
+- Acceptance/tests: PDFs with text, scans, multi-page tables, malformed files, ambiguous fields,
+  page/bounding-box provenance and exact retention are exercised; model quality threshold is
+  explicitly approved.
+
+### 18.5 Human review
+
+**Build review work queue and case UI**
+
+- Existing: case API in `src/api/main.py`; disabled console in `src/ui/dashboard.py`;
+  integration contract in `FRONTEND_INTEGRATION_PROMPT.md`.
+- New: authenticated frontend/BFF, review assignment/queue service, review/audit models.
+- Dependencies: user identity work, approved API contract, review roles/SLA and case policy.
+- API/database: queue status, assignments, comments, source refs, reason codes and resolution.
+- Security: no API keys in browser; least-privilege roles; reviewer separation/second approval
+  where required.
+- Acceptance/tests: browser E2E synthetic case; accessible original and candidate comparison;
+  manual correction and authorization; no forged confirmation from client-only fields.
+
+### 18.6 Evaluation and finalization
+
+**Enable deterministic evaluation only after provider completeness**
+
+- Existing: `src/engine/orchestrator.py`, `src/engine/pipeline.py`,
+  `src/engine/guardrails.py`, `src/engine/decision_store.py`.
+- New: policy version registry and possibly a transactional outbox.
+- Dependencies: all required verification adapters, risk policy sign-off and current GPU/model
+  validation if advisory remains enabled.
+- API/database: evaluation includes input snapshot, verification result IDs, policy version and
+  advisory model version; finalization accepts idempotency key.
+- Security: gate at orchestrator and repository transaction; reviewer permissions and protected
+  outcomes enforced at persistence boundary.
+- Acceptance/tests: missing/stale/ambiguous provider results block; deterministic result is
+  repeatable; LLM cannot relax/reject; atomic concurrent finalize has one durable outcome; no
+  duplicate decision on retry.
+
+### 18.7 Ledger reliability
+
+**Introduce versioned migrations and recovery**
+
+- Existing: `src/engine/decision_store.py`.
+- New: migration package, migration runner, backup/restore automation and reconciliation task.
+- Dependencies: PostgreSQL owner, deployment procedure and approved RPO/RTO.
+- API/database: schema version tracking and forward/rollback policy; preserve immutable final
+  decisions and audit data.
+- Acceptance/tests: clean install, prior-version upgrade, failure recovery, concurrent startup,
+  restore exercise and no production destructive tests.
+
+### 18.8 Observability and operations
+
+**Instrument service and background jobs**
+
+- Existing: `src/api/middleware.py`, `src/common/logger.py`, `src/serving/modal_app.py`.
+- New: metrics/tracing instrumentation, alert configuration, cleanup backlog visibility,
+  provider/worker queue instrumentation and runbooks.
+- Dependencies: monitoring platform, security-approved log retention and on-call owner.
+- API/database: health/status output includes individual capabilities without secrets/PII.
+- Acceptance/tests: synthetic alerts, DB/storage/provider outage drills, correlation from client
+  request ID through async job to final decision, and log-redaction tests.
+
+### 18.9 End-to-end testing
+
+**Establish disposable staging system**
+
+- Existing: tests and synthetic `vision_smoke_test()`.
+- New: staging provisioning scripts, E2E runner, fixture documents and recorded test report.
+- Dependencies: test DB, private test bucket, Modal secrets, provider sandboxes and frontend.
+- Security: synthetic data only; test cleanup scope validated; no production DB credentials.
+- Acceptance/tests: create-to-finalize E2E, provider matches/outages, retention expiry, rollback,
+  authorization, visual review and dashboard. Run against exact candidate deployment.
+
+### 18.10 Production deployment and go-live
+
+**Deploy only after all P0 acceptance criteria**
+
+- Existing: Modal app definitions in `src/serving/modal_app.py`.
+- New: reproducible environment/secret checklist, staged deploy/rollback automation and
+  operational runbooks.
+- Dependencies: verified database/storage, provider credentials/contracts, UI, identity,
+  backups/restore, security and policy sign-off.
+- API/database: deploy schema migration before app version; confirm backward-compatible client
+  rollout and rollback plan.
+- Acceptance/tests: record commit/image digest, secret key presence without values, `/health`,
+  component readiness, text and Vision smoke tests, storage read/write/delete, case E2E, cleanup
+  and rollback. Production go-live remains blocked until all required controls pass.
+
+## 19. Production Go-Live Checklist
+
+- [ ] Independent KYC, sanctions/PEP, fraud and UBO sources selected, contracted and integrated.
+- [ ] Caller-controlled verification fields removed from trusted decision inputs.
+- [ ] Evaluation and finalization pass trusted-result, freshness, role, state and atomicity tests.
+- [ ] Individual user authentication and reviewer identity are available; ADMIN is not a shared
+      bypass.
+- [ ] Functional frontend/BFF supports case create, upload, review, evidence confirmation, status,
+      409/503 failures, and final human action; no API secret is sent to browsers.
+- [ ] Deployed Vision extraction passes synthetic value/page/evidence checks on the exact image
+      and deployed worker version; representative quality is approved.
+- [ ] PDF text/table persistence, file scanning, limits, and provenance meet product requirements.
+- [ ] Object storage access is private/least-privilege; upload/download/delete and retention are
+      verified in staging.
+- [ ] Database migrations, backups, restore, RPO/RTO and ledger retention are approved and tested.
+- [ ] Cleanup schedule is observed; failure alerts and retries are tested; data removal includes
+      snapshots, candidate metadata, object files and applicable backups.
+- [ ] Readiness clearly reflects enabled capabilities; monitoring, tracing, alerting, runbooks
+      and on-call ownership are active.
+- [ ] Security/privacy review, threat model, dependency review and policy/legal sign-off are
+      recorded.
+- [ ] Full synthetic E2E and rollback complete against the exact release candidate.
+
+No checked item above is asserted complete solely from source-code presence or a deployed app
+listing.
+
+## 20. Open Questions and Architectural Decisions
+
+1. Which countries and applicant/entity types are in the initial supported underwriting scope?
+2. Which KYC, sanctions/PEP, fraud, registry/UBO providers are approved, and what are their
+   result semantics, data locations, service levels, and freshness periods?
+3. What identity provider, person-level roles, maker-checker rules, MFA, and administrator
+   responsibilities are required?
+4. Which data classes may be retained indefinitely in final decisions, audit logs, backups,
+   model telemetry, and provider records? What legal holds or erasure obligations apply?
+5. Which documents and tables are mandatory by product/entity? Which figures require a second
+   reviewer or provider verification?
+6. What are the accepted Vision/OCR field-level accuracy, page attribution and confidence
+   thresholds? Which fields always require manual review?
+7. Is audio in scope, and what consent, recording, transcript retention, language, and speaker
+   handling rules apply?
+8. What approval/rejection/conditional policy is authorized? Which policy version, limit,
+   override reason, approved amount, and escalation rules require credit-risk sign-off?
+9. Should LLM advisory be enabled in the production decision path, given model version, cold
+   starts, INR training/prompt behavior, cost, and audit requirements?
+10. Which RPO/RTO, global rate limits, request timeouts, availability targets, and expected
+    Modal concurrency must be supported?
+11. Who owns production database/storage, provider credentials, alert response, key rotation,
+    deployment approval, backup restoration and rollback?
+12. What is the deployed Modal commit/image revision and base URL? Are required configuration
+    and secret names attached in the intended environment? These were not validated here.
+13. Does the staging environment have isolated database, object bucket/prefix, provider
+    sandboxes, and synthetic-only data policy?
+
+## 21. Source Code References
+
+Line references refer to the inspected repository version on 2026-12-01. The report itself
+cannot guarantee these anchors remain current after code changes.
+
+### API, authentication and configuration
+
+- FastAPI lifespan and app setup: `src/api/main.py:72`, `src/api/main.py:85`.
+- Generic sanitized error boundary and middleware: `src/api/main.py:110`,
+  `src/api/middleware.py:35`.
+- API role guard dependencies: `src/api/main.py:136`.
+- Liveness/readiness: `src/api/main.py:216`, `src/api/main.py:222`.
+- Verification failure handler: `src/api/main.py:159`.
+- Disabled legacy routes: `src/api/main.py:245`.
+- Document extraction: `src/api/main.py:255`; document reads: `src/api/main.py:340`.
+- Case create/read/document/confirm/evaluate/finalize routes:
+  `src/api/main.py:377`, `src/api/main.py:393`, `src/api/main.py:401`,
+  `src/api/main.py:424`, `src/api/main.py:447`, `src/api/main.py:495`,
+  `src/api/main.py:527`, `src/api/main.py:550`, `src/api/main.py:563`.
+- Decision ledger routes: `src/api/main.py:574`, `src/api/main.py:589`,
+  `src/api/main.py:601`.
+- API-key roles and identity mapping: `src/api/auth.py:18`, `src/api/auth.py:29`,
+  `src/api/auth.py:37`, `src/api/auth.py:54`.
+- Request IDs, response headers, and local rate limiter: `src/api/middleware.py:35`,
+  `src/api/middleware.py:64`.
+- Settings, database/security validation and storage-configured property:
+  `src/common/config.py:21`, `src/common/config.py:179`, `src/common/config.py:210`,
+  `src/common/config.py:244`.
+- Safe configuration template: `.env.example`.
+
+### Case and decision engine
+
+- Applicant/metric/request/document/case/snapshot/decision models:
+  `src/common/schemas.py:52`, `src/common/schemas.py:80`, `src/common/schemas.py:159`,
+  `src/common/schemas.py:210`, `src/common/schemas.py:248`, `src/common/schemas.py:302`,
+  `src/common/schemas.py:305`, `src/common/schemas.py:369`,
+  `src/common/schemas.py:414`, `src/common/schemas.py:429`.
+- Income evidence types and policy functions: `src/engine/income_policy.py:12`,
+  `src/engine/income_policy.py:106`, `src/engine/income_policy.py:194`.
+- Caller metric aggregation: `src/engine/verification.py:22`.
+- Conservative ratio computation: `src/engine/ratio_calculator.py:63`,
+  `src/engine/ratio_calculator.py:115`.
+- Deterministic waterfall: `src/engine/pipeline.py:18`, `src/engine/pipeline.py:52`.
+- LLM reconciliation rule: `src/engine/guardrails.py:1`, `src/engine/guardrails.py:29`.
+- Explicit verification gate and case orchestration: `src/engine/orchestrator.py:58`,
+  `src/engine/orchestrator.py:93`, `src/engine/orchestrator.py:113`,
+  `src/engine/orchestrator.py:168`, `src/engine/orchestrator.py:213`,
+  `src/engine/orchestrator.py:283`.
+- Legacy internal helper (not an exposed route): `src/engine/orchestrator.py:356`,
+  `src/engine/orchestrator.py:439`.
+
+### Persistence, document processing and Modal
+
+- Repository protocol, PostgreSQL schema, pool/startup: `src/engine/decision_store.py:43`,
+  `src/engine/decision_store.py:192`, `src/engine/decision_store.py:270`.
+- Case evaluation/finalization/retention transactions:
+  `src/engine/decision_store.py:654`, `src/engine/decision_store.py:707`,
+  `src/engine/decision_store.py:742`.
+- Object storage, rendering, candidate calls and purge:
+  `src/vision/document_service.py:39`, `src/vision/document_service.py:70`,
+  `src/vision/document_service.py:103`, `src/vision/document_service.py:168`,
+  `src/vision/document_service.py:178`.
+- Candidate parser and per-field validation: `src/vision/candidate_parsing.py:38`,
+  `src/vision/candidate_parsing.py:111`.
+- PDF text and table utility: `src/vision/parser.py:16`.
+- Modal image/secrets/gateway/cleanup: `src/serving/modal_app.py:18`,
+  `src/serving/modal_app.py:79`, `src/serving/modal_app.py:110`,
+  `src/serving/modal_app.py:134`, `src/serving/modal_app.py:147`.
+- Vision worker and synthetic check: `src/serving/vision_engine.py:71`,
+  `src/serving/vision_engine.py:162`.
+- Text vLLM worker and smoke entrypoint: `src/serving/vllm_engine.py:54`,
+  `src/serving/vllm_engine.py:186`.
+
+### UI, training, and test evidence
+
+- Disabled Gradio callback and button: `src/ui/dashboard.py:16`,
+  `src/ui/dashboard.py:45`.
+- Groq synthetic data generation: `src/training/dataset_generator.py:27`.
+- LoRA training and resume/save path: `src/training/lora_trainer.py:30`,
+  `src/training/lora_trainer.py:100`.
+- Modal training job: `src/training/modal_train.py:21`,
+  `src/training/modal_train.py:33`.
+- PostgreSQL test URL isolation and skip condition: `tests/conftest.py:13`,
+  `tests/conftest.py:40`, `tests/conftest.py:48`.
+- API verification gate coverage: `tests/test_api.py:32`.
+- Database case, transaction, concurrency, and expiry tests:
+  `tests/test_decision_store.py:196`, `tests/test_decision_store.py:242`,
+  `tests/test_decision_store.py:392`, `tests/test_decision_store.py:416`,
+  `tests/test_decision_store.py:445`.
+- Retention and Vision smoke assertion tests:
+  `tests/test_document_service.py:80`, `tests/test_document_service.py:101`,
+  `tests/test_document_service.py:118`.

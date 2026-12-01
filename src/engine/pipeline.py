@@ -28,6 +28,7 @@ class Rule:
     FRAUD_PROBABILITY = "R2_FRAUD_PROBABILITY"
     INCOMPLETE_FINANCIALS = "R3_INCOMPLETE_CORPORATE_FINANCIALS"
     UBO_UNVERIFIED = "R4_UBO_UNVERIFIED"
+    VERIFICATION_UNAVAILABLE = "R0_VERIFICATION_UNAVAILABLE"
     CREDIT_DECLINE = "R5_MULTIPLE_BREACHES_OR_INCOME_SHORTFALL"
     CONDITIONAL = "R6_SINGLE_BREACH_OR_RISK_FACTORS"
     CLEAN = "R7_ALL_POLICIES_PASSED"
@@ -40,11 +41,15 @@ class PipelineResult:
     decision_reasons: list[str] = field(default_factory=list)
 
 
-def overall_fraud_probability(metrics: ExtractedFinancialMetrics) -> float:
-    """Highest risk vector across tampering, KYC mismatch and synthetic voice."""
+def overall_fraud_probability(metrics: ExtractedFinancialMetrics) -> float | None:
+    """Return no score when its required trusted inputs are missing."""
+    tampering = metrics.fraud_metrics.document_tampering_score
+    kyc_confidence = metrics.fraud_metrics.kyc_confidence_score
+    if tampering is None or kyc_confidence is None:
+        return None
     return max(
-        metrics.fraud_metrics.document_tampering_score,
-        1.0 - metrics.fraud_metrics.kyc_confidence_score,
+        tampering,
+        1.0 - kyc_confidence,
         metrics.fraud_metrics.synthetic_voice_probability or 0.0,
     )
 
@@ -102,14 +107,14 @@ class UnderwritingPipeline:
         reasons: list[str] = []
 
         # A. Fatal Fraud & AML Checks (Immediate Rejection)
-        if metrics.pep_or_sanctions_hit:
+        if metrics.pep_or_sanctions_hit is True:
             rule = Rule.SANCTIONS_HIT
             decision = UnderwritingDecision.REJECT_FRAUD
             all_breaches.append("OFAC/Sanctions list hit detected.")
             reasons.append("Applicant or beneficial owner matched a sanctions/PEP watchlist.")
             approved_amount = 0.0
 
-        elif fraud_prob > settings.max_fraud_probability:
+        elif fraud_prob is not None and fraud_prob > settings.max_fraud_probability:
             rule = Rule.FRAUD_PROBABILITY
             decision = UnderwritingDecision.REJECT_FRAUD
             all_breaches.append(f"Fraud probability ({fraud_prob:.2%}) exceeds allowable threshold.")
@@ -126,11 +131,24 @@ class UnderwritingPipeline:
             reasons.append("Annual operating income and debt service are required for DSCR.")
 
         # C. Critical Compliance & Entity Checks
-        elif profile.entity_type in [EntityType.LLC, EntityType.CORP] and not metrics.ubo_verified:
+        elif profile.entity_type in [EntityType.LLC, EntityType.CORP] and metrics.ubo_verified is False:
             rule = Rule.UBO_UNVERIFIED
             decision = UnderwritingDecision.MANUAL_REVIEW
             risk_factors.append("Ultimate Beneficial Owner (UBO) structure unverified.")
             reasons.append("Ultimate Beneficial Owner structure could not be verified.")
+
+        elif (
+            fraud_prob is None
+            or metrics.pep_or_sanctions_hit is None
+            or (
+                profile.entity_type in [EntityType.LLC, EntityType.CORP]
+                and metrics.ubo_verified is None
+            )
+        ):
+            rule = Rule.VERIFICATION_UNAVAILABLE
+            decision = UnderwritingDecision.MANUAL_REVIEW
+            risk_factors.append("Independent verification results are missing.")
+            reasons.append("Missing trusted verification results require manual review.")
 
         # D. Credit & Liquidity Checks
         elif len(all_breaches) > 1 or severe_shortfall:
@@ -161,7 +179,11 @@ class UnderwritingPipeline:
                 step_name="DecisionRuleCheck",
                 agent_role="Deterministic_Math_Engine",
                 status=decision.value,
-                details=f"Rule {rule} fired. Fraud Prob: {fraud_prob:.2%}",
+                details=(
+                    f"Rule {rule} fired. Fraud Prob: "
+                    f"{fraud_prob:.2%}" if fraud_prob is not None
+                    else f"Rule {rule} fired. Fraud Prob: unavailable"
+                ),
             )
         )
 
@@ -172,7 +194,7 @@ class UnderwritingPipeline:
             calculated_dscr=dscr_val,
             calculated_ltv=ratio_results.get("calculated_ltv"),
             liquidity_runway_months=ratio_results["liquidity_runway_months"],
-            overall_fraud_probability=round(fraud_prob, 4),
+            overall_fraud_probability=round(fraud_prob, 4) if fraud_prob is not None else None,
             breached_policies=all_breaches,
             risk_factors=risk_factors,
             approved_loan_amount=approved_amount,

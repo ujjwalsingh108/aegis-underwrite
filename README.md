@@ -96,14 +96,24 @@ All configuration lives in `src/common/config.py` and is documented in `.env.exa
 ### Decision database (PostgreSQL on Neon)
 
 PostgreSQL is the only ledger backend; there is no local fallback. The API gateway refuses to
-start without `DATABASE_URL`. Tables and indexes are created on first start-up under an advisory
-lock, so no migration step is needed.
+start without `DATABASE_URL` and verifies that the database is at the current Alembic revision.
+It does not create or alter schema during startup. Apply migrations as a separate deployment step
+before rolling out application containers:
+
+```powershell
+python -m alembic upgrade head
+```
+
+The first migration adopts the existing seven-table ledger without dropping tables or data.
+Subsequent schema changes are versioned; only migration `0002` creates the verification request,
+result, and history tables. Do not run downgrades against production without an approved recovery
+plan.
 
 | Where | How |
 |---|---|
 | Modal | `modal secret create aegis-database DATABASE_URL='postgresql://USER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require'`, then redeploy. |
 | Local API | Put the same kind of Neon URL in `.env` (ideally a separate Neon database or branch for development). |
-| Tests | `TEST_DATABASE_URL='postgresql://...neon.tech/aegis_test?sslmode=require' pytest`. Tests **empty every ledger table**, so never point this at the production database. Without it, the 51 database tests are skipped. |
+| Tests | Set `TEST_DATABASE_URL` to a disposable PostgreSQL database or explicitly authorized empty test database, then run `python -m pytest -q`. Database fixtures truncate the ledger tables; tests without a test DSN skip PostgreSQL coverage. |
 
 Each gateway container opens up to `DB_POOL_MAX_SIZE` (default 5) connections. Use Neon's pooled
 (`-pooler`) host on Modal; the store disables prepared-statement caching so it works behind it.
@@ -219,8 +229,13 @@ Authenticate with the `X-API-Key` header. OpenAPI docs at `/docs` (disabled by d
 
 ### How a decision is made
 
-1. **Verification metrics** (`src/engine/verification.py`): variance and anomaly flags from stated vs verified figures and the supplied KYC/fraud scores.
+1. **Financial metrics** (`src/engine/verification.py`): income variance and financial anomaly flags from reviewer-confirmed figures. KYC, sanctions/PEP, fraud, and UBO outcomes are not accepted from callers.
 2. **Rules engine, the decision of record** (`src/engine/pipeline.py`): ratios on conservative figures (verified income, higher of stated/detected debt, lower of stated/verified reserves), then an ordered waterfall `R1`–`R7`. Every response carries `decision_rule` and `decision_reasons`.
 3. **LLM advisory** (`src/serving/vllm_engine.py`, optional): the LoRA-tuned model reviews the same canonical prompt it was trained on (`src/common/prompts.py`).
 4. **Guardrail** (`src/engine/guardrails.py`): the LLM can only escalate APPROVE/CONDITIONAL to MANUAL_REVIEW. It can never approve, relax, or reject. If the LLM fails, the deterministic decision stands and the failure is recorded.
 5. **Ledger + audit log** (`src/engine/decision_store.py`): every decision is persisted and emitted as a structured `underwriting_decision` JSON log line.
+
+Independent verification providers are not configured. The verification models, adapter
+interfaces, persistence, and fail-closed policy are foundation only; evaluation and finalization
+remain blocked with HTTP 503 until real provider integrations and operational validation are
+complete.
