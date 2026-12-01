@@ -56,9 +56,26 @@ bearer/S3 credentials, and PAN/Aadhaar-like values; vLLM schema-failure logs no 
 generated output.
 
 Migration `0004_document_security_quarantine` adds checksums, byte sizes, scan state and scanner
-metadata, and is the current schema head. No production ClamAV endpoint or deployed storage
+metadata. It was the schema head at Phase 3 completion; Phase 4 advances it to
+`0005_kyc_entity_metadata`, as recorded below. No production ClamAV endpoint or deployed storage
 integration has been verified; the development heuristic is not a substitute for production AV.
 Evaluation/finalization remain blocked with HTTP 503.
+
+### Phase 4 implementation update
+
+The local `DeterministicIndianKYCAdapter` now validates strict Indian PAN structure, decodes PAN
+entity classes and derives `ubo_required`, checks declared entity type and PAN name initials, and
+performs deterministic name, DOB/adult, PAN, PIN and address consistency checks against linked
+clean-document identity candidates. Its provenance is explicitly `SYSTEM_DETERMINISTIC`; it does
+not claim NSDL, CKYC or other registry verification. `POST /cases/{case_id}/verifications/kyc`
+is authenticated, ownership-scoped, MFA-protected and idempotent, and persists the request,
+result, history, case entity metadata and audit event. The policy accepts only the named local KYC
+provenance and adds UBO to required checks when decoded entity metadata requires it.
+
+Migration `0005_kyc_entity_metadata` adds `decoded_entity_type` and a fail-closed
+`ubo_required=true` default to cases and permits the deterministic source-trust value. External
+KYC registry, sanctions/PEP, fraud and ownership verification remain unconfigured; UBO
+verification is not implemented. Evaluation and finalization remain blocked with HTTP 503.
 
 ## 1. Executive Summary
 
@@ -114,19 +131,23 @@ Evaluation/finalization remain blocked with HTTP 503.
 | Phase 1: `python -m pytest -q` with configured `.env` PostgreSQL | **164 passed, 0 failed, 0 errors, 0 skipped** | Includes unit/API-negative tests, PostgreSQL persistence, clean/legacy migration, downgrade/re-upgrade, and isolated-storage coverage. No Docker was used. |
 | Phase 2: `python -m pytest -q` with configured `.env` PostgreSQL | **189 passed, 0 failed, 0 errors, 0 skipped** (377.46 s) | Includes Phase 2 JWT/OIDC, RBAC, MFA, maker-checker and PostgreSQL migration/persistence coverage. No Docker was used. |
 | Phase 3: `python -m pytest -q` with configured `.env` PostgreSQL | **204 passed, 0 failed, 0 errors, 0 skipped** (571.16 s) | Includes scanner/quarantine, API/storage integrity, log-redaction, and migration upgrade/downgrade/re-upgrade coverage. |
-| `python -m ruff check src tests` | **Passed** | Final Phase 3 repository lint command. |
-| `python -m mypy src` | **Passed** | 37 source files; mypy notes that untyped function bodies are not checked by default. |
-| Alembic database revision and test-row cleanup | **Passed** | Database at `0004_document_security_quarantine`; all 14 ledger/identity/document tables have 0 rows after tests. |
+| Phase 4 targeted: `tests/test_kyc_local.py tests/test_api.py -q` | **76 passed** | Covers local PAN/entity and cross-document behavior plus API persistence, replay, ownership and fail-closed evaluation. |
+| Phase 4 focused: `tests/test_kyc_local.py tests/test_candidate_parsing.py -q` | **40 passed** | Covers KYC edge cases and structured identity extraction schema/parsing. |
+| Phase 4: `python -m pytest -q` with configured `.env` PostgreSQL | **227 passed, 0 failed, 0 errors, 0 skipped** (561.71 s) | Includes Phase 4 KYC/API/idempotency and Alembic upgrade/downgrade/re-upgrade coverage. No Docker was used. |
+| `python -m ruff check src tests` | **Passed** | Phase 4 final repository lint command. |
+| `python -m mypy src` | **Passed** | 38 source files; mypy notes that untyped function bodies are not checked by default. |
+| Alembic database revision and test-row cleanup | **Passed** | Database at `0005_kyc_entity_metadata`; all 14 application tables have 0 rows after tests. |
 | Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
 | Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
 | Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
 
 The historical Phase 1 run and final Phase 3 run used the configured `.env` PostgreSQL database
 after explicit authorization. Phase 3 fixtures truncate case, document, decision, verification,
-identity, revocation, maker-checker, and audit tables and clear them after each fixture. Post-run
-verification confirmed Alembic head `0004_document_security_quarantine` and zero rows in all 14
-ledger/identity/document tables. Never use these fixtures on a database without explicit
-authorization. No connection string or other secret is included here.
+identity, revocation, maker-checker, and audit tables and clear them after each fixture. The Phase
+4 full suite also used the configured `.env` PostgreSQL database directly; post-run verification
+confirmed Alembic head `0005_kyc_entity_metadata` and zero rows in all 14 application tables.
+Never use these fixtures on a database without explicit authorization. No connection string or
+other secret is included here.
 
 ## 2. Scope and Assessment Methodology
 
@@ -288,16 +309,17 @@ flowchart TB
 | Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; does not parse source files or verify that asserted values are printed in them. |
 | Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall. Uses request-provided metrics; no independently verified KYC/fraud/sanctions facts currently reach it through the blocked case endpoint. |
 | Advisory guardrail | `src/engine/guardrails.py` | Treats deterministic rules as binding; an LLM can only escalate an otherwise positive outcome to manual review. Not called by the case path because evaluation stops at the verification gate. |
-| Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL receives pages only after successful scan and promotion to `verified/`; it returns unverified candidate amounts, currency/period, page number, evidence and uncalibrated confidence. The deployed synthetic result check failed in the observed invocation. |
+| Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL receives pages only after successful scan and promotion to `verified/`; it returns unverified financial candidates and structured identity evidence. Candidate data remains unverified. The deployed synthetic result check failed in the observed invocation. |
+| Local KYC | `src/engine/kyc_local.py`, `src/api/main.py` | Deterministic PAN/entity classification and cross-document consistency checks on clean identity evidence; it does not perform registry verification. The authenticated KYC trigger persists results and entity/UBO metadata. |
 | PDF parsing | `src/vision/parser.py` | Utility can extract PDF text and tables. Active case upload uses page rendering and Vision instead. Legacy `process_application()` logs table count and sends PDF text to the advisory, but direct API routes are HTTP 410; no structured PDF table persistence path exists. |
 | Malware scanning | `src/vision/scanner.py`, `src/vision/document_service.py` | Built-in heuristic scanning in development/test; ClamAV TCP INSTREAM when configured. Uploads remain quarantined and are not parsed on infected, error, or unavailable outcomes. No production ClamAV host is configured or verified. |
 | Object storage | `src/vision/document_service.py` | Private S3-compatible storage, `quarantine/` then `verified/`, AES256 SSE request, path-safe keys, checksum-gated reads, and cleanup of either prefix. No deployed connectivity or access-policy test was run. |
-| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup checks Alembic head `0004_document_security_quarantine`; schema mutation is a deployment migration step. |
+| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup checks Alembic head `0005_kyc_entity_metadata`; schema mutation is a deployment migration step. |
 | Logging | `src/common/logger.py`, `src/serving/vllm_engine.py` | Structured redaction of sensitive fields, Bearer/S3 query credentials, Indian PAN/Aadhaar-like identifiers; vLLM schema failures log metadata only, not generated output. |
 | Final decision ledger and security audit | `decisions`, `security_audit_events` | Decisions remain JSONB records; security events are transactionally appended and DB triggers reject update/delete. Final records are not included in the 90-day snapshot cleanup. |
 | Frontend | `src/ui/dashboard.py` | No functioning case frontend. `FRONTEND_INTEGRATION_PROMPT.md` documents the current API contract, but is not executable product UI. |
 | Audio | schemas only | `synthetic_voice_probability` exists as an optional input field. No audio upload, transcription, speaker attribution, persisted transcript, or voice verification flow exists. |
-| Tests | `tests/` | Unit/API/JWT/MFA/maker-checker/scanner/redaction tests and PostgreSQL migration/persistence tests. Fixtures truncate ledger, identity, document and audit tables; the configured DB is used only under explicit authorization. No live Modal end-to-end test was run in this assessment. |
+| Tests | `tests/` | Unit/API/JWT/MFA/maker-checker/scanner/redaction/KYC tests and PostgreSQL migration/persistence tests. Fixtures truncate ledger, identity, document and audit tables; the configured DB is used only under explicit authorization. No live Modal end-to-end test was run in this assessment. |
 
 ## 6. Actual End-to-End Workflow
 
@@ -486,6 +508,7 @@ retention decision.
 | `POST /cases/{case_id}/documents`, `/documents/link`, `DELETE /cases/{case_id}/documents/{document_id}` | Upload/extract/link/unlink evidence. |
 | `GET /cases/{case_id}/documents`, `GET /cases/{case_id}/documents/{document_id}/content` | Read unverified candidates and retained original. |
 | `POST /cases/{case_id}/confirm`, `GET /cases/{case_id}/snapshot` | Confirm inputs and read current expiring snapshot. |
+| `POST /cases/{case_id}/verifications/kyc` | Run or replay the idempotent local deterministic KYC check for an owned case with a confirmed snapshot. |
 | `POST /cases/{case_id}/evaluate` | Current valid-case result is HTTP 503 due to explicit verification gate. |
 | `GET /cases/{case_id}/evaluation` | Reads an existing evaluation if present; it does not re-verify it. |
 | `POST /cases/{case_id}/finalize` | Current eligible-case result is HTTP 503 due to explicit verification gate; no ADMIN bypass. |
@@ -511,7 +534,8 @@ request ID and logs the exception server-side.
 | Neon Object Storage | Original uploaded document bytes via S3-compatible API. | Bucket, HTTPS endpoint, scoped access key/secret and region. | Local settings present; no object put/get/delete test in this assessment. |
 | Hugging Face | Base model/processor downloads in GPU containers. | `underwriting_hf_token` Modal secret. | Secret contents and GPU download path not inspected. |
 | Groq | Offline synthetic dataset generation only. | `GROQ_API_KEY`, model setting. | No dataset generation call made. |
-| KYC/sanctions/PEP/fraud/UBO | None integrated. | No provider adapters or secrets found in application configuration. | Missing. |
+| Local KYC | Deterministic PAN structure/entity decoding and clean-document consistency checks. | Internal adapter; no external credentials. | Unit/API/PostgreSQL tests pass; no registry query is performed. |
+| External KYC registry (NSDL/CKYC), sanctions/PEP, fraud and UBO | None integrated. | No provider adapters or secrets found in application configuration. | Missing; case evaluation remains fail-closed. |
 | Speech-to-text | None integrated. | No configuration or service. | Missing. |
 
 No durable message queue or external integration event bus is defined. Vision and advisory
@@ -554,6 +578,10 @@ function timeouts. No general retry/circuit-breaker framework is present.
   to follow embedded instructions.
 - Direct decision routes are retired. Case evaluation/finalization cannot proceed without
   independent verification.
+- The local KYC endpoint requires underwriting role, case ownership/access, MFA and a confirmed
+  snapshot; it records deterministic result provenance, verification history, audit data and
+  decoded entity/UBO metadata. Local PAN structure and document consistency are not equivalent to
+  government-registry identity validation.
 
 ### Material gaps
 
@@ -564,6 +592,9 @@ function timeouts. No general retry/circuit-breaker framework is present.
   MFA enrollment flow, or browser/BFF integration has been exercised.
 - Policy-exception requests can be recorded/reviewed but cannot affect evaluation or finalization
   while the unconditional verification gate remains active.
+- Deterministic local KYC does not contact NSDL, CKYC or another identity registry. Sanctions/PEP,
+  fraud and UBO ownership verification are still absent, so a locally `VERIFIED` KYC result does
+  not enable evaluation or finalization.
 - No production ClamAV endpoint is configured/verified. Built-in heuristics are not full
   antivirus, and content-disarm/reconstruction or provider checks of document authenticity are
   not implemented.
@@ -635,13 +666,13 @@ Statuses below use only the categories requested by the architecture-discovery p
 
 | Feature | Current status | Evidence | Business impact | Target architecture | Priority | Dependencies | Acceptance criteria |
 |---|---|---|---|---|---|---|---|
-| PostgreSQL repository/schema | Implemented; migration and PostgreSQL tests pass | `decision_store.py`, Alembic `0001`-`0004`; test suite runs against the explicitly authorized configured database | Does not establish managed availability, backup, restore, or production operational readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
+| PostgreSQL repository/schema | Implemented; migration and PostgreSQL tests pass | `decision_store.py`, Alembic `0001`-`0005`; test suite runs against the explicitly authorized configured database | Does not establish managed availability, backup, restore, or production operational readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
 | Durable final decision ledger | Implemented but decision path remains blocked | Transactional `finalize_application_case()`, `decisions`, and append-only `security_audit_events` | Final decisions are not yet produced through active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Verification gate, evaluator, reviewer UI | Idempotent finalized decision; transaction rollback and replay tests. |
-| Independent KYC | Not implemented | No adapter or result model; caller score only | No independent identity verification. | Provider adapter with normalized, expiring, auditable results. | P0 | Provider/legal selection, data agreements | Cannot evaluate on caller-only status; clear/match/ambiguous/outage tests. |
+| Local deterministic KYC | Implemented; external registry verification not implemented | `DeterministicIndianKYCAdapter`, owned-case API trigger, persisted `VerificationResult`, history/audit and migration `0005`; PAN structure/entity and clean-document checks | Does not establish identity against NSDL/CKYC or another authoritative registry. | Retain structural checks and add an approved independent registry provider. | P0 | Provider/legal selection, data agreements | Local checks and idempotency pass; registry match/ambiguity/outage tests remain required before enabling decisions. |
 | Sanctions/PEP screening | Not implemented | No provider; request defaults false | Material financial-crime and compliance exposure. | Current-list provider with match triage and human escalation. | P0 | Jurisdiction, provider and policy approval | Matches block; ambiguous/provider unavailable route to controlled review, never clear. |
 | Fraud verification | Not implemented | Caller supplies scores; no independent model/service | Fraud rejection inputs can be fabricated. | Versioned fraud provider/feature service and evidence record. | P0 | Provider/model governance | Only trusted provider result can feed rule engine; provenance and failure tests. |
-| UBO verification | Not implemented | Boolean default true; no ownership entity/provider | Corporate approvals may lack ownership verification. | Ownership graph, registry/provider evidence and reviewer workflow. | P0 | Entity policy and jurisdiction | Missing/mismatched owners block or review; all owners traceable to evidence. |
-| Case evaluation | Blocked by dependency | Explicit unconditional guard; API 503 on otherwise eligible case | No recommendation generated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | KYC/AML/fraud/UBO integrations | Required fresh results before evaluation; stable policy/version-bound evaluation and negative tests. |
+| UBO requirement classification | Implemented from PAN entity class; ownership verification not implemented | Migration-backed `decoded_entity_type` and fail-closed `ubo_required`; policy adds UBO requirement for applicable decoded classes | Correctly flags cases requiring UBO checks but does not establish beneficial owners. | Add ownership graph, registry/provider evidence and reviewer workflow. | P0 | Entity policy and jurisdiction | Missing/mismatched owners block or review; all owners traceable to evidence. |
+| Case evaluation | Blocked by dependency | Explicit unconditional guard; API 503 on otherwise eligible case | No recommendation generated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | External KYC, sanctions/PEP, fraud, and UBO verification when required | Required fresh results before evaluation; stable policy/version-bound evaluation and negative tests. |
 | Finalization / human decision | Blocked by dependency | Explicit guard before final ledger write | No active case can reach final state. | Atomic, idempotent finalization with reviewer authorization and immutable audit. | P0 | Verified evaluation, identity, UI | Gate cannot be bypassed by role/client flags; transaction, retry, and override tests. |
 | Multi-document case schema | Implemented; PostgreSQL-backed tests pass | PostgreSQL case/document/snapshot/evaluation tables; fixtures clean test rows after use | Operational migration/restore behavior still needs staging validation. | Migration-backed schema and retention-tested store. | P1 | PostgreSQL test schema, migration tool | Integration tests pass on an isolated schema and restore/migration matrix. |
 | Income evidence policy | Implemented but unverified | Unit tests; reviewer-entered evidence models and calculations | Income amount can be mis-entered; no document value comparison. | Provenance-linked extraction + reviewer correction + policy versioning. | P1 | Document extraction/UI, credit-policy sign-off | Source values reproducibly verified and policy cases approved by risk owner. |
@@ -1087,10 +1118,13 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 - Implemented security boundary: public underwriting input rejects caller verification scores,
   flags, and result claims; no client route creates trusted verification results.
 - Implemented database changes: Alembic baseline adoption, verification and identity tables, and
-  document scan/integrity metadata through revision `0004_document_security_quarantine`; schema
-  changes are decoupled from application startup.
-- Still blocked: no external KYC, sanctions/PEP, fraud, or UBO providers, credentials,
-  jurisdiction/legal approvals, provider sandbox checks, or production runbook are configured.
+  document scan/integrity and KYC entity metadata through revision
+  `0005_kyc_entity_metadata`; schema changes are decoupled from application startup.
+- Phase 4 implemented a local deterministic PAN/entity classifier and clean-document consistency
+  checks, with persisted KYC results, idempotency, audit, and policy-derived UBO requirements.
+- Still blocked: no external KYC registry, sanctions/PEP, fraud, or UBO ownership provider,
+  credentials, jurisdiction/legal approvals, provider sandbox checks, or production runbook are
+  configured.
   Evaluation and finalization deliberately remain HTTP 503 for all roles.
 - Next acceptance work: choose and contract real providers; verify consent, data minimization,
   provider-specific error/match handling and retention; then add sandbox/integration and deployed
@@ -1122,12 +1156,25 @@ the fail-closed evaluation/finalization behavior until the necessary integration
   checksum mismatch, downstream scan gates, retention cleanup and synthetic log-redaction cases
   are covered. Deployed integration is not established.
 
+**Phase 4 local deterministic KYC is implemented; registry verification remains pending**
+
+- Existing: `src/engine/kyc_local.py`, KYC route in `src/api/main.py`,
+  `src/engine/verification_policy.py`, and migration `0005_kyc_entity_metadata`.
+- Implemented: strict PAN validation and entity decoding, PAN initial/entity matching, clean
+  document identity consistency checks, 90-day normalized results, idempotent persistence,
+  history/audit, case entity metadata and policy-driven UBO requirements.
+- Trust boundary: the local adapter reports `SYSTEM_DETERMINISTIC` and only supports structural
+  and evidence-consistency checks. It does not claim NSDL/CKYC registry verification.
+- Remaining: contract external KYC registry, sanctions/PEP, fraud and required UBO providers;
+  until these are configured and tested, evaluation/finalization remain HTTP 503.
+
 ### 18.3 Independent verification integrations
 
-**Implement KYC, sanctions/PEP, fraud and UBO adapters**
+**Add independent registry, sanctions/PEP, fraud and UBO adapters**
 
-- Existing: `src/engine/verification.py`, `src/common/schemas.py`,
-  `src/engine/pipeline.py`.
+- Existing local KYC: `src/engine/kyc_local.py` performs deterministic PAN structure/entity
+  classification and cross-document consistency only. Existing verification contracts:
+  `src/common/verification_schemas.py`, `src/engine/verification_adapters.py`.
 - New: one adapter/service per provider domain plus shared normalized result models and
   provider settings/secrets.
 - Dependencies: provider procurement, supported jurisdictions, matching thresholds,
@@ -1304,6 +1351,7 @@ cannot guarantee these anchors remain current after code changes.
 - Verification failure handler: `src/api/main.py:159`.
 - Disabled legacy routes: `src/api/main.py:245`.
 - Document extraction: `src/api/main.py:255`; document reads: `src/api/main.py:340`.
+- Case KYC trigger and deterministic verification: `src/api/main.py`; `src/engine/kyc_local.py`.
 - Case create/read/document/confirm/evaluate/finalize routes:
   `src/api/main.py:377`, `src/api/main.py:393`, `src/api/main.py:401`,
   `src/api/main.py:424`, `src/api/main.py:447`, `src/api/main.py:495`,
@@ -1354,6 +1402,9 @@ cannot guarantee these anchors remain current after code changes.
   `src/vision/document_service.py:178`.
 - Malware scanner protocol, built-in heuristic and ClamAV adapter: `src/vision/scanner.py`.
 - Document scan/checksum metadata migration: `alembic/versions/0004_document_security_quarantine.py`.
+- KYC entity metadata migration and trust constraint: `alembic/versions/0005_kyc_entity_metadata.py`.
+- Deterministic PAN/entity and cross-document KYC tests: `tests/test_kyc_local.py`;
+  API/idempotency/ownership coverage: `tests/test_api.py`.
 - Central log redaction filter/formatter: `src/common/logger.py`; vLLM schema-failure metadata logging:
   `src/serving/vllm_engine.py`.
 - Candidate parser and per-field validation: `src/vision/candidate_parsing.py:38`,

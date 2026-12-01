@@ -6,7 +6,9 @@ decision logic lives in ``PipelineOrchestrator`` (src/engine/orchestrator.py).
 """
 
 import asyncio
+import hashlib
 import io
+import json
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -52,6 +54,12 @@ from src.common.schemas import (
     StoredDocumentExtraction,
     UnderwritingDecision,
 )
+from src.common.verification_schemas import (
+    KYCVerificationTrigger,
+    VerificationRequest,
+    VerificationResult,
+    VerificationType,
+)
 from src.engine.decision_store import (
     ApplicationCaseEvidenceError,
     ApplicationCaseNotFoundError,
@@ -67,7 +75,13 @@ from src.engine.decision_store import (
     MakerCheckerNotFoundError,
     MakerCheckerSeparationError,
     MakerCheckerStateError,
+    VerificationIdempotencyConflictError,
     create_decision_store,
+)
+from src.engine.kyc_local import (
+    DeterministicIndianKYCAdapter,
+    build_kyc_attributes,
+    pan_mask,
 )
 from src.engine.orchestrator import (
     CaseAuthorizationError,
@@ -224,6 +238,21 @@ async def maker_checker_state_handler(request: Request, exc: Exception) -> JSONR
 @app.exception_handler(IdentityLastAdminError)
 async def identity_conflict_handler(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(VerificationIdempotencyConflictError)
+async def verification_idempotency_conflict_handler(
+    request: Request, exc: VerificationIdempotencyConflictError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": {
+                "code": "idempotency_key_conflict",
+                "message": str(exc),
+            }
+        },
+    )
 
 
 @app.exception_handler(IdentityNotFoundError)
@@ -608,6 +637,112 @@ async def get_case(
     store: DecisionRepository = Depends(get_store),
 ) -> ApplicationCase:
     return await _authorized_case(case_id, user, store, write=False)
+
+
+@app.post(
+    "/cases/{case_id}/verifications/kyc",
+    response_model=VerificationResult,
+    tags=["verifications"],
+    dependencies=[Depends(enforce_rate_limit)],
+)
+async def verify_case_kyc(
+    case_id: str,
+    request: KYCVerificationTrigger,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
+) -> VerificationResult:
+    case = await _authorized_case(case_id, user, store)
+    if case.state != ApplicationCaseState.CONFIRMED:
+        raise ApplicationCaseStateError("KYC requires a confirmed case snapshot.")
+    snapshot = await store.get_case_snapshot(case_id)
+    if snapshot is None:
+        raise ApplicationCaseStateError("KYC requires an active, unexpired confirmed snapshot.")
+
+    now = datetime.now(timezone.utc)
+    clean_documents = [
+        item.document
+        for item in await store.list_case_documents(case_id)
+        if item.document.scan_status == DocumentScanStatus.CLEAN
+        and item.document.expires_at > now
+    ]
+    identity_evidence = [
+        {
+            "document_id": document.document_id,
+            **document.candidates.identity.model_dump(mode="json"),
+        }
+        for document in clean_documents
+    ]
+    attributes = build_kyc_attributes(
+        pan=snapshot.application.pan,
+        declared_entity_type=snapshot.application.entity_type,
+        applicant_name=snapshot.application.applicant_name,
+        date_of_birth=snapshot.application.date_of_birth,
+        pin_code=snapshot.application.pin_code,
+        address_state=snapshot.application.address_state,
+        registered_entity_name=snapshot.application.registered_entity_name,
+        clean_documents=identity_evidence,
+    )
+    context_fingerprint = hashlib.sha256(
+        json.dumps(attributes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    verification_request = VerificationRequest(
+        case_id=case_id,
+        applicant_id=case.applicant_id,
+        verification_type=VerificationType.KYC,
+        requested_attributes={
+            "snapshot_id": snapshot.snapshot_id,
+            "context_sha256": context_fingerprint,
+        },
+        requesting_service="underwriting-api",
+        requested_at=now,
+        idempotency_key=request.idempotency_key,
+    )
+    persisted_request = await store.create_verification_request(verification_request)
+    existing_result = await store.get_verification_result_for_request(
+        case_id, persisted_request.verification_request_id
+    )
+    if existing_result is not None:
+        return existing_result
+
+    execution_request = persisted_request.model_copy(update={"requested_attributes": attributes})
+    result = await DeterministicIndianKYCAdapter().verify(execution_request)
+    result = await store.append_verification_result(result)
+    decoded_entity_type = result.match_details.get("decoded_entity_type")
+    if not isinstance(decoded_entity_type, str):
+        decoded_entity_type = None
+    ubo_required = result.match_details.get("ubo_required") is not False
+    await store.update_case_kyc_metadata(case_id, decoded_entity_type, ubo_required)
+    await store.append_security_audit_event(
+        SecurityAuditEvent(
+            event_id=str(uuid.uuid4()),
+            event_type="LOCAL_KYC_VERIFICATION_COMPLETED",
+            actor_user_id=user.user_id,
+            actor_role=user.role,
+            case_id=case_id,
+            target_id=result.verification_result_id,
+            outcome=result.status.value,
+            mfa_verified=user.mfa_verified,
+            request_id=request_id_ctx.get(),
+            metadata={
+                "provider_id": result.provider_id,
+                "reason_codes": result.match_details.get("reason_codes", []),
+                "decoded_entity_type": decoded_entity_type,
+                "ubo_required": ubo_required,
+            },
+            created_at=result.checked_at,
+        )
+    )
+    logger.info(
+        "local_kyc_verification_completed",
+        extra={
+            "case_id": case_id,
+            "verification_result_id": result.verification_result_id,
+            "status": result.status.value,
+            "pan": pan_mask(snapshot.application.pan),
+        },
+    )
+    return result
 
 
 @app.get("/cases/{case_id}/documents", response_model=list[DocumentExtractionResponse], tags=["cases"])

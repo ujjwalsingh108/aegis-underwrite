@@ -48,7 +48,9 @@ def test_applicant_profile_invalid_enum():
             annual_operating_income=0.0,
             annual_debt_service=0.0
         )
-    assert "Input should be 'INDIVIDUAL', 'LLC', 'CORP' or 'TRUST'" in str(exc_info.value)
+    error = exc_info.value.errors()[0]
+    assert error["type"] == "enum"
+    assert error["input"] == "NON_PROFIT"
 
 def test_multimodal_fraud_metrics_remain_unknown_without_trusted_inputs():
     metrics = MultimodalFraudMetrics()

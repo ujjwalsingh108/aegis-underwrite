@@ -54,7 +54,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             schema,
             "SELECT version_num FROM alembic_version"
         )
-        assert version == "0004_document_security_quarantine"
+        assert version == "0005_kyc_entity_metadata"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -104,7 +104,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             schema_connection,
             schema,
             "SELECT version_num FROM alembic_version"
-        ) == "0004_document_security_quarantine"
+        ) == "0005_kyc_entity_metadata"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -185,7 +185,7 @@ async def test_upgrade_existing_seven_table_schema_preserves_rows():
             schema_connection,
             schema,
             "SELECT version_num FROM alembic_version"
-        ) == "0004_document_security_quarantine"
+        ) == "0005_kyc_entity_metadata"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -257,7 +257,7 @@ async def test_document_security_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0004_document_security_quarantine"
+        ) == "0005_kyc_entity_metadata"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -291,7 +291,102 @@ async def test_document_security_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0004_document_security_quarantine"
+        ) == "0005_kyc_entity_metadata"
+    finally:
+        if previous_schema is None:
+            os.environ.pop("ALEMBIC_SCHEMA", None)
+        else:
+            os.environ["ALEMBIC_SCHEMA"] = previous_schema
+        await schema_connection.close()
+        cleanup = await asyncpg.connect(PG_URL)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+@requires_db
+async def test_kyc_entity_metadata_migration_upgrade_downgrade_and_reupgrade():
+    schema = f"aegis_kyc_metadata_{uuid.uuid4().hex}"
+    connection = await asyncpg.connect(PG_URL)
+    await connection.execute(f'CREATE SCHEMA "{schema}"')
+    await connection.close()
+
+    previous_schema = os.environ.get("ALEMBIC_SCHEMA")
+    os.environ["ALEMBIC_SCHEMA"] = schema
+
+    def run_upgrade(revision: str) -> None:
+        from alembic.config import Config
+
+        from alembic import command
+
+        command.upgrade(Config("alembic.ini"), revision)
+
+    def run_downgrade(revision: str) -> None:
+        from alembic.config import Config
+
+        from alembic import command
+
+        command.downgrade(Config("alembic.ini"), revision)
+
+    schema_connection = await asyncpg.connect(PG_URL, statement_cache_size=0)
+    case_id = f"kyc-case-{uuid.uuid4().hex}"
+    try:
+        await asyncio.to_thread(run_upgrade, "0004_document_security_quarantine")
+        await asyncio.to_thread(run_upgrade, "head")
+        assert await _schema_fetchval(
+            schema_connection, schema, "SELECT version_num FROM alembic_version"
+        ) == "0005_kyc_entity_metadata"
+        await _schema_execute(
+            schema_connection,
+            schema,
+            """
+            INSERT INTO application_cases
+                (case_id, applicant_id, created_by, created_at, updated_at, state)
+            VALUES ($1, 'APP-KYC', 'test-user', now(), now(), 'DRAFT')
+            """,
+            case_id,
+        )
+        assert await _schema_fetchval(
+            schema_connection,
+            schema,
+            "SELECT ubo_required FROM application_cases WHERE case_id = $1",
+            case_id,
+        ) is True
+        trust_constraint = await _schema_fetchval(
+            schema_connection,
+            schema,
+            """
+            SELECT pg_get_constraintdef(c.oid)
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = $1 AND t.relname = 'verification_results'
+              AND c.conname = 'ck_verification_result_source_trust_level'
+            """,
+            schema,
+        )
+        assert "SYSTEM_DETERMINISTIC" in trust_constraint
+
+        await asyncio.to_thread(run_downgrade, "0004_document_security_quarantine")
+        assert await _schema_fetchval(
+            schema_connection,
+            schema,
+            "SELECT COUNT(*) FROM information_schema.columns "
+            "WHERE table_schema = $1 AND table_name = 'application_cases' "
+            "AND column_name IN ('decoded_entity_type', 'ubo_required')",
+            schema,
+        ) == 0
+        await asyncio.to_thread(run_upgrade, "head")
+        assert await _schema_fetchval(
+            schema_connection, schema, "SELECT version_num FROM alembic_version"
+        ) == "0005_kyc_entity_metadata"
+        assert await _schema_fetchval(
+            schema_connection,
+            schema,
+            "SELECT COUNT(*) FROM application_cases WHERE case_id = $1",
+            case_id,
+        ) == 1
     finally:
         if previous_schema is None:
             os.environ.pop("ALEMBIC_SCHEMA", None)
@@ -415,7 +510,7 @@ async def test_identity_maker_checker_constraints_and_append_only_audit():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0004_document_security_quarantine"
+        ) == "0005_kyc_entity_metadata"
     finally:
         if previous_schema is None:
             os.environ.pop("ALEMBIC_SCHEMA", None)

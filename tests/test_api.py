@@ -5,7 +5,8 @@ document upload and error sanitisation.
 
 import hashlib
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,12 +22,18 @@ from src.api.main import app, get_orchestrator, get_store
 from src.api.middleware import underwriting_limiter
 from src.common.config import settings
 from src.common.schemas import (
+    ApplicationCase,
     DocumentFinancialCandidates,
+    DocumentIdentityEvidence,
     DocumentScanStatus,
+    EntityType,
     FinancialFigureCandidate,
     StoredDocumentExtraction,
+    UnderwriteRequest,
     UnderwritingMemo,
 )
+from src.common.verification_schemas import VerificationStatus
+from src.engine.income_policy import IncomePolicyResult
 from src.engine.orchestrator import PipelineOrchestrator
 from src.vision.scanner import UnavailableMalwareScanner
 from tests.conftest import LEDGER_TABLES, PG_URL, requires_db
@@ -436,6 +443,120 @@ def test_scanner_exception_fails_closed_before_vision(client, monkeypatch):
         app.state.store.pool.fetchval,
         "SELECT scan_status FROM document_extractions ORDER BY extracted_at DESC LIMIT 1",
     ) == "SCAN_ERROR"
+
+
+def test_case_kyc_is_owned_idempotent_audited_and_keeps_evaluation_blocked(client, monkeypatch):
+    async def create_confirmed_case():
+        store = app.state.store
+        now = datetime.now(timezone.utc)
+        case_id = f"kyc-case-{uuid.uuid4().hex[:12]}"
+        document_id = str(uuid.uuid4())
+        await store.create_application_case(
+            ApplicationCase(
+                case_id=case_id,
+                applicant_id="APP-KYC",
+                created_by="underwriter-a",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await store.save_document_extraction(
+            StoredDocumentExtraction(
+                document_id=document_id,
+                uploaded_by="underwriter-a",
+                filename="pan.pdf",
+                content_type="application/pdf",
+                object_key=f"verified/{document_id}/pan.pdf",
+                extracted_at=now,
+                expires_at=now + timedelta(days=90),
+                candidates=DocumentFinancialCandidates(
+                    identity=DocumentIdentityEvidence(
+                        applicant_name="Maya Singh",
+                        pan="ABCPS1234X",
+                        date_of_birth="1980-05-01",
+                        pin_code="110001",
+                        address_state="Delhi",
+                    )
+                ),
+                sha256_checksum="a" * 64,
+                byte_size=100,
+                scan_status=DocumentScanStatus.CLEAN,
+            )
+        )
+        await store.link_case_document(case_id, document_id)
+        await store.confirm_application_case(
+            case_id,
+            UnderwriteRequest(
+                applicant_id="APP-KYC",
+                entity_type=EntityType.INDIVIDUAL,
+                pan="ABCPS1234X",
+                applicant_name="Maya Singh",
+                date_of_birth=date(1980, 5, 1),
+                pin_code="110001",
+                address_state="Delhi",
+                requested_loan_amount=100_000,
+                stated_monthly_income=10_000,
+                verified_monthly_income=10_000,
+                total_monthly_debt=1_000,
+                liquid_reserves=50_000,
+            ),
+            confirmed_by="underwriter-a",
+            currency="INR",
+            income_result=IncomePolicyResult(monthly_income=Decimal("10000")),
+            expected_document_ids=[document_id],
+            confirmed_by_role="UNDERWRITER",
+        )
+        return case_id
+
+    case_id = client.portal.call(create_confirmed_case)
+    logged = []
+    monkeypatch.setattr(
+        "src.api.main.logger.info",
+        lambda message, *args, **kwargs: logged.append((message, kwargs)),
+    )
+    payload = {"idempotency_key": "case-kyc-idempotency"}
+    first = client.post(
+        f"/cases/{case_id}/verifications/kyc", json=payload, headers=UNDERWRITER
+    )
+    assert first.status_code == 200
+    assert first.json()["status"] == VerificationStatus.VERIFIED.value
+    assert first.json()["source_trust_level"] == "SYSTEM_DETERMINISTIC"
+
+    replay = client.post(
+        f"/cases/{case_id}/verifications/kyc", json=payload, headers=UNDERWRITER
+    )
+    assert replay.status_code == 200
+    assert replay.json()["verification_result_id"] == first.json()["verification_result_id"]
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT COUNT(*) FROM verification_requests WHERE case_id = $1 AND verification_type = 'KYC'",
+        case_id,
+    ) == 1
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT COUNT(*) FROM verification_results WHERE case_id = $1 AND verification_type = 'KYC'",
+        case_id,
+    ) == 1
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT COUNT(*) FROM security_audit_events "
+        "WHERE case_id = $1 AND event_type = 'LOCAL_KYC_VERIFICATION_COMPLETED'",
+        case_id,
+    ) == 1
+    updated_case = client.portal.call(app.state.store.get_application_case, case_id)
+    assert updated_case.decoded_entity_type == "INDIVIDUAL"
+    assert updated_case.ubo_required is False
+    assert any(item[1]["extra"].get("pan") == "XXXXX1234X" for item in logged)
+    assert "ABCPS1234X" not in repr(logged)
+
+    denied = client.post(
+        f"/cases/{case_id}/verifications/kyc",
+        json={"idempotency_key": "other-user-key"},
+        headers=UNDERWRITER_B,
+    )
+    assert denied.status_code == 403
+    evaluation = client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER)
+    assert evaluation.status_code == 503
 
 
 def test_clean_upload_is_promoted_and_checksum_is_enforced(client, monkeypatch):

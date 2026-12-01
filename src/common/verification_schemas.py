@@ -1,7 +1,7 @@
 """Normalized verification contracts shared by adapters, policy, and persistence."""
 
 from enum import Enum
-from typing import TypeAlias
+from typing import Any, TypeAlias
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -43,6 +43,7 @@ class VerificationReviewStatus(str, Enum):
 class SourceTrustLevel(str, Enum):
     UNTRUSTED = "UNTRUSTED"
     SERVER_NORMALIZED = "SERVER_NORMALIZED"
+    SYSTEM_DETERMINISTIC = "SYSTEM_DETERMINISTIC"
 
 
 PERMITTED_STATUSES: dict[VerificationType, frozenset[VerificationStatus]] = {
@@ -189,6 +190,12 @@ class VerificationRequest(BaseModel):
         return self
 
 
+class KYCVerificationTrigger(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+
+
 class VerificationResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -201,11 +208,11 @@ class VerificationResult(BaseModel):
     status: VerificationStatus
     provider_correlation_id: str | None = Field(default=None, max_length=256)
     evidence_refs: list[str] = Field(default_factory=list, max_length=100)
-    match_details: dict[str, JsonScalar] = Field(default_factory=dict)
+    match_details: dict[str, Any] = Field(default_factory=dict)
     checked_at: AwareDatetime
     expires_at: AwareDatetime
     review_status: VerificationReviewStatus = VerificationReviewStatus.NOT_REQUIRED
-    normalization_metadata: dict[str, JsonScalar] = Field(default_factory=dict)
+    normalization_metadata: dict[str, Any] = Field(default_factory=dict)
     error_code: str | None = Field(default=None, max_length=128)
     source_trust_level: SourceTrustLevel = Field(
         default=SourceTrustLevel.UNTRUSTED,

@@ -83,6 +83,9 @@ class DecisionRepository(Protocol):
     async def delete_expired_document_extraction(self, document_id: str, now: datetime) -> bool: ...
     async def create_application_case(self, case: ApplicationCase) -> None: ...
     async def get_application_case(self, case_id: str) -> ApplicationCase | None: ...
+    async def update_case_kyc_metadata(
+        self, case_id: str, decoded_entity_type: str | None, ubo_required: bool
+    ) -> ApplicationCase: ...
     async def link_case_document(
         self, case_id: str, document_id: str, *, allow_other_uploader: bool = False
     ) -> None: ...
@@ -119,6 +122,9 @@ class DecisionRepository(Protocol):
     async def append_verification_result(
         self, result: VerificationResult
     ) -> VerificationResult: ...
+    async def get_verification_result_for_request(
+        self, case_id: str, request_id: str
+    ) -> VerificationResult | None: ...
     async def list_latest_verification_results(
         self, case_id: str
     ) -> list[VerificationResult]: ...
@@ -402,7 +408,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0004_document_security_quarantine":
+        if version != "0005_kyc_entity_metadata":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -613,14 +619,37 @@ class PostgresDecisionStore:
     async def create_application_case(self, case: ApplicationCase) -> None:
         _validate_new_case(case)
         await self.pool.execute(
-            "INSERT INTO application_cases VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO application_cases "
+            "(case_id, applicant_id, created_by, created_at, updated_at, state, "
+            "active_snapshot_id, final_decision_id, decoded_entity_type, ubo_required) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             case.case_id, case.applicant_id, case.created_by, case.created_at, case.updated_at,
             case.state.value, case.active_snapshot_id, case.final_decision_id,
+            case.decoded_entity_type, case.ubo_required,
         )
 
     async def get_application_case(self, case_id: str) -> ApplicationCase | None:
         row = await self.pool.fetchrow("SELECT * FROM application_cases WHERE case_id = $1", case_id)
         return self._case_from_row(row) if row else None
+
+    async def update_case_kyc_metadata(
+        self, case_id: str, decoded_entity_type: str | None, ubo_required: bool
+    ) -> ApplicationCase:
+        row = await self.pool.fetchrow(
+            """
+            UPDATE application_cases
+            SET decoded_entity_type = $2, ubo_required = $3, updated_at = $4
+            WHERE case_id = $1
+            RETURNING *
+            """,
+            case_id,
+            decoded_entity_type,
+            ubo_required,
+            datetime.now(timezone.utc),
+        )
+        if row is None:
+            raise ApplicationCaseNotFoundError(case_id)
+        return self._case_from_row(row)
 
     async def _lock_case(self, conn: "asyncpg.Connection", case_id: str) -> ApplicationCase:
         row = await conn.fetchrow(
@@ -979,7 +1008,10 @@ class PostgresDecisionStore:
         self, request: VerificationRequest
     ) -> VerificationRequest:
         canonical = json.dumps(
-            request.model_dump(mode="json", exclude={"verification_request_id"}),
+            request.model_dump(
+                mode="json",
+                exclude={"verification_request_id", "requested_at"},
+            ),
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -1209,6 +1241,27 @@ class PostgresDecisionStore:
                 result.error_code,
             )
             return result
+
+    async def get_verification_result_for_request(
+        self, case_id: str, request_id: str
+    ) -> VerificationResult | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT verification_result_id, case_id, verification_request_id,
+                   verification_type, provider_id, adapter_version, status,
+                   provider_correlation_id, evidence_refs::text AS evidence_refs_json,
+                   match_details::text AS match_details_json, checked_at, expires_at,
+                   review_status,
+                   normalization_metadata::text AS normalization_metadata_json,
+                   error_code, source_trust_level
+            FROM verification_results
+            WHERE case_id = $1 AND verification_request_id = $2
+            ORDER BY result_sequence DESC LIMIT 1
+            """,
+            case_id,
+            request_id,
+        )
+        return self._verification_result_from_row(row) if row is not None else None
 
     async def list_latest_verification_results(
         self, case_id: str

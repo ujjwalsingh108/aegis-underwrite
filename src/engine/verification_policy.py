@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
-from src.common.schemas import EntityType
+from src.common.schemas import ApplicationCase, EntityType
 from src.common.verification_schemas import (
     SourceTrustLevel,
     VerificationResult,
@@ -63,6 +63,7 @@ class VerificationPolicyService:
         entity_type: EntityType,
         jurisdiction: str = "IN",
         applicant_profile: ApplicantVerificationProfile = ApplicantVerificationProfile.SALARIED,
+        ubo_required: bool | None = None,
     ) -> tuple[VerificationType, ...]:
         if jurisdiction != "IN":
             raise UnsupportedVerificationJurisdictionError(
@@ -74,12 +75,34 @@ class VerificationPolicyService:
             VerificationType.PEP,
             VerificationType.FRAUD,
         ]
-        if entity_type != EntityType.INDIVIDUAL or applicant_profile in {
-            ApplicantVerificationProfile.SELF_EMPLOYED,
-            ApplicantVerificationProfile.SME,
-        }:
+        require_ubo = ubo_required if ubo_required is not None else (
+            entity_type != EntityType.INDIVIDUAL
+            or applicant_profile in {
+                ApplicantVerificationProfile.SELF_EMPLOYED,
+                ApplicantVerificationProfile.SME,
+            }
+        )
+        if require_ubo:
             checks.append(VerificationType.UBO)
         return tuple(checks)
+
+    def required_checks_for_case(
+        self,
+        *,
+        case: ApplicationCase,
+        entity_type: EntityType,
+        jurisdiction: str = "IN",
+        applicant_profile: ApplicantVerificationProfile = ApplicantVerificationProfile.SALARIED,
+    ) -> tuple[VerificationType, ...]:
+        """Use PAN-decoded UBO metadata when available; otherwise preserve legacy requirements."""
+        return self.required_checks(
+            entity_type=entity_type,
+            jurisdiction=jurisdiction,
+            applicant_profile=applicant_profile,
+            ubo_required=(
+                case.ubo_required if case.decoded_entity_type is not None else None
+            ),
+        )
 
     def assess(
         self,
@@ -112,7 +135,15 @@ class VerificationPolicyService:
             if result is None:
                 missing.append(verification_type)
                 continue
-            if result.source_trust_level != SourceTrustLevel.SERVER_NORMALIZED:
+            trusted = result.source_trust_level == SourceTrustLevel.SERVER_NORMALIZED or (
+                result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
+                and result.verification_type == VerificationType.KYC
+                and result.provider_id == "local-indian-kyc-v1"
+                and result.adapter_version == "1"
+                and result.normalization_metadata.get("classification_source")
+                == "PAN_STRUCTURAL_ONLY"
+            )
+            if not trusted:
                 untrusted.append(verification_type)
             if result.checked_at > checked_at or result.expires_at <= checked_at:
                 stale.append(verification_type)

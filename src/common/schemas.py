@@ -7,7 +7,7 @@ the persisted decision record, and the LoRA training sample.
 """
 
 import math
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from typing import Annotated, Literal
@@ -29,6 +29,14 @@ class EntityType(str, Enum):
     LLC = "LLC"
     CORP = "CORP"
     TRUST = "TRUST"
+    COMPANY = "COMPANY"
+    PARTNERSHIP_OR_LLP = "PARTNERSHIP_OR_LLP"
+    HUF = "HUF"
+    AOP = "AOP"
+    BOI = "BOI"
+    LOCAL_AUTHORITY = "LOCAL_AUTHORITY"
+    ARTIFICIAL_JURIDICAL_PERSON = "ARTIFICIAL_JURIDICAL_PERSON"
+    GOVERNMENT = "GOVERNMENT"
 
 
 class UnderwritingDecision(str, Enum):
@@ -163,6 +171,12 @@ class UnderwriteRequest(BaseModel):
 
     applicant_id: str = Field(..., pattern=ID_PATTERN)
     entity_type: EntityType = EntityType.INDIVIDUAL
+    pan: str | None = Field(default=None, max_length=10)
+    applicant_name: str | None = Field(default=None, max_length=200)
+    date_of_birth: date | None = None
+    pin_code: str | None = Field(default=None, max_length=12)
+    address_state: str | None = Field(default=None, max_length=100)
+    registered_entity_name: str | None = Field(default=None, max_length=200)
     requested_loan_amount: float = Field(..., gt=0.0)
 
     stated_monthly_income: float = Field(..., ge=0.0)
@@ -237,11 +251,23 @@ class SignedFinancialFigureCandidate(FinancialFigureCandidate):
     )
 
 
+class DocumentIdentityEvidence(BaseModel):
+    """Unverified identity fields extracted from a clean document."""
+
+    applicant_name: str | None = Field(default=None, max_length=200)
+    pan: str | None = Field(default=None, max_length=20)
+    date_of_birth: str | None = Field(default=None, max_length=32)
+    pin_code: str | None = Field(default=None, max_length=12)
+    address_state: str | None = Field(default=None, max_length=100)
+    registered_entity_name: str | None = Field(default=None, max_length=200)
+
+
 class DocumentFinancialCandidates(BaseModel):
     """Unverified financial figures extracted from an uploaded document."""
 
     document_type: str | None = Field(default=None, max_length=100)
     document_date: str | None = Field(default=None, max_length=50)
+    identity: DocumentIdentityEvidence = Field(default_factory=DocumentIdentityEvidence)
     monthly_income: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
     monthly_liabilities: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
     liquid_reserves: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
@@ -327,6 +353,8 @@ class ApplicationCase(BaseModel):
     state: ApplicationCaseState = ApplicationCaseState.DRAFT
     active_snapshot_id: str | None = None
     final_decision_id: str | None = None
+    decoded_entity_type: str | None = None
+    ubo_required: bool = True
 
 
 class CreateCaseRequest(BaseModel):

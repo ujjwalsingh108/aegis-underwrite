@@ -28,7 +28,7 @@ _REDACTION_PATTERNS = (
         re.compile(r"(?i)(X-Amz-(?:Signature|Credential|Security-Token)=)[^&\s\"'<>]+"),
         r"\1[REDACTED]",
     ),
-    (re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b", re.IGNORECASE), "[REDACTED_PAN]"),
+    (re.compile(r"\b[A-Z]{5}(\d{4})[A-Z]\b", re.IGNORECASE), r"XXXXX\1X"),
     (re.compile(r"(?<!\d)(?:\d{4}[ -]?){2}\d{4}(?!\d)"), "[REDACTED_AADHAAR]"),
 )
 
