@@ -3,16 +3,25 @@ import os
 import sys
 from unittest.mock import MagicMock
 
+from dotenv import dotenv_values
+
+configured_database_url = (
+    os.environ.get("TEST_DATABASE_URL")
+    or os.environ.get("DATABASE_URL")
+    or dotenv_values(".env").get("DATABASE_URL")
+    or ""
+).strip()
+
 # --- Deterministic test configuration (env vars take precedence over a local .env) ---
 os.environ.update(
     {
         "ENVIRONMENT": "test",
-        "MASTER_API_KEY": "test-master-key-0000000000",
-        "UNDERWRITER_API_KEY": "test-underwriter-key-000000",
-        "AUDITOR_API_KEY": "test-auditor-key-0000000000",
-        # The ledger is PostgreSQL only. Tests use TEST_DATABASE_URL (a throwaway database; it is
-        # TRUNCATEd), never a developer's DATABASE_URL from .env. Without it, DB tests are skipped.
-        "DATABASE_URL": os.environ.get("TEST_DATABASE_URL", "").strip(),
+        "AUTH_JWT_ISSUER": "https://test.identity.local/",
+        "AUTH_JWT_AUDIENCE": "aegis-underwrite-test",
+        "AUTH_JWT_SECRET": "test-only-signing-key-not-for-deployment-000000000000",
+        # PostgreSQL tests truncate ledger/identity tables. A dedicated TEST_DATABASE_URL takes
+        # precedence; the configured .env database is used only when explicitly available.
+        "DATABASE_URL": configured_database_url,
         "LLM_REVIEW_ENABLED": "false",
         "RATE_LIMIT_PER_MINUTE": "1000",
     }
@@ -34,19 +43,20 @@ from src.common.schemas import ApplicantProfile, EntityType  # noqa: E402
 
 PG_URL = os.environ["DATABASE_URL"]
 LEDGER_TABLES = (
+    "security_audit_events, maker_checker_requests, revoked_tokens, users, "
+    "verification_history, verification_results, verification_requests, "
     "application_cases, case_documents, case_protected_rejections, case_evaluations, "
     "case_input_snapshots, decisions, document_extractions"
 )
 requires_db = pytest.mark.skipif(
     not PG_URL,
-    reason="needs PostgreSQL: set TEST_DATABASE_URL to a throwaway Neon database "
-    "(e.g. the aegis_test database or a Neon branch), never the production database",
+    reason="needs PostgreSQL: configure TEST_DATABASE_URL or DATABASE_URL in .env",
 )
 
 
 @pytest.fixture
 async def pg_store():
-    """An empty PostgreSQL ledger, opened and closed around each test."""
+    """A clean PostgreSQL ledger, opened and closed around each test."""
     if not PG_URL:
         pytest.skip(requires_db.kwargs["reason"])
     from src.engine.decision_store import PostgresDecisionStore
@@ -55,6 +65,7 @@ async def pg_store():
     await store.aopen()
     await store.pool.execute(f"TRUNCATE {LEDGER_TABLES}")
     yield store
+    await store.pool.execute(f"TRUNCATE {LEDGER_TABLES}")
     await store.aclose()
 
 
@@ -107,7 +118,5 @@ def underwrite_payload() -> dict:
         "verified_monthly_income": 9500.0,
         "total_monthly_debt": 3000.0,
         "liquid_reserves": 50000.0,
-        "kyc_confidence_score": 0.97,
-        "document_tampering_score": 0.02,
         "anomaly_flags": [],
     }

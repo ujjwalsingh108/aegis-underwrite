@@ -103,6 +103,11 @@ def test_decoding_schema_requires_evidence_before_value():
 
     schema = decoding_schema()
     assert set(FIGURE_FIELDS) <= set(schema["required"])
+    assert "identity" in schema["required"]
+    assert set(schema["properties"]["identity"]["required"]) == {
+        "applicant_name", "pan", "date_of_birth", "pin_code",
+        "address_state", "registered_entity_name",
+    }
     figure = schema["properties"]["monthly_income"]
     assert list(figure["properties"])[:2] == ["evidence", "value"]
     assert figure["properties"]["evidence"] == {"type": "string", "maxLength": 200}

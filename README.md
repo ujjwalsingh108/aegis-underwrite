@@ -68,14 +68,14 @@ To install the current folder containing __pyproject.toml__, pass __.__ (the dot
 
 - `Type Safety & Early Failure:` Using Pydantic for configuration guarantees that if an environment variable is malformed (e.g., passing `"abc"` for a numeric ratio threshold), the application will crash during startup with a descriptive error instead of failing hours into a long GPU workload.
 
-- `Separation of Secrets:` Sensitive credentials (like API keys) reside in a local `.env` file (ignored by Git), while the config file defines how the application securely ingests them.
+- `Separation of Secrets:` Database, OIDC, storage, and model credentials belong in the local `.env` file (ignored by Git); human routes do not use shared API keys.
 
 ## Running the API
 
 ```bash
 python -m venv .venv && .venv\Scripts\Activate.ps1      # or: source .venv/bin/activate
 pip install -e ".[dev]"                                  # gateway + tests (no GPU stack)
-copy .env.example .env                                   # then set the three API keys
+copy .env.example .env                                   # then configure local JWT and database settings
 ```
 
 | Task | Command |
@@ -90,20 +90,31 @@ copy .env.example .env                                   # then set the three AP
 | Generate teacher dataset | `pip install -e ".[data]"; python -m src.training.dataset_generator` |
 | Legacy console (read-only placeholder) | `pip install -e ".[ui]"; $env:AEGIS_API_URL="..."; python -m src.ui.dashboard` |
 
-All configuration lives in `src/common/config.py` and is documented in `.env.example`. In
-`staging`/`production` the app refuses to start with placeholder, short, or duplicate API keys.
+All configuration lives in `src/common/config.py` and is documented in `.env.example`.
+Human workflow routes require an individual signed Bearer JWT. Staging/production require an
+HTTPS OIDC issuer and JWKS endpoint; a local HS256 secret is accepted only in development/test.
 
 ### Decision database (PostgreSQL on Neon)
 
 PostgreSQL is the only ledger backend; there is no local fallback. The API gateway refuses to
-start without `DATABASE_URL`. Tables and indexes are created on first start-up under an advisory
-lock, so no migration step is needed.
+start without `DATABASE_URL` and verifies that the database is at the current Alembic revision.
+It does not create or alter schema during startup. Apply migrations as a separate deployment step
+before rolling out application containers:
+
+```powershell
+python -m alembic upgrade head
+```
+
+Migration `0001` adopts the existing seven-table ledger without dropping tables or data.
+Migration `0002` creates verification persistence; migration `0003` adds individual identities,
+revoked-token IDs, maker-checker requests, and append-only security audit events. Do not run
+downgrades against production without an approved recovery plan.
 
 | Where | How |
 |---|---|
 | Modal | `modal secret create aegis-database DATABASE_URL='postgresql://USER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require'`, then redeploy. |
 | Local API | Put the same kind of Neon URL in `.env` (ideally a separate Neon database or branch for development). |
-| Tests | `TEST_DATABASE_URL='postgresql://...neon.tech/aegis_test?sslmode=require' pytest`. Tests **empty every ledger table**, so never point this at the production database. Without it, the 51 database tests are skipped. |
+| Tests | Set `TEST_DATABASE_URL` to a disposable PostgreSQL database, or use the configured `.env` `DATABASE_URL` only when explicitly authorized. Fixtures truncate ledger, identity, and audit tables; tests without a DSN skip PostgreSQL coverage. |
 
 Each gateway container opens up to `DB_POOL_MAX_SIZE` (default 5) connections. Use Neon's pooled
 (`-pooler`) host on Modal; the store disables prepared-statement caching so it works behind it.
@@ -145,9 +156,9 @@ be linked; their previous expiry metadata is not migrated.
 ### Case workflow and controls
 
 **Blocked:** Independent KYC, sanctions/PEP, fraud and UBO verification is not integrated.
-Evaluation and finalization of otherwise eligible cases return HTTP 503 for all roles, including
-existing evaluations and income overrides. Caller-provided scores and flags are not independently verified. `/ready`
-reports database connectivity, not overall workflow readiness. See
+Authorized reviewers with valid MFA reach the unconditional verification gate and receive HTTP
+503 for otherwise eligible evaluation/finalization requests. Caller-provided scores and flags
+are not independently verified. `/ready` reports database connectivity, not overall workflow readiness. See
 [frontend integration](FRONTEND_INTEGRATION_PROMPT.md) for the current client contract.
 
 1. `POST /cases` with `{"applicant_id":"APP-111"}`. Upload documents individually with
@@ -161,27 +172,29 @@ reports database connectivity, not overall workflow readiness. See
    automatic verification of the figures; the reviewer must check them against the originals.
    The submitted `verified_monthly_income` is replaced by the income-policy result; amounts are
    interpreted as INR, and no currency conversion is performed.
-3. Missing or conflicting income evidence blocks confirmation. Only an ADMIN can provide
-   `income_override: {"monthly_income": 9500, "reason": "written explanation"}` for blocked
-   evidence, including when no documents exist. The amount must be positive and the reason
-   nonblank. An override is not accepted for an otherwise passing evidence set.
+3. Missing or conflicting income evidence blocks confirmation. An income override must first be
+   submitted as a maker-checker request with a written reason, then approved by a distinct
+   MFA-authenticated SENIOR_UNDERWRITER, CHECKER, or ADMIN. Confirmation references the
+   approved request with `approved_override_request_id`; direct caller-supplied overrides are
+   rejected. Even an ADMIN cannot self-approve, and overrides cannot bypass protected fraud,
+   sanctions, or PEP outcomes.
 4. Once independent verification is implemented, `POST /cases/{id}/evaluate` is intended to run the deterministic engine followed by the optional LLM
    advisory on the same confirmed inputs. The recommendation is saved against the snapshot, not
    yet in the final decision ledger. Evidence overrides and policy warnings requiring review
    route to `MANUAL_REVIEW`; a deterministic sanctions/PEP or fraud rejection takes precedence.
-5. Once verification is implemented, `POST /cases/{id}/finalize` with `{}` is intended to accept a non-review recommendation. A recommendation
-   of `MANUAL_REVIEW` must first be resolved by an ADMIN: submit
-   `{"decision":"CONDITIONAL_APPROVAL","approved_loan_amount":100000,"reason":"written explanation"}`
-   or `{"decision":"REJECT_CREDIT","reason":"written explanation"}`. The ADMIN may similarly
-   override another non-fraud recommendation. Conditional amounts must be positive and no
-   greater than the requested loan. Clean approval is not an allowed override; sanctions/PEP and
-   fraud rejections cannot be overridden. Reasons, actors, evidence sources, and the final
-   review are recorded in the decision's `audit_trail`.
+5. Finalization remains blocked. Conditional policy exceptions have a durable maker-checker
+   request type, but no request can enable evaluation/finalization. The maker-checker API only
+   records pending/approved/rejected requests; it cannot change the underwriting decision.
+   Clean APPROVE is not an allowed exception, and protected fraud, sanctions, or PEP outcomes
+   cannot be overridden.
 
-The current API keys identify shared roles, not individual human reviewers. KYC, sanctions,
-tampering scores, and the correspondence between confirmed figures and document contents still
-are caller assertions, not independently verified; vision output is not proof. The Gradio
-dashboard cannot yet perform this case workflow, and its old direct-decision button is disabled.
+Bearer JWTs identify individual users; roles and MFA enrollment are resolved from the PostgreSQL
+`users` directory, and ownership checks are per person. `X-API-Key` is not accepted on human
+routes. User provisioning and role/MFA-access changes use MFA-protected `/admin/users` routes;
+the first ADMIN must be provisioned through a controlled out-of-band database operation. KYC,
+sanctions, tampering scores, and the correspondence between confirmed figures and document
+contents still are caller assertions, not independently verified; vision output is not proof.
+The Gradio dashboard cannot yet perform this case workflow, and its old direct-decision button is disabled.
 The fraud/sanctions lock is per case; independent cases require authoritative screening and
 identity matching to prevent an applicant from being resubmitted with altered data.
 The case LLM prompt labels amounts INR, unlike the adapter's existing dollar-labelled training
@@ -194,33 +207,49 @@ integration remain to be verified in the target environment.
 |---|---|---|---|
 | GET | `/health` | public | Liveness |
 | GET | `/ready` | public | Readiness (decision ledger reachable) |
-| GET | `/auth/me` | all | Caller identity / role |
-| POST | `/cases` | ADMIN, UNDERWRITER | Create a draft case |
+| GET | `/auth/me` | all authenticated roles | Individual identity / database role |
+| GET | `/admin/users` | MFA-authenticated ADMIN | List identity records |
+| POST | `/admin/users` | MFA-authenticated ADMIN | Provision an identity |
+| PATCH | `/admin/users/{user_id}` | MFA-authenticated ADMIN | Update role, active, or MFA-enrollment state |
+| POST | `/cases` | ADMIN, UNDERWRITER, SENIOR_UNDERWRITER | Create a draft case owned by the individual |
 | GET | `/cases/{id}` | case owner, ADMIN, AUDITOR | Read case state |
 | POST | `/cases/{id}/documents` | case owner, ADMIN | Upload, extract and link one document |
 | POST | `/cases/{id}/documents/link` | case owner, ADMIN | Link a previously extracted document |
 | GET | `/cases/{id}/documents` | case owner, ADMIN, AUDITOR | List unverified candidates |
 | GET | `/cases/{id}/documents/{document_id}/content` | case owner, ADMIN, AUDITOR | Download original for review |
 | DELETE | `/cases/{id}/documents/{document_id}` | case owner, ADMIN | Unlink evidence from a draft |
-| POST | `/cases/{id}/confirm` | case owner, ADMIN | Confirm application and income evidence |
+| POST | `/cases/{id}/confirm` | MFA-authenticated case owner, ADMIN | Confirm application and income evidence; approved override reference only |
+| POST | `/cases/{id}/maker-checker-requests` | MFA-authenticated case owner, ADMIN | Submit income or conditional policy exception for independent review |
+| GET | `/maker-checker-requests` | SENIOR_UNDERWRITER, CHECKER, ADMIN | List pending requests |
+| GET | `/maker-checker-requests/{request_id}` | maker, reviewer, ADMIN, AUDITOR | Read a request |
+| POST | `/maker-checker-requests/{request_id}/decision` | MFA-authenticated SENIOR_UNDERWRITER, CHECKER, ADMIN | Approve/reject with written reason; no self-approval |
 | GET | `/cases/{id}/snapshot` | case owner, ADMIN, AUDITOR | Read the active confirmed snapshot |
-| POST | `/cases/{id}/evaluate` | case owner, ADMIN | Evaluate confirmed inputs and obtain a recommendation |
+| POST | `/cases/{id}/evaluate` | case owner, ADMIN | Evaluate confirmed inputs (currently blocked with HTTP 503) |
 | GET | `/cases/{id}/evaluation` | case owner, ADMIN, AUDITOR | Read current evaluation |
-| POST | `/cases/{id}/reopen` | case owner, ADMIN | Reopen a confirmed or evaluated case |
-| POST | `/cases/{id}/finalize` | case owner, ADMIN | Finalize a reviewed recommendation |
-| POST | `/documents/extract` | ADMIN, UNDERWRITER | Upload PDF/PNG/JPEG and receive unverified candidates; no decision is made |
+| POST | `/cases/{id}/reopen` | MFA-authenticated case owner, ADMIN | Reopen a confirmed or evaluated case |
+| POST | `/cases/{id}/finalize` | MFA-authenticated case owner, ADMIN | Finalize a reviewed recommendation (still blocked with HTTP 503) |
+| POST | `/documents/extract` | ADMIN, UNDERWRITER, SENIOR_UNDERWRITER | Upload PDF/PNG/JPEG and receive unverified candidates; no decision is made |
 | GET | `/documents/{document_id}` | uploader, ADMIN, AUDITOR | Read extraction candidates and evidence |
 | POST | `/underwrite`, `/underwrite/pdf`, `/underwrite/document`, `/underwrite/document/confirm` | ADMIN, UNDERWRITER | Disabled (HTTP 410); use the case workflow |
-| GET | `/decisions` | all | Paginated decision ledger (`limit`, `offset`, `application_id`, `decision`) |
-| GET | `/decisions/{decision_id}` | all | One decision record |
-| GET | `/decisions/{decision_id}/document` | all | Download the retained private source document |
+| GET | `/decisions` | ADMIN, AUDITOR, own records for underwriters | Paginated decision ledger (`limit`, `offset`, `application_id`, `decision`) |
+| GET | `/decisions/{decision_id}` | ADMIN, AUDITOR, decision owner | One decision record |
+| GET | `/decisions/{decision_id}/document` | ADMIN, AUDITOR, decision owner | Download the retained private source document |
 
-Authenticate with the `X-API-Key` header. OpenAPI docs at `/docs` (disabled by default in production).
+Send `Authorization: Bearer <OIDC JWT>` on authenticated routes. The token must contain a
+valid signature, issuer, audience, expiry, issue/not-before times, subject, JTI, email, and
+display name. Sensitive operations additionally require a recent strong MFA claim. Rate limits
+are keyed by the resolved individual `user_id`. OpenAPI docs are at `/docs` (disabled by default
+in production).
 
 ### How a decision is made
 
-1. **Verification metrics** (`src/engine/verification.py`): variance and anomaly flags from stated vs verified figures and the supplied KYC/fraud scores.
+1. **Financial metrics** (`src/engine/verification.py`): income variance and financial anomaly flags from reviewer-confirmed figures. KYC, sanctions/PEP, fraud, and UBO outcomes are not accepted from callers.
 2. **Rules engine, the decision of record** (`src/engine/pipeline.py`): ratios on conservative figures (verified income, higher of stated/detected debt, lower of stated/verified reserves), then an ordered waterfall `R1`–`R7`. Every response carries `decision_rule` and `decision_reasons`.
 3. **LLM advisory** (`src/serving/vllm_engine.py`, optional): the LoRA-tuned model reviews the same canonical prompt it was trained on (`src/common/prompts.py`).
 4. **Guardrail** (`src/engine/guardrails.py`): the LLM can only escalate APPROVE/CONDITIONAL to MANUAL_REVIEW. It can never approve, relax, or reject. If the LLM fails, the deterministic decision stands and the failure is recorded.
 5. **Ledger + audit log** (`src/engine/decision_store.py`): every decision is persisted and emitted as a structured `underwriting_decision` JSON log line.
+
+Independent verification providers are not configured. The verification models, adapter
+interfaces, persistence, and fail-closed policy are foundation only; evaluation and finalization
+remain blocked with HTTP 503 until real provider integrations and operational validation are
+complete.

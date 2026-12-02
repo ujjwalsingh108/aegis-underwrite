@@ -7,7 +7,7 @@ the persisted decision record, and the LoRA training sample.
 """
 
 import math
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from typing import Annotated, Literal
@@ -29,6 +29,14 @@ class EntityType(str, Enum):
     LLC = "LLC"
     CORP = "CORP"
     TRUST = "TRUST"
+    COMPANY = "COMPANY"
+    PARTNERSHIP_OR_LLP = "PARTNERSHIP_OR_LLP"
+    HUF = "HUF"
+    AOP = "AOP"
+    BOI = "BOI"
+    LOCAL_AUTHORITY = "LOCAL_AUTHORITY"
+    ARTIFICIAL_JURIDICAL_PERSON = "ARTIFICIAL_JURIDICAL_PERSON"
+    GOVERNMENT = "GOVERNMENT"
 
 
 class UnderwritingDecision(str, Enum):
@@ -50,13 +58,12 @@ DECISION_SEVERITY: dict[UnderwritingDecision, int] = {
 
 
 class MultimodalFraudMetrics(BaseModel):
-    """Aggregated fraud confidence scores from Vision and Audio agents."""
-    kyc_confidence_score: float = Field(..., ge=0.0, le=1.0, description="1.0 is a perfect match.")
-    document_tampering_score: float = Field(
-        ..., ge=0.0, le=1.0, description="Probability of PDF/image metadata manipulation."
-    )
+    """Optional normalized fraud signals; absent values remain unknown, not clear."""
+
+    kyc_confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    document_tampering_score: float | None = Field(default=None, ge=0.0, le=1.0)
     synthetic_voice_probability: float | None = Field(
-        default=None, ge=0.0, le=1.0, description="Deepfake audio probability if voice was used."
+        default=None, ge=0.0, le=1.0,
     )
 
 
@@ -84,8 +91,8 @@ class ExtractedFinancialMetrics(BaseModel):
     verified_liquid_reserves: float = Field(..., ge=0.0)
     verified_collateral_value: float | None = Field(default=None, ge=0.0)
 
-    pep_or_sanctions_hit: bool = False
-    ubo_verified: bool = True
+    pep_or_sanctions_hit: bool | None = None
+    ubo_verified: bool | None = None
     fraud_metrics: MultimodalFraudMetrics
 
     income_variance_pct: float = Field(..., description="Variance between stated and verified income.")
@@ -114,7 +121,7 @@ class UnderwritingMemo(BaseModel):
     calculated_dscr: float | None = Field(default=None, ge=0.0)
     calculated_ltv: float | None = Field(default=None, ge=0.0)
     liquidity_runway_months: float = Field(..., ge=0.0)
-    overall_fraud_probability: float = Field(default=0.0, ge=0.0, le=1.0)
+    overall_fraud_probability: float | None = Field(default=None, ge=0.0, le=1.0)
 
     approved_loan_amount: float = Field(default=0.0, ge=0.0)
     breached_policies: list[str] = Field(default_factory=list)
@@ -134,7 +141,8 @@ class UnderwritingMemo(BaseModel):
 
         # 2. High fraud probability cannot be auto-approved
         if (
-            self.overall_fraud_probability > settings.max_fraud_probability
+            self.overall_fraud_probability is not None
+            and self.overall_fraud_probability > settings.max_fraud_probability
             and self.decision == UnderwritingDecision.APPROVE
         ):
             raise ValueError(
@@ -157,14 +165,18 @@ class UnderwritingMemo(BaseModel):
 
 
 class UnderwriteRequest(BaseModel):
-    """Incoming application from a frontend or loan origination system.
+    """Reviewer-confirmed financial inputs; verification outcomes are server-owned."""
 
-    Stated figures come from the applicant; verified figures and KYC/fraud scores come from
-    the verification layer (document parsing, KYC vendor). Both are required: the engine will
-    not invent verification results.
-    """
+    model_config = ConfigDict(extra="forbid")
+
     applicant_id: str = Field(..., pattern=ID_PATTERN)
     entity_type: EntityType = EntityType.INDIVIDUAL
+    pan: str | None = Field(default=None, max_length=10)
+    applicant_name: str | None = Field(default=None, max_length=200)
+    date_of_birth: date | None = None
+    pin_code: str | None = Field(default=None, max_length=12)
+    address_state: str | None = Field(default=None, max_length=100)
+    registered_entity_name: str | None = Field(default=None, max_length=200)
     requested_loan_amount: float = Field(..., gt=0.0)
 
     stated_monthly_income: float = Field(..., ge=0.0)
@@ -182,12 +194,6 @@ class UnderwriteRequest(BaseModel):
 
     annual_operating_income: float | None = None
     annual_debt_service: float | None = Field(default=None, ge=0.0)
-
-    kyc_confidence_score: float = Field(..., ge=0.0, le=1.0)
-    document_tampering_score: float = Field(..., ge=0.0, le=1.0)
-    synthetic_voice_probability: float | None = Field(default=None, ge=0.0, le=1.0)
-    pep_or_sanctions_hit: bool = False
-    ubo_verified: bool = True
 
     anomaly_flags: list[Annotated[str, StringConstraints(max_length=200)]] = Field(
         default_factory=list, max_length=25
@@ -245,11 +251,23 @@ class SignedFinancialFigureCandidate(FinancialFigureCandidate):
     )
 
 
+class DocumentIdentityEvidence(BaseModel):
+    """Unverified identity fields extracted from a clean document."""
+
+    applicant_name: str | None = Field(default=None, max_length=200)
+    pan: str | None = Field(default=None, max_length=20)
+    date_of_birth: str | None = Field(default=None, max_length=32)
+    pin_code: str | None = Field(default=None, max_length=12)
+    address_state: str | None = Field(default=None, max_length=100)
+    registered_entity_name: str | None = Field(default=None, max_length=200)
+
+
 class DocumentFinancialCandidates(BaseModel):
     """Unverified financial figures extracted from an uploaded document."""
 
     document_type: str | None = Field(default=None, max_length=100)
     document_date: str | None = Field(default=None, max_length=50)
+    identity: DocumentIdentityEvidence = Field(default_factory=DocumentIdentityEvidence)
     monthly_income: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
     monthly_liabilities: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
     liquid_reserves: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
@@ -265,6 +283,13 @@ class DocumentExtractionStatus(str, Enum):
     CONFIRMED = "CONFIRMED"
 
 
+class DocumentScanStatus(str, Enum):
+    PENDING = "PENDING"
+    CLEAN = "CLEAN"
+    INFECTED = "INFECTED"
+    SCAN_ERROR = "SCAN_ERROR"
+
+
 class StoredDocumentExtraction(BaseModel):
     """Private storage metadata for a pending or confirmed document extraction."""
 
@@ -278,6 +303,13 @@ class StoredDocumentExtraction(BaseModel):
     candidates: DocumentFinancialCandidates
     status: DocumentExtractionStatus = DocumentExtractionStatus.PENDING_CONFIRMATION
     decision_id: str | None = None
+    sha256_checksum: str | None = None
+    byte_size: int | None = Field(default=None, ge=0)
+    scan_status: DocumentScanStatus = DocumentScanStatus.PENDING
+    scanner_version: str | None = None
+    scan_threat_name: str | None = None
+    scanned_at: AwareDatetime | None = None
+    quarantine_object_key: str | None = None
 
 
 class DocumentExtractionResponse(BaseModel):
@@ -321,9 +353,13 @@ class ApplicationCase(BaseModel):
     state: ApplicationCaseState = ApplicationCaseState.DRAFT
     active_snapshot_id: str | None = None
     final_decision_id: str | None = None
+    decoded_entity_type: str | None = None
+    ubo_required: bool = True
 
 
 class CreateCaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     applicant_id: str = Field(..., pattern=ID_PATTERN)
 
 
@@ -339,10 +375,12 @@ class IncomeOverride(BaseModel):
 
 
 class ConfirmCaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     currency: Literal["INR"]
     application: UnderwriteRequest
     income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None
-    income_override: IncomeOverride | None = None
+    approved_override_request_id: str | None = Field(default=None, min_length=1, max_length=64)
 
     @model_validator(mode="after")
     def require_finite_application_values(self) -> "ConfirmCaseRequest":
@@ -375,7 +413,7 @@ class ConfirmedInputSnapshot(BaseModel):
     application: UnderwriteRequest
     document_ids: list[str]
     confirmed_by: str = Field(..., min_length=1, max_length=128)
-    confirmed_by_role: Literal["ADMIN", "UNDERWRITER"] | None = None
+    confirmed_by_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"] | None = None
     confirmed_at: AwareDatetime
     expires_at: AwareDatetime
     income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None

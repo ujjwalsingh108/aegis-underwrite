@@ -15,6 +15,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from src.common.config import AppSettings
+from src.common.identity_schemas import MakerCheckerAction, MakerCheckerStatus, UserRole
 from src.common.schemas import (
     ApplicationCase,
     ApplicationCaseState,
@@ -22,7 +23,9 @@ from src.common.schemas import (
     DecisionRecord,
     DocumentExtractionStatus,
     DocumentFinancialCandidates,
+    DocumentScanStatus,
     FinancialFigureCandidate,
+    IncomeOverride,
     LLMAdvisory,
     LLMAdvisoryStatus,
     StoredDocumentExtraction,
@@ -37,6 +40,8 @@ from src.engine.decision_store import (
     DocumentExtractionForbiddenError,
     DocumentExtractionNotConfirmableError,
     DocumentExtractionNotFoundError,
+    MakerCheckerSeparationError,
+    MakerCheckerStateError,
     PostgresDecisionStore,
     create_decision_store,
 )
@@ -133,6 +138,11 @@ def _document_record(*, expires_at: datetime | None = None) -> StoredDocumentExt
                 evidence="Monthly income: $9,500",
             )
         ),
+        sha256_checksum="0" * 64,
+        byte_size=1,
+        scan_status=DocumentScanStatus.CLEAN,
+        scanner_version="test-scanner-1",
+        scanned_at=now,
     )
 
 
@@ -456,10 +466,202 @@ async def test_concurrent_cases_cannot_link_the_same_document(store):
     assert sum(isinstance(result, ApplicationCaseEvidenceError) for result in results) == 1
 
 
+async def test_maker_checker_persistence_is_atomic_and_separation_of_duties(store):
+    now = datetime.now(timezone.utc)
+    identities = [
+        ("maker-user", "maker-sub", "maker@example.test", "Maker", "UNDERWRITER"),
+        ("checker-one", "checker-one-sub", "checker-one@example.test", "Checker One", "CHECKER"),
+        ("checker-two", "checker-two-sub", "checker-two@example.test", "Checker Two", "ADMIN"),
+    ]
+    await store.pool.executemany(
+        """
+        INSERT INTO users (user_id, external_subject, email, display_name, role, mfa_enabled)
+        VALUES ($1, $2, $3, $4, $5, TRUE)
+        """,
+        identities,
+    )
+    assert (await store.get_identity_by_external_subject("maker-sub")).role == UserRole.UNDERWRITER
+    case = _case()
+    await store.create_application_case(case)
+    request = await store.create_maker_checker_request(
+        case.case_id,
+        MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE,
+        {"monthly_income": "10000"},
+        "maker-user",
+        UserRole.UNDERWRITER,
+        "Reasoned income review",
+        now,
+        now + timedelta(days=7),
+        True,
+    )
+    assert request.status == MakerCheckerStatus.PENDING
+
+    with pytest.raises(MakerCheckerSeparationError):
+        await store.decide_maker_checker_request(
+            request.request_id,
+            "maker-user",
+            UserRole.ADMIN,
+            MakerCheckerStatus.APPROVED,
+            "self approval attempt",
+            now + timedelta(minutes=1),
+            True,
+        )
+
+    results = await asyncio.gather(
+        store.decide_maker_checker_request(
+            request.request_id,
+            "checker-one",
+            UserRole.CHECKER,
+            MakerCheckerStatus.APPROVED,
+            "First independent review",
+            now + timedelta(minutes=2),
+            True,
+        ),
+        store.decide_maker_checker_request(
+            request.request_id,
+            "checker-two",
+            UserRole.ADMIN,
+            MakerCheckerStatus.REJECTED,
+            "Concurrent second review",
+            now + timedelta(minutes=2),
+            True,
+        ),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(result, MakerCheckerStateError) for result in results) == 1
+    persisted = await store.get_maker_checker_request(request.request_id)
+    assert persisted.status in {MakerCheckerStatus.APPROVED, MakerCheckerStatus.REJECTED}
+    assert persisted.maker_user_id != persisted.checker_user_id
+    assert await store.pool.fetchval(
+        "SELECT COUNT(*) FROM security_audit_events WHERE target_id = $1", request.request_id
+    ) == 2
+
+    jti = f"jti-{uuid.uuid4()}"
+    assert not await store.is_token_revoked(jti)
+    await store.revoke_token(jti, "maker-user", now + timedelta(hours=1))
+    assert await store.is_token_revoked(jti)
+
+
+async def test_income_override_requires_checker_approval_at_storage_boundary(
+    store, underwrite_payload
+):
+    now = datetime.now(timezone.utc)
+    await store.pool.executemany(
+        """
+        INSERT INTO users (user_id, external_subject, email, display_name, role, mfa_enabled)
+        VALUES ($1, $2, $3, $4, $5, TRUE)
+        """,
+        [
+            ("income-maker", "income-maker-sub", "income-maker@example.test", "Maker", "UNDERWRITER"),
+            ("income-checker", "income-checker-sub", "income-checker@example.test", "Checker", "CHECKER"),
+        ],
+    )
+    case = _case()
+    await store.create_application_case(case)
+    request = await store.create_maker_checker_request(
+        case.case_id,
+        MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE,
+        {"monthly_income": "9500"},
+        "income-maker",
+        UserRole.UNDERWRITER,
+        "Approved alternative income evidence",
+        now,
+        now + timedelta(days=7),
+        True,
+    )
+    override = IncomeOverride(
+        monthly_income="9500", reason="Approved alternative income evidence"
+    )
+    with pytest.raises(ApplicationCaseStateError, match="maker-checker"):
+        await store.confirm_application_case(
+            case.case_id,
+            UnderwriteRequest(**underwrite_payload),
+            "income-maker",
+            "INR",
+            income_override=override,
+            expected_document_ids=[],
+        )
+
+    await store.decide_maker_checker_request(
+        request.request_id,
+        "income-checker",
+        UserRole.CHECKER,
+        MakerCheckerStatus.APPROVED,
+        "Independent verification completed",
+        now + timedelta(minutes=1),
+        True,
+    )
+    snapshot = await store.confirm_application_case(
+        case.case_id,
+        UnderwriteRequest(**underwrite_payload),
+        "income-maker",
+        "INR",
+        income_override=override,
+        expected_document_ids=[],
+        approved_override_request_id=request.request_id,
+    )
+    assert snapshot.income_override == override
+
+
+async def test_protected_rejection_cannot_be_approved_through_policy_exception(store):
+    now = datetime.now(timezone.utc)
+    await store.pool.executemany(
+        """
+        INSERT INTO users (user_id, external_subject, email, display_name, role, mfa_enabled)
+        VALUES ($1, $2, $3, $4, $5, TRUE)
+        """,
+        [
+            ("protected-maker", "protected-maker-sub", "protected-maker@example.test", "Maker", "UNDERWRITER"),
+            ("protected-checker", "protected-checker-sub", "protected-checker@example.test", "Checker", "CHECKER"),
+        ],
+    )
+    case = _case()
+    await store.create_application_case(case)
+    request = await store.create_maker_checker_request(
+        case.case_id,
+        MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE,
+        {"requested_outcome": "CONDITIONAL_APPROVAL", "policy_codes": ["DSCR"]},
+        "protected-maker",
+        UserRole.UNDERWRITER,
+        "Request conditional policy exception",
+        now,
+        now + timedelta(days=7),
+        True,
+    )
+    await store.pool.execute(
+        "INSERT INTO case_protected_rejections (case_id) VALUES ($1)", case.case_id
+    )
+    with pytest.raises(ApplicationCaseStateError, match="cannot be overridden"):
+        await store.create_maker_checker_request(
+            case.case_id,
+            MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE,
+            {"requested_outcome": "CONDITIONAL_APPROVAL", "policy_codes": ["DTI"]},
+            "protected-maker",
+            UserRole.UNDERWRITER,
+            "Request another exception",
+            now,
+            now + timedelta(days=7),
+            True,
+        )
+    with pytest.raises(MakerCheckerStateError, match="cannot be overridden"):
+        await store.decide_maker_checker_request(
+            request.request_id,
+            "protected-checker",
+            UserRole.CHECKER,
+            MakerCheckerStatus.APPROVED,
+            "Approve exception",
+            now + timedelta(minutes=1),
+            True,
+        )
+
+
 @requires_db
-async def test_concurrent_cold_starts_create_schema_once():
-    """Several Modal containers starting together must not race on CREATE TABLE."""
-    stores = [PostgresDecisionStore(PG_URL, min_size=0, max_size=1) for _ in range(5)]
+async def test_concurrent_cold_starts_verify_migrated_schema():
+    """Concurrent application startups verify the pre-applied migration revision."""
+    stores = [
+        PostgresDecisionStore(PG_URL, min_size=0, max_size=1)
+        for _ in range(5)
+    ]
     await asyncio.gather(*(s.aopen() for s in stores))
     assert all([await s.aping() for s in stores])
     await asyncio.gather(*(s.aclose() for s in stores))

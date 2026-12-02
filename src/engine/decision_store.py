@@ -1,20 +1,29 @@
 """
 Decision ledger: persists every underwriting decision for retrieval and audit.
 
-PostgreSQL (Neon) is the only backend. ``PostgresDecisionStore`` is
-safe for many concurrent Modal containers: each holds a small asyncpg pool, and schema creation is
-serialised with a Postgres advisory lock so simultaneous cold starts cannot race.
+PostgreSQL (Neon) is the only backend. ``PostgresDecisionStore`` verifies the Alembic schema
+revision on startup; schema changes are applied separately before application deployment.
 
 ``DecisionRepository`` is the interface the API and engine depend on, so they never touch asyncpg
 directly. ``create_decision_store()`` builds the store from ``DATABASE_URL``.
 """
 
+import hashlib
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from src.common.config import AppSettings, settings
+from src.common.identity_schemas import (
+    IdentityRecord,
+    MakerCheckerAction,
+    MakerCheckerRequest,
+    MakerCheckerStatus,
+    SecurityAuditEvent,
+    UserRole,
+)
 from src.common.schemas import (
     CASE_RETENTION_DAYS,
     ApplicationCase,
@@ -25,10 +34,18 @@ from src.common.schemas import (
     DecisionPage,
     DecisionRecord,
     DocumentExtractionStatus,
+    DocumentScanStatus,
     IncomeOverride,
     StoredDocumentExtraction,
     UnderwriteRequest,
     UnderwritingDecision,
+)
+from src.common.verification_schemas import (
+    VerificationHistoryEntry,
+    VerificationRequest,
+    VerificationResult,
+    VerificationStatus,
+    is_valid_status_transition,
 )
 from src.engine.income_policy import (
     BusinessIncomeEvidence,
@@ -49,6 +66,7 @@ class DecisionRepository(Protocol):
     async def aclose(self) -> None: ...
     async def save(self, record: DecisionRecord) -> None: ...
     async def save_document_extraction(self, record: StoredDocumentExtraction) -> None: ...
+    async def update_document_extraction(self, record: StoredDocumentExtraction) -> None: ...
     async def delete_document_extraction(self, document_id: str) -> bool: ...
     async def get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None: ...
     async def save_confirmed_document_decision(
@@ -65,6 +83,9 @@ class DecisionRepository(Protocol):
     async def delete_expired_document_extraction(self, document_id: str, now: datetime) -> bool: ...
     async def create_application_case(self, case: ApplicationCase) -> None: ...
     async def get_application_case(self, case_id: str) -> ApplicationCase | None: ...
+    async def update_case_kyc_metadata(
+        self, case_id: str, decoded_entity_type: str | None, ubo_required: bool
+    ) -> ApplicationCase: ...
     async def link_case_document(
         self, case_id: str, document_id: str, *, allow_other_uploader: bool = False
     ) -> None: ...
@@ -75,25 +96,79 @@ class DecisionRepository(Protocol):
         *, income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None,
         income_result: IncomePolicyResult | None = None, income_override: IncomeOverride | None = None,
         expected_document_ids: list[str] | None = None,
-        confirmed_by_role: Literal["ADMIN", "UNDERWRITER"] | None = None,
+        confirmed_by_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"] | None = None,
+        approved_override_request_id: str | None = None,
     ) -> ConfirmedInputSnapshot: ...
     async def get_case_snapshot(self, case_id: str) -> ConfirmedInputSnapshot | None: ...
     async def list_case_snapshots(self, case_id: str) -> list[ConfirmedInputSnapshot]: ...
     async def mark_case_evaluated(self, case_id: str) -> None: ...
     async def save_case_evaluation(self, case_id: str, evaluation: CaseEvaluation) -> None: ...
     async def get_case_evaluation(self, case_id: str) -> CaseEvaluation | None: ...
-    async def reopen_application_case(self, case_id: str) -> None: ...
+    async def reopen_application_case(
+        self, case_id: str, *, actor_user_id: str | None = None,
+        actor_role: UserRole | None = None, mfa_verified: bool = False,
+    ) -> None: ...
     async def finalize_application_case(
         self, case_id: str, decision: DecisionRecord, *, expected_evaluation_id: str | None = None
     ) -> None: ...
     async def delete_expired_case_snapshots(self, now: datetime) -> int: ...
-    async def get(self, decision_id: str) -> DecisionRecord | None: ...
+    async def create_verification_request(
+        self, request: VerificationRequest
+    ) -> VerificationRequest: ...
+    async def get_verification_request(
+        self, case_id: str, request_id: str
+    ) -> VerificationRequest | None: ...
+    async def list_verification_requests(self, case_id: str) -> list[VerificationRequest]: ...
+    async def append_verification_result(
+        self, result: VerificationResult
+    ) -> VerificationResult: ...
+    async def get_verification_result_for_request(
+        self, case_id: str, request_id: str
+    ) -> VerificationResult | None: ...
+    async def list_latest_verification_results(
+        self, case_id: str
+    ) -> list[VerificationResult]: ...
+    async def list_verification_history(
+        self, case_id: str
+    ) -> list[VerificationHistoryEntry]: ...
+    async def get_identity_by_external_subject(self, subject: str) -> IdentityRecord | None: ...
+    async def create_user_identity(
+        self, external_subject: str, email: str, display_name: str, role: UserRole,
+        actor_user_id: str, actor_role: UserRole, reason: str,
+    ) -> IdentityRecord: ...
+    async def list_user_identities(self, limit: int = 100) -> list[IdentityRecord]: ...
+    async def update_user_identity(
+        self, user_id: str, role: UserRole | None, is_active: bool | None,
+        mfa_enabled: bool | None, actor_user_id: str, actor_role: UserRole,
+        changed_at: datetime, reason: str,
+    ) -> IdentityRecord: ...
+    async def is_token_revoked(self, jti: str) -> bool: ...
+    async def case_has_protected_rejection(self, case_id: str) -> bool: ...
+    async def revoke_token(self, jti: str, user_id: str, expires_at: datetime) -> None: ...
+    async def create_maker_checker_request(
+        self, case_id: str, action_type: MakerCheckerAction, payload: dict[str, Any],
+        maker_user_id: str, maker_role: UserRole, maker_reason: str,
+        created_at: datetime, expires_at: datetime, mfa_verified: bool,
+    ) -> MakerCheckerRequest: ...
+    async def get_maker_checker_request(self, request_id: str) -> MakerCheckerRequest | None: ...
+    async def list_maker_checker_requests(self, case_id: str) -> list[MakerCheckerRequest]: ...
+    async def list_pending_maker_checker_requests(self, limit: int = 100) -> list[MakerCheckerRequest]: ...
+    async def decide_maker_checker_request(
+        self, request_id: str, checker_user_id: str, checker_role: UserRole,
+        decision: MakerCheckerStatus, checker_reason: str, decided_at: datetime,
+        mfa_verified: bool,
+    ) -> MakerCheckerRequest: ...
+    async def append_security_audit_event(self, event: SecurityAuditEvent) -> None: ...
+    async def get(
+        self, decision_id: str, *, visible_to_user_id: str | None = None
+    ) -> DecisionRecord | None: ...
     async def list(
         self,
         limit: int = 50,
         offset: int = 0,
         application_id: str | None = None,
         decision: UnderwritingDecision | None = None,
+        visible_to_user_id: str | None = None,
     ) -> DecisionPage: ...
     async def aping(self) -> bool: ...
 
@@ -110,6 +185,10 @@ class DocumentExtractionNotConfirmableError(Exception):
     """The document is expired or has already been confirmed."""
 
 
+class DocumentNotCleanError(Exception):
+    """The document has not passed the malware scan gate."""
+
+
 class ApplicationCaseNotFoundError(Exception):
     """The application case does not exist."""
 
@@ -120,6 +199,42 @@ class ApplicationCaseStateError(Exception):
 
 class ApplicationCaseEvidenceError(Exception):
     """The case does not have eligible, unexpired evidence or a current snapshot."""
+
+
+class VerificationRequestNotFoundError(Exception):
+    """The verification request does not exist in the requested case."""
+
+
+class VerificationIdempotencyConflictError(Exception):
+    """An idempotency key was reused with different request content."""
+
+
+class InvalidVerificationTransitionError(Exception):
+    """A normalized verification result attempted an invalid status transition."""
+
+
+class MakerCheckerNotFoundError(Exception):
+    """The maker-checker request does not exist."""
+
+
+class MakerCheckerStateError(Exception):
+    """The request is no longer pending or has expired."""
+
+
+class MakerCheckerSeparationError(Exception):
+    """The maker cannot review their own request."""
+
+
+class IdentityConflictError(Exception):
+    """An identity subject or email is already provisioned."""
+
+
+class IdentityNotFoundError(Exception):
+    """The requested identity does not exist."""
+
+
+class IdentityLastAdminError(Exception):
+    """The last active administrator cannot be disabled or demoted."""
 
 
 def _validate_new_case(case: ApplicationCase) -> None:
@@ -165,6 +280,8 @@ def _validate_case_document(
         or document.expires_at > document.extracted_at + timedelta(days=CASE_RETENTION_DAYS)
     ):
         raise ApplicationCaseEvidenceError("Document is expired, used, or exceeds 90-day retention.")
+    if document.scan_status != DocumentScanStatus.CLEAN:
+        raise DocumentNotCleanError(document.document_id)
 
 
 def create_decision_store(cfg: AppSettings | None = None) -> DecisionRepository:
@@ -187,91 +304,16 @@ def create_decision_store(cfg: AppSettings | None = None) -> DecisionRepository:
 # PostgreSQL
 # --------------------------------------------------------------------------------------
 
-_PG_SCHEMA = (
-    """
-    CREATE TABLE IF NOT EXISTS decisions (
-        decision_id    TEXT PRIMARY KEY,
-        application_id TEXT        NOT NULL,
-        decision       TEXT        NOT NULL,
-        decided_at     TIMESTAMPTZ NOT NULL,
-        decided_by     TEXT        NOT NULL,
-        request_id     TEXT,
-        record         JSONB       NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS ix_decisions_decided_at ON decisions (decided_at DESC, decision_id DESC)",
-    "CREATE INDEX IF NOT EXISTS ix_decisions_application ON decisions (application_id, decided_at DESC)",
-    "CREATE INDEX IF NOT EXISTS ix_decisions_decision ON decisions (decision, decided_at DESC)",
-    """
-    CREATE TABLE IF NOT EXISTS document_extractions (
-        document_id  TEXT PRIMARY KEY,
-        uploaded_by  TEXT        NOT NULL,
-        filename     TEXT        NOT NULL,
-        content_type TEXT        NOT NULL,
-        object_key   TEXT        NOT NULL,
-        extracted_at TIMESTAMPTZ NOT NULL,
-        expires_at   TIMESTAMPTZ NOT NULL,
-        candidates   JSONB       NOT NULL,
-        status       TEXT        NOT NULL
-            CHECK (status IN ('PENDING_CONFIRMATION', 'CONFIRMED')),
-        decision_id  TEXT
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS ix_document_extractions_expiry "
-    "ON document_extractions (expires_at)",
-    """
-    CREATE TABLE IF NOT EXISTS application_cases (
-        case_id TEXT PRIMARY KEY,
-        applicant_id TEXT NOT NULL,
-        created_by TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL,
-        state TEXT NOT NULL CHECK (state IN
-            ('DRAFT', 'EVIDENCE_UPLOADED', 'CONFIRMED', 'EVALUATED', 'FINALIZED')),
-        active_snapshot_id TEXT,
-        final_decision_id TEXT UNIQUE REFERENCES decisions(decision_id)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS case_documents (
-        case_id TEXT NOT NULL REFERENCES application_cases(case_id) ON DELETE CASCADE,
-        document_id TEXT NOT NULL UNIQUE REFERENCES document_extractions(document_id) ON DELETE CASCADE,
-        linked_at TIMESTAMPTZ NOT NULL,
-        PRIMARY KEY (case_id, document_id)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS case_input_snapshots (
-        snapshot_id TEXT PRIMARY KEY,
-        case_id TEXT NOT NULL REFERENCES application_cases(case_id) ON DELETE CASCADE,
-        confirmed_at TIMESTAMPTZ NOT NULL,
-        expires_at TIMESTAMPTZ NOT NULL,
-        snapshot JSONB NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS ix_case_input_snapshots_expiry ON case_input_snapshots (expires_at)",
-    """
-    CREATE TABLE IF NOT EXISTS case_evaluations (
-        snapshot_id TEXT PRIMARY KEY REFERENCES case_input_snapshots(snapshot_id) ON DELETE CASCADE,
-        evaluation_id TEXT NOT NULL UNIQUE,
-        evaluation JSONB NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS case_protected_rejections (
-        case_id TEXT PRIMARY KEY REFERENCES application_cases(case_id) ON DELETE CASCADE
-    )
-    """,
-)
-# Arbitrary constant: serialises CREATE TABLE/INDEX when several containers start at once.
-_SCHEMA_LOCK_ID = 7_301_204_117
-
-
 class PostgresDecisionStore:
     backend = "postgres"
 
     def __init__(
-        self, dsn: str, *, min_size: int = 1, max_size: int = 5, command_timeout: float = 10.0
+        self,
+        dsn: str,
+        *,
+        min_size: int = 1,
+        max_size: int = 5,
+        command_timeout: float = 10.0,
     ):
         self._dsn = dsn
         self._min_size = min_size
@@ -284,6 +326,61 @@ class PostgresDecisionStore:
         if self._pool is None:
             raise RuntimeError("PostgresDecisionStore is not open; call aopen() first.")
         return self._pool
+
+    @staticmethod
+    def _verification_request_from_row(row: Any) -> VerificationRequest:
+        return VerificationRequest(
+            verification_request_id=row["verification_request_id"],
+            case_id=row["case_id"],
+            applicant_id=row["applicant_id"],
+            entity_ref=row["entity_ref"],
+            verification_type=row["verification_type"],
+            jurisdiction=row["jurisdiction"],
+            requested_attributes=json.loads(row["requested_attributes_json"]),
+            requesting_service=row["requesting_service"],
+            requested_at=row["requested_at"],
+            idempotency_key=row["idempotency_key"],
+            provider_routing_metadata=json.loads(row["provider_routing_metadata_json"]),
+            consent_reference=row["consent_reference"],
+        )
+
+    @staticmethod
+    def _verification_result_from_row(row: Any) -> VerificationResult:
+        return VerificationResult(
+            verification_result_id=row["verification_result_id"],
+            case_id=row["case_id"],
+            verification_request_id=row["verification_request_id"],
+            verification_type=row["verification_type"],
+            provider_id=row["provider_id"],
+            adapter_version=row["adapter_version"],
+            status=row["status"],
+            provider_correlation_id=row["provider_correlation_id"],
+            evidence_refs=json.loads(row["evidence_refs_json"]),
+            match_details=json.loads(row["match_details_json"]),
+            checked_at=row["checked_at"],
+            expires_at=row["expires_at"],
+            review_status=row["review_status"],
+            normalization_metadata=json.loads(row["normalization_metadata_json"]),
+            error_code=row["error_code"],
+            source_trust_level=row["source_trust_level"],
+        )
+
+    @staticmethod
+    def _maker_checker_from_row(row: Any) -> MakerCheckerRequest:
+        return MakerCheckerRequest(
+            request_id=row["request_id"],
+            case_id=row["case_id"],
+            action_type=row["action_type"],
+            payload=json.loads(row["payload_json_text"]),
+            status=row["status"],
+            maker_user_id=row["maker_user_id"],
+            maker_reason=row["maker_reason"],
+            checker_user_id=row["checker_user_id"],
+            checker_reason=row["checker_reason"],
+            created_at=row["created_at"],
+            decided_at=row["decided_at"],
+            expires_at=row["expires_at"],
+        )
 
     async def aopen(self) -> None:
         if self._pool is not None:
@@ -299,10 +396,24 @@ class PostgresDecisionStore:
             # RDS Proxy), where server-side prepared statements do not survive between queries.
             statement_cache_size=0,
         )
-        async with self._pool.acquire() as conn, conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock($1)", _SCHEMA_LOCK_ID)
-            for statement in _PG_SCHEMA:
-                await conn.execute(statement)
+        try:
+            version = await self._pool.fetchval(
+                "SELECT version_num FROM alembic_version"
+            )
+        except asyncpg.UndefinedTableError as exc:
+            await self.aclose()
+            raise RuntimeError(
+                "PostgreSQL schema is not migrated; run `alembic upgrade head` before startup."
+            ) from exc
+        except Exception:
+            await self.aclose()
+            raise
+        if version != "0005_kyc_entity_metadata":
+            await self.aclose()
+            raise RuntimeError(
+                "PostgreSQL schema revision is not current; run `alembic upgrade head` "
+                "before startup."
+            )
 
     async def aclose(self) -> None:
         if self._pool is not None:
@@ -335,6 +446,13 @@ class PostgresDecisionStore:
             candidates=json.loads(row["candidates_json"]),
             status=row["status"],
             decision_id=row["decision_id"],
+            sha256_checksum=row["sha256_checksum"],
+            byte_size=row["byte_size"],
+            scan_status=row["scan_status"],
+            scanner_version=row["scanner_version"],
+            scan_threat_name=row["scan_threat_name"],
+            scanned_at=row["scanned_at"],
+            quarantine_object_key=row["quarantine_object_key"],
         )
 
     async def save_document_extraction(self, record: StoredDocumentExtraction) -> None:
@@ -342,8 +460,9 @@ class PostgresDecisionStore:
         await self.pool.execute(
             "INSERT INTO document_extractions "
             "(document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
-            "expires_at, candidates, status, decision_id) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)",
+            "expires_at, candidates, status, decision_id, sha256_checksum, byte_size, scan_status, "
+            "scanner_version, scan_threat_name, scanned_at, quarantine_object_key) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
             record.document_id,
             record.uploaded_by,
             record.filename,
@@ -354,7 +473,41 @@ class PostgresDecisionStore:
             record.candidates.model_dump_json(),
             record.status.value,
             record.decision_id,
+            record.sha256_checksum,
+            record.byte_size,
+            record.scan_status.value,
+            record.scanner_version,
+            record.scan_threat_name,
+            record.scanned_at,
+            record.quarantine_object_key,
         )
+
+    async def update_document_extraction(self, record: StoredDocumentExtraction) -> None:
+        result = await self.pool.execute(
+            "UPDATE document_extractions SET filename = $2, content_type = $3, object_key = $4, "
+            "extracted_at = $5, expires_at = $6, candidates = $7::jsonb, status = $8, "
+            "decision_id = $9, sha256_checksum = $10, byte_size = $11, scan_status = $12, "
+            "scanner_version = $13, scan_threat_name = $14, scanned_at = $15, "
+            "quarantine_object_key = $16 WHERE document_id = $1",
+            record.document_id,
+            record.filename,
+            record.content_type,
+            record.object_key,
+            record.extracted_at,
+            record.expires_at,
+            record.candidates.model_dump_json(),
+            record.status.value,
+            record.decision_id,
+            record.sha256_checksum,
+            record.byte_size,
+            record.scan_status.value,
+            record.scanner_version,
+            record.scan_threat_name,
+            record.scanned_at,
+            record.quarantine_object_key,
+        )
+        if not result.endswith(" 1"):
+            raise DocumentExtractionNotFoundError(record.document_id)
 
     async def delete_document_extraction(self, document_id: str) -> bool:
         result = await self.pool.execute(
@@ -365,7 +518,8 @@ class PostgresDecisionStore:
     async def get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None:
         row = await self.pool.fetchrow(
             "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
-            "expires_at, candidates::text AS candidates_json, status, decision_id "
+            "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
+            "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
             "FROM document_extractions WHERE document_id = $1",
             document_id,
         )
@@ -383,7 +537,7 @@ class PostgresDecisionStore:
             raise ValueError("Decision source document does not match the confirmed extraction.")
         async with self.pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
-                "SELECT uploaded_by, expires_at, status FROM document_extractions "
+                "SELECT uploaded_by, expires_at, status, scan_status FROM document_extractions "
                 "WHERE document_id = $1 FOR UPDATE",
                 document_id,
             )
@@ -396,6 +550,8 @@ class PostgresDecisionStore:
                 or row["expires_at"] <= datetime.now(timezone.utc)
             ):
                 raise DocumentExtractionNotConfirmableError(document_id)
+            if row["scan_status"] != DocumentScanStatus.CLEAN.value:
+                raise DocumentNotCleanError(document_id)
             if await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM case_documents WHERE document_id = $1)", document_id
             ):
@@ -425,7 +581,8 @@ class PostgresDecisionStore:
     ) -> list[StoredDocumentExtraction]:
         rows = await self.pool.fetch(
             "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
-            "expires_at, candidates::text AS candidates_json, status, decision_id "
+            "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
+            "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
             "FROM document_extractions WHERE expires_at <= $1",
             now,
         )
@@ -462,14 +619,37 @@ class PostgresDecisionStore:
     async def create_application_case(self, case: ApplicationCase) -> None:
         _validate_new_case(case)
         await self.pool.execute(
-            "INSERT INTO application_cases VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO application_cases "
+            "(case_id, applicant_id, created_by, created_at, updated_at, state, "
+            "active_snapshot_id, final_decision_id, decoded_entity_type, ubo_required) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             case.case_id, case.applicant_id, case.created_by, case.created_at, case.updated_at,
             case.state.value, case.active_snapshot_id, case.final_decision_id,
+            case.decoded_entity_type, case.ubo_required,
         )
 
     async def get_application_case(self, case_id: str) -> ApplicationCase | None:
         row = await self.pool.fetchrow("SELECT * FROM application_cases WHERE case_id = $1", case_id)
         return self._case_from_row(row) if row else None
+
+    async def update_case_kyc_metadata(
+        self, case_id: str, decoded_entity_type: str | None, ubo_required: bool
+    ) -> ApplicationCase:
+        row = await self.pool.fetchrow(
+            """
+            UPDATE application_cases
+            SET decoded_entity_type = $2, ubo_required = $3, updated_at = $4
+            WHERE case_id = $1
+            RETURNING *
+            """,
+            case_id,
+            decoded_entity_type,
+            ubo_required,
+            datetime.now(timezone.utc),
+        )
+        if row is None:
+            raise ApplicationCaseNotFoundError(case_id)
+        return self._case_from_row(row)
 
     async def _lock_case(self, conn: "asyncpg.Connection", case_id: str) -> ApplicationCase:
         row = await conn.fetchrow(
@@ -483,12 +663,17 @@ class PostgresDecisionStore:
         self, conn: "asyncpg.Connection", case_id: str, now: datetime, *, allow_empty: bool = False
     ) -> list[str]:
         rows = await conn.fetch(
-            "SELECT d.document_id, d.expires_at, d.status FROM case_documents c "
+            "SELECT d.document_id, d.expires_at, d.status, d.scan_status FROM case_documents c "
             "JOIN document_extractions d ON d.document_id = c.document_id "
             "WHERE c.case_id = $1 ORDER BY d.document_id FOR UPDATE OF d",
             case_id,
         )
         now = max(now, datetime.now(timezone.utc))
+        if any(row["scan_status"] != DocumentScanStatus.CLEAN.value for row in rows):
+            raise DocumentNotCleanError(next(
+                row["document_id"] for row in rows
+                if row["scan_status"] != DocumentScanStatus.CLEAN.value
+            ))
         if (not rows and not allow_empty) or any(
             row["expires_at"] <= now
             or row["status"] != DocumentExtractionStatus.PENDING_CONFIRMATION.value
@@ -523,7 +708,8 @@ class PostgresDecisionStore:
             case = await self._lock_case(conn, case_id)
             row = await conn.fetchrow(
                 "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
-                "expires_at, candidates::text AS candidates_json, status, decision_id "
+                "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
+                "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
                 "FROM document_extractions WHERE document_id = $1 FOR UPDATE",
                 document_id,
             )
@@ -571,7 +757,8 @@ class PostgresDecisionStore:
         rows = await self.pool.fetch(
             "SELECT d.document_id, d.uploaded_by, d.filename, d.content_type, d.object_key, "
             "d.extracted_at, d.expires_at, d.candidates::text AS candidates_json, d.status, "
-            "d.decision_id, c.linked_at FROM case_documents c "
+            "d.decision_id, d.sha256_checksum, d.byte_size, d.scan_status, d.scanner_version, "
+            "d.scan_threat_name, d.scanned_at, d.quarantine_object_key, c.linked_at FROM case_documents c "
             "JOIN document_extractions d ON d.document_id = c.document_id "
             "WHERE c.case_id = $1 AND d.expires_at > $2 ORDER BY d.document_id",
             case_id, datetime.now(timezone.utc),
@@ -586,10 +773,53 @@ class PostgresDecisionStore:
         *, income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None,
         income_result: IncomePolicyResult | None = None, income_override: IncomeOverride | None = None,
         expected_document_ids: list[str] | None = None,
-        confirmed_by_role: Literal["ADMIN", "UNDERWRITER"] | None = None,
+        confirmed_by_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"] | None = None,
+        approved_override_request_id: str | None = None,
     ) -> ConfirmedInputSnapshot:
         async with self.pool.acquire() as conn, conn.transaction():
             case = await self._lock_case(conn, case_id)
+            if income_override is not None:
+                if approved_override_request_id is None:
+                    raise ApplicationCaseStateError(
+                        "Income overrides require an approved maker-checker request."
+                    )
+                approval_row = await conn.fetchrow(
+                    """
+                    SELECT action_type, status, maker_user_id, checker_user_id, maker_reason,
+                           payload_json::text AS payload_json_text, expires_at
+                    FROM maker_checker_requests
+                    WHERE request_id = $1 AND case_id = $2
+                    FOR UPDATE
+                    """,
+                    approved_override_request_id,
+                    case_id,
+                )
+                if approval_row is None:
+                    raise ApplicationCaseStateError("Approved income override request was not found.")
+                try:
+                    approval_payload = json.loads(approval_row["payload_json_text"])
+                    approved_income = Decimal(str(approval_payload.get("monthly_income")))
+                except (InvalidOperation, ValueError, AttributeError):
+                    raise ApplicationCaseStateError(
+                        "Income override approval amount is invalid."
+                    ) from None
+                if (
+                    approval_row["action_type"] != MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE.value
+                    or approval_row["status"] != MakerCheckerStatus.APPROVED.value
+                    or approval_row["maker_user_id"] != confirmed_by
+                    or approval_row["checker_user_id"] is None
+                    or approval_row["checker_user_id"] == approval_row["maker_user_id"]
+                    or approval_row["expires_at"] <= datetime.now(timezone.utc)
+                    or approved_income != income_override.monthly_income
+                    or approval_row["maker_reason"] != income_override.reason
+                ):
+                    raise ApplicationCaseStateError(
+                        "Income override approval, amount, maker, or expiry is invalid."
+                    )
+            elif approved_override_request_id is not None:
+                raise ApplicationCaseStateError(
+                    "An approved override reference requires an income override."
+                )
             if case.state != ApplicationCaseState.EVIDENCE_UPLOADED and not (
                 case.state == ApplicationCaseState.DRAFT and income_override is not None
             ):
@@ -684,7 +914,14 @@ class PostgresDecisionStore:
         )
         return CaseEvaluation.model_validate_json(raw) if raw else None
 
-    async def reopen_application_case(self, case_id: str) -> None:
+    async def reopen_application_case(
+        self,
+        case_id: str,
+        *,
+        actor_user_id: str | None = None,
+        actor_role: UserRole | None = None,
+        mfa_verified: bool = False,
+    ) -> None:
         async with self.pool.acquire() as conn, conn.transaction():
             case = await self._lock_case(conn, case_id)
             if case.state not in {ApplicationCaseState.CONFIRMED, ApplicationCaseState.EVALUATED}:
@@ -703,6 +940,23 @@ class PostgresDecisionStore:
                 (ApplicationCaseState.EVIDENCE_UPLOADED if has_docs else ApplicationCaseState.DRAFT).value,
                 datetime.now(timezone.utc),
             )
+            if actor_user_id is not None:
+                if actor_role is None:
+                    raise ValueError("An audited reopen requires the actor's role.")
+                await self._insert_audit_event(
+                    conn,
+                    SecurityAuditEvent(
+                        event_id=str(uuid.uuid4()),
+                        event_type="CASE_REOPENED",
+                        actor_user_id=actor_user_id,
+                        actor_role=actor_role,
+                        case_id=case_id,
+                        target_id=case_id,
+                        outcome="SUCCEEDED",
+                        mfa_verified=mfa_verified,
+                        created_at=datetime.now(timezone.utc),
+                    ),
+                )
 
     async def finalize_application_case(
         self, case_id: str, decision: DecisionRecord, *, expected_evaluation_id: str | None = None
@@ -750,10 +1004,726 @@ class PostgresDecisionStore:
             result = await conn.execute("DELETE FROM case_input_snapshots WHERE expires_at <= $1", now)
             return int(result.split()[-1])
 
-    async def get(self, decision_id: str) -> DecisionRecord | None:
-        raw = await self.pool.fetchval(
-            "SELECT record::text FROM decisions WHERE decision_id = $1", decision_id
+    async def create_verification_request(
+        self, request: VerificationRequest
+    ) -> VerificationRequest:
+        canonical = json.dumps(
+            request.model_dump(
+                mode="json",
+                exclude={"verification_request_id", "requested_at"},
+            ),
+            sort_keys=True,
+            separators=(",", ":"),
         )
+        fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        async with self.pool.acquire() as conn, conn.transaction():
+            case_applicant_id = await conn.fetchval(
+                "SELECT applicant_id FROM application_cases WHERE case_id = $1",
+                request.case_id,
+            )
+            if case_applicant_id is None:
+                raise ApplicationCaseNotFoundError(request.case_id)
+            if (request.applicant_id or request.entity_ref) != case_applicant_id:
+                raise ValueError("Verification subject reference does not match the case applicant.")
+            row = await conn.fetchrow(
+                """
+                INSERT INTO verification_requests (
+                    verification_request_id, case_id, applicant_id, entity_ref,
+                    verification_type, jurisdiction, requested_attributes,
+                    requesting_service, requested_at, idempotency_key, request_fingerprint,
+                    provider_routing_metadata, consent_reference
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12::jsonb, $13
+                )
+                ON CONFLICT (case_id, verification_type, idempotency_key) DO NOTHING
+                RETURNING verification_request_id
+                """,
+                request.verification_request_id,
+                request.case_id,
+                request.applicant_id,
+                request.entity_ref,
+                request.verification_type.value,
+                request.jurisdiction,
+                json.dumps(request.requested_attributes),
+                request.requesting_service,
+                request.requested_at,
+                request.idempotency_key,
+                fingerprint,
+                json.dumps(request.provider_routing_metadata),
+                request.consent_reference,
+            )
+            if row is None:
+                existing = await conn.fetchrow(
+                    """
+                    SELECT *, requested_attributes::text AS requested_attributes_json,
+                           provider_routing_metadata::text AS provider_routing_metadata_json
+                    FROM verification_requests
+                    WHERE case_id = $1 AND verification_type = $2 AND idempotency_key = $3
+                    """,
+                    request.case_id,
+                    request.verification_type.value,
+                    request.idempotency_key,
+                )
+                if existing is None:
+                    raise RuntimeError("Idempotent verification request could not be retrieved.")
+                if existing["request_fingerprint"] != fingerprint:
+                    raise VerificationIdempotencyConflictError(
+                        "Idempotency key was reused with different verification request content."
+                    )
+                return self._verification_request_from_row(existing)
+
+            await conn.execute(
+                """
+                INSERT INTO verification_history (
+                    history_id, case_id, verification_request_id, verification_result_id,
+                    verification_type, from_status, to_status, changed_at, changed_by, error_code
+                ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, NULL)
+                """,
+                str(uuid.uuid4()),
+                request.case_id,
+                request.verification_request_id,
+                request.verification_type.value,
+                VerificationStatus.NOT_STARTED.value,
+                VerificationStatus.PENDING.value,
+                datetime.now(timezone.utc),
+                request.requesting_service,
+            )
+            stored = await conn.fetchrow(
+                """
+                SELECT *, requested_attributes::text AS requested_attributes_json,
+                       provider_routing_metadata::text AS provider_routing_metadata_json
+                FROM verification_requests WHERE verification_request_id = $1
+                """,
+                request.verification_request_id,
+            )
+            if stored is None:
+                raise RuntimeError("Created verification request could not be retrieved.")
+            return self._verification_request_from_row(stored)
+
+    async def get_verification_request(
+        self, case_id: str, request_id: str
+    ) -> VerificationRequest | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT *, requested_attributes::text AS requested_attributes_json,
+                   provider_routing_metadata::text AS provider_routing_metadata_json
+            FROM verification_requests
+            WHERE case_id = $1 AND verification_request_id = $2
+            """,
+            case_id,
+            request_id,
+        )
+        return self._verification_request_from_row(row) if row is not None else None
+
+    async def list_verification_requests(self, case_id: str) -> list[VerificationRequest]:
+        if await self.get_application_case(case_id) is None:
+            raise ApplicationCaseNotFoundError(case_id)
+        rows = await self.pool.fetch(
+            """
+            SELECT *, requested_attributes::text AS requested_attributes_json,
+                   provider_routing_metadata::text AS provider_routing_metadata_json
+            FROM verification_requests WHERE case_id = $1
+            ORDER BY requested_at, verification_request_id
+            """,
+            case_id,
+        )
+        return [self._verification_request_from_row(row) for row in rows]
+
+    async def append_verification_result(
+        self, result: VerificationResult
+    ) -> VerificationResult:
+        async with self.pool.acquire() as conn, conn.transaction():
+            request = await conn.fetchrow(
+                """
+                SELECT verification_type FROM verification_requests
+                WHERE case_id = $1 AND verification_request_id = $2
+                FOR UPDATE
+                """,
+                result.case_id,
+                result.verification_request_id,
+            )
+            if request is None:
+                raise VerificationRequestNotFoundError(result.verification_request_id)
+            if request["verification_type"] != result.verification_type.value:
+                raise ValueError("Verification result type does not match its request.")
+
+            existing = await conn.fetchrow(
+                """
+                SELECT verification_result_id, case_id, verification_request_id,
+                       verification_type, provider_id, adapter_version, status,
+                       provider_correlation_id, evidence_refs::text AS evidence_refs_json,
+                       match_details::text AS match_details_json, checked_at, expires_at,
+                       review_status,
+                       normalization_metadata::text AS normalization_metadata_json,
+                       error_code, source_trust_level
+                FROM verification_results
+                WHERE case_id = $1 AND verification_result_id = $2
+                """,
+                result.case_id,
+                result.verification_result_id,
+            )
+            if existing is not None:
+                stored_result = self._verification_result_from_row(existing)
+                if stored_result != result:
+                    raise VerificationIdempotencyConflictError(
+                        "Verification result ID was reused with different content."
+                    )
+                return stored_result
+
+            previous = await conn.fetchrow(
+                """
+                SELECT status FROM verification_results
+                WHERE case_id = $1 AND verification_request_id = $2
+                ORDER BY result_sequence DESC LIMIT 1
+                """,
+                result.case_id,
+                result.verification_request_id,
+            )
+            previous_status = (
+                VerificationStatus(previous["status"])
+                if previous is not None
+                else VerificationStatus.PENDING
+            )
+            if not is_valid_status_transition(
+                result.verification_type, previous_status, result.status
+            ):
+                raise InvalidVerificationTransitionError(
+                    f"Invalid {result.verification_type.value} verification transition "
+                    f"{previous_status.value} -> {result.status.value}."
+                )
+
+            await conn.execute(
+                """
+                INSERT INTO verification_results (
+                    verification_result_id, case_id, verification_request_id,
+                    verification_type, provider_id, adapter_version, status,
+                    provider_correlation_id, evidence_refs, match_details, checked_at,
+                    expires_at, review_status, normalization_metadata, error_code,
+                    source_trust_level
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11,
+                    $12, $13, $14::jsonb, $15, $16
+                )
+                """,
+                result.verification_result_id,
+                result.case_id,
+                result.verification_request_id,
+                result.verification_type.value,
+                result.provider_id,
+                result.adapter_version,
+                result.status.value,
+                result.provider_correlation_id,
+                json.dumps(result.evidence_refs),
+                json.dumps(result.match_details),
+                result.checked_at,
+                result.expires_at,
+                result.review_status.value,
+                json.dumps(result.normalization_metadata),
+                result.error_code,
+                result.source_trust_level.value,
+            )
+            await conn.execute(
+                """
+                INSERT INTO verification_history (
+                    history_id, case_id, verification_request_id, verification_result_id,
+                    verification_type, from_status, to_status, changed_at, changed_by, error_code
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                """,
+                str(uuid.uuid4()),
+                result.case_id,
+                result.verification_request_id,
+                result.verification_result_id,
+                result.verification_type.value,
+                previous_status.value,
+                result.status.value,
+                datetime.now(timezone.utc),
+                "verification-adapter",
+                result.error_code,
+            )
+            return result
+
+    async def get_verification_result_for_request(
+        self, case_id: str, request_id: str
+    ) -> VerificationResult | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT verification_result_id, case_id, verification_request_id,
+                   verification_type, provider_id, adapter_version, status,
+                   provider_correlation_id, evidence_refs::text AS evidence_refs_json,
+                   match_details::text AS match_details_json, checked_at, expires_at,
+                   review_status,
+                   normalization_metadata::text AS normalization_metadata_json,
+                   error_code, source_trust_level
+            FROM verification_results
+            WHERE case_id = $1 AND verification_request_id = $2
+            ORDER BY result_sequence DESC LIMIT 1
+            """,
+            case_id,
+            request_id,
+        )
+        return self._verification_result_from_row(row) if row is not None else None
+
+    async def list_latest_verification_results(
+        self, case_id: str
+    ) -> list[VerificationResult]:
+        if await self.get_application_case(case_id) is None:
+            raise ApplicationCaseNotFoundError(case_id)
+        rows = await self.pool.fetch(
+            """
+            SELECT DISTINCT ON (verification_type)
+                   verification_result_id, case_id, verification_request_id,
+                   verification_type, provider_id, adapter_version, status,
+                   provider_correlation_id, evidence_refs::text AS evidence_refs_json,
+                   match_details::text AS match_details_json, checked_at, expires_at,
+                   review_status,
+                   normalization_metadata::text AS normalization_metadata_json,
+                   error_code, source_trust_level
+            FROM verification_results
+            WHERE case_id = $1
+            ORDER BY verification_type, checked_at DESC, result_sequence DESC
+            """,
+            case_id,
+        )
+        return [self._verification_result_from_row(row) for row in rows]
+
+    async def list_verification_history(
+        self, case_id: str
+    ) -> list[VerificationHistoryEntry]:
+        if await self.get_application_case(case_id) is None:
+            raise ApplicationCaseNotFoundError(case_id)
+        rows = await self.pool.fetch(
+            """
+            SELECT history_id, case_id, verification_request_id, verification_result_id,
+                   verification_type, from_status, to_status, changed_at, changed_by, error_code
+            FROM verification_history WHERE case_id = $1
+            ORDER BY changed_at, history_id
+            """,
+            case_id,
+        )
+        return [
+            VerificationHistoryEntry(
+                history_id=row["history_id"],
+                case_id=row["case_id"],
+                verification_request_id=row["verification_request_id"],
+                verification_result_id=row["verification_result_id"],
+                verification_type=row["verification_type"],
+                from_status=row["from_status"],
+                to_status=row["to_status"],
+                changed_at=row["changed_at"],
+                changed_by=row["changed_by"],
+                error_code=row["error_code"],
+            )
+            for row in rows
+        ]
+
+    @staticmethod
+    def _maker_checker_select() -> str:
+        return (
+            "SELECT request_id, case_id, action_type, payload_json::text AS payload_json_text, "
+            "status, maker_user_id, maker_reason, checker_user_id, checker_reason, created_at, "
+            "decided_at, expires_at FROM maker_checker_requests"
+        )
+
+    @staticmethod
+    async def _insert_audit_event(conn: Any, event: SecurityAuditEvent) -> None:
+        await conn.execute(
+            """
+            INSERT INTO security_audit_events (
+                event_id, event_type, actor_user_id, actor_role, case_id, target_id,
+                outcome, mfa_verified, request_id, metadata_json, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
+            """,
+            event.event_id,
+            event.event_type,
+            event.actor_user_id,
+            event.actor_role.value,
+            event.case_id,
+            event.target_id,
+            event.outcome,
+            event.mfa_verified,
+            event.request_id,
+            json.dumps(event.metadata),
+            event.created_at,
+        )
+
+    async def get_identity_by_external_subject(self, subject: str) -> IdentityRecord | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT user_id, external_subject, email, display_name, role, is_active, mfa_enabled
+            FROM users WHERE external_subject = $1
+            """,
+            subject,
+        )
+        return IdentityRecord.model_validate(dict(row)) if row is not None else None
+
+    async def create_user_identity(
+        self,
+        external_subject: str,
+        email: str,
+        display_name: str,
+        role: UserRole,
+        actor_user_id: str,
+        actor_role: UserRole,
+        reason: str,
+    ) -> IdentityRecord:
+        import asyncpg
+
+        now = datetime.now(timezone.utc)
+        identity = IdentityRecord(
+            user_id=str(uuid.uuid4()),
+            external_subject=external_subject,
+            email=email,
+            display_name=display_name,
+            role=role,
+            is_active=True,
+            mfa_enabled=False,
+        )
+        try:
+            async with self.pool.acquire() as conn, conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, external_subject, email, display_name, role, is_active,
+                        mfa_enabled, created_at, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, TRUE, FALSE, $6, $6)
+                    """,
+                    identity.user_id,
+                    external_subject,
+                    email,
+                    display_name,
+                    role.value,
+                    now,
+                )
+                await self._insert_audit_event(
+                    conn,
+                    SecurityAuditEvent(
+                        event_id=str(uuid.uuid4()),
+                        event_type="USER_PROVISIONED",
+                        actor_user_id=actor_user_id,
+                        actor_role=actor_role,
+                        target_id=identity.user_id,
+                        outcome="SUCCEEDED",
+                        mfa_verified=True,
+                        metadata={"assigned_role": role.value, "reason": reason},
+                        created_at=now,
+                    ),
+                )
+        except asyncpg.UniqueViolationError as exc:
+            raise IdentityConflictError("Identity subject or email is already provisioned.") from exc
+        return identity
+
+    async def list_user_identities(self, limit: int = 100) -> list[IdentityRecord]:
+        rows = await self.pool.fetch(
+            """
+            SELECT user_id, external_subject, email, display_name, role, is_active, mfa_enabled
+            FROM users ORDER BY created_at, user_id LIMIT $1
+            """,
+            limit,
+        )
+        return [IdentityRecord.model_validate(dict(row)) for row in rows]
+
+    async def update_user_identity(
+        self,
+        user_id: str,
+        role: UserRole | None,
+        is_active: bool | None,
+        mfa_enabled: bool | None,
+        actor_user_id: str,
+        actor_role: UserRole,
+        changed_at: datetime,
+        reason: str,
+    ) -> IdentityRecord:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('aegis-active-admins'))")
+            current = await conn.fetchrow(
+                "SELECT role, is_active FROM users WHERE user_id = $1 FOR UPDATE", user_id
+            )
+            if current is None:
+                raise IdentityNotFoundError(user_id)
+            admin_removed = (
+                current["role"] == UserRole.ADMIN.value
+                and current["is_active"]
+                and (
+                    role is not None and role != UserRole.ADMIN
+                    or is_active is False
+                )
+            )
+            if admin_removed:
+                active_admins = await conn.fetchval(
+                    "SELECT COUNT(*) FROM users WHERE role = 'ADMIN' AND is_active"
+                )
+                if active_admins <= 1:
+                    raise IdentityLastAdminError(
+                        "The last active ADMIN cannot be disabled or demoted."
+                    )
+            row = await conn.fetchrow(
+                """
+                UPDATE users
+                SET role = COALESCE($2, role),
+                    is_active = COALESCE($3, is_active),
+                    mfa_enabled = COALESCE($4, mfa_enabled),
+                    updated_at = $5
+                WHERE user_id = $1
+                RETURNING user_id, external_subject, email, display_name, role, is_active, mfa_enabled
+                """,
+                user_id,
+                role.value if role is not None else None,
+                is_active,
+                mfa_enabled,
+                changed_at,
+            )
+            if row is None:
+                raise IdentityNotFoundError(user_id)
+            changed_fields = [
+                name
+                for name, value in (
+                    ("role", role),
+                    ("is_active", is_active),
+                    ("mfa_enabled", mfa_enabled),
+                )
+                if value is not None
+            ]
+            await self._insert_audit_event(
+                conn,
+                SecurityAuditEvent(
+                    event_id=str(uuid.uuid4()),
+                    event_type="USER_ACCESS_UPDATED",
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role,
+                    target_id=user_id,
+                    outcome="SUCCEEDED",
+                    mfa_verified=True,
+                    metadata={"changed_fields": changed_fields, "reason": reason},
+                    created_at=changed_at,
+                ),
+            )
+            return IdentityRecord.model_validate(dict(row))
+
+    async def is_token_revoked(self, jti: str) -> bool:
+        return bool(await self.pool.fetchval("SELECT EXISTS(SELECT 1 FROM revoked_tokens WHERE jti = $1)", jti))
+
+    async def case_has_protected_rejection(self, case_id: str) -> bool:
+        return bool(
+            await self.pool.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM case_protected_rejections WHERE case_id = $1)",
+                case_id,
+            )
+        )
+
+    async def revoke_token(self, jti: str, user_id: str, expires_at: datetime) -> None:
+        await self.pool.execute(
+            "INSERT INTO revoked_tokens (jti, user_id, expires_at) VALUES ($1, $2, $3) "
+            "ON CONFLICT (jti) DO NOTHING",
+            jti,
+            user_id,
+            expires_at,
+        )
+
+    async def create_maker_checker_request(
+        self,
+        case_id: str,
+        action_type: MakerCheckerAction,
+        payload: dict[str, Any],
+        maker_user_id: str,
+        maker_role: UserRole,
+        maker_reason: str,
+        created_at: datetime,
+        expires_at: datetime,
+        mfa_verified: bool,
+    ) -> MakerCheckerRequest:
+        if not maker_reason.strip() or expires_at <= created_at:
+            raise ValueError("A maker request needs a reason and a future expiry.")
+        record = MakerCheckerRequest(
+            request_id=str(uuid.uuid4()),
+            case_id=case_id,
+            action_type=action_type,
+            payload=payload,
+            status=MakerCheckerStatus.PENDING,
+            maker_user_id=maker_user_id,
+            maker_reason=maker_reason,
+            created_at=created_at,
+            expires_at=expires_at,
+        )
+        async with self.pool.acquire() as conn, conn.transaction():
+            case_state = await conn.fetchval(
+                "SELECT state FROM application_cases WHERE case_id = $1 FOR UPDATE", case_id
+            )
+            if case_state is None:
+                raise ApplicationCaseNotFoundError(case_id)
+            if (
+                action_type == MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE
+                and case_state not in {
+                    ApplicationCaseState.DRAFT.value,
+                    ApplicationCaseState.EVIDENCE_UPLOADED.value,
+                }
+            ):
+                raise ApplicationCaseStateError(
+                    "Income overrides can only be requested before case confirmation."
+                )
+            if (
+                action_type == MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE
+                and await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM case_protected_rejections WHERE case_id = $1)",
+                    case_id,
+                )
+            ):
+                raise ApplicationCaseStateError(
+                    "Fraud, sanctions, and PEP rejections cannot be overridden."
+                )
+            await conn.execute(
+                """
+                INSERT INTO maker_checker_requests (
+                    request_id, case_id, action_type, payload_json, status, maker_user_id,
+                    maker_reason, created_at, expires_at
+                ) VALUES ($1, $2, $3, $4::jsonb, 'PENDING', $5, $6, $7, $8)
+                """,
+                record.request_id,
+                case_id,
+                action_type.value,
+                json.dumps(payload),
+                maker_user_id,
+                maker_reason,
+                created_at,
+                expires_at,
+            )
+            await self._insert_audit_event(
+                conn,
+                SecurityAuditEvent(
+                    event_id=str(uuid.uuid4()),
+                    event_type="MAKER_CHECKER_REQUESTED",
+                    actor_user_id=maker_user_id,
+                    actor_role=maker_role,
+                    case_id=case_id,
+                    target_id=record.request_id,
+                    outcome="PENDING",
+                    mfa_verified=mfa_verified,
+                    metadata={"action_type": action_type.value},
+                    created_at=created_at,
+                ),
+            )
+        return record
+
+    async def get_maker_checker_request(self, request_id: str) -> MakerCheckerRequest | None:
+        row = await self.pool.fetchrow(
+            f"{self._maker_checker_select()} WHERE request_id = $1", request_id
+        )
+        return self._maker_checker_from_row(row) if row is not None else None
+
+    async def list_maker_checker_requests(self, case_id: str) -> list[MakerCheckerRequest]:
+        rows = await self.pool.fetch(
+            f"{self._maker_checker_select()} WHERE case_id = $1 ORDER BY created_at, request_id",
+            case_id,
+        )
+        return [self._maker_checker_from_row(row) for row in rows]
+
+    async def list_pending_maker_checker_requests(
+        self, limit: int = 100
+    ) -> list[MakerCheckerRequest]:
+        rows = await self.pool.fetch(
+            f"{self._maker_checker_select()} WHERE status = 'PENDING' "
+            "AND expires_at > NOW() ORDER BY created_at, request_id LIMIT $1",
+            limit,
+        )
+        return [self._maker_checker_from_row(row) for row in rows]
+
+    async def decide_maker_checker_request(
+        self,
+        request_id: str,
+        checker_user_id: str,
+        checker_role: UserRole,
+        decision: MakerCheckerStatus,
+        checker_reason: str,
+        decided_at: datetime,
+        mfa_verified: bool,
+    ) -> MakerCheckerRequest:
+        if decision not in {MakerCheckerStatus.APPROVED, MakerCheckerStatus.REJECTED}:
+            raise ValueError("A checker must approve or reject a pending request.")
+        if not checker_reason.strip():
+            raise ValueError("A checker decision requires a written reason.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                f"{self._maker_checker_select()} WHERE request_id = $1 FOR UPDATE",
+                request_id,
+            )
+            if row is None:
+                raise MakerCheckerNotFoundError(request_id)
+            record = self._maker_checker_from_row(row)
+            if record.maker_user_id == checker_user_id:
+                raise MakerCheckerSeparationError("Maker and checker must be different users.")
+            if record.status != MakerCheckerStatus.PENDING:
+                raise MakerCheckerStateError("Maker-checker request is no longer pending.")
+            await conn.fetchrow(
+                "SELECT case_id FROM application_cases WHERE case_id = $1 FOR UPDATE",
+                record.case_id,
+            )
+            if (
+                decision == MakerCheckerStatus.APPROVED
+                and record.action_type == MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE
+                and await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM case_protected_rejections WHERE case_id = $1)",
+                    record.case_id,
+                )
+            ):
+                raise MakerCheckerStateError(
+                    "Fraud, sanctions, and PEP rejections cannot be overridden."
+                )
+            if record.expires_at <= decided_at:
+                status_value = MakerCheckerStatus.EXPIRED
+                await conn.execute(
+                    "UPDATE maker_checker_requests SET status = 'EXPIRED', decided_at = $2 "
+                    "WHERE request_id = $1",
+                    request_id,
+                    decided_at,
+                )
+            else:
+                status_value = decision
+                await conn.execute(
+                    "UPDATE maker_checker_requests SET status = $2, checker_user_id = $3, "
+                    "checker_reason = $4, decided_at = $5 WHERE request_id = $1",
+                    request_id,
+                    decision.value,
+                    checker_user_id,
+                    checker_reason,
+                    decided_at,
+                )
+            await self._insert_audit_event(
+                conn,
+                SecurityAuditEvent(
+                    event_id=str(uuid.uuid4()),
+                    event_type="MAKER_CHECKER_DECIDED",
+                    actor_user_id=checker_user_id,
+                    actor_role=checker_role,
+                    case_id=record.case_id,
+                    target_id=request_id,
+                    outcome=status_value.value,
+                    mfa_verified=mfa_verified,
+                    metadata={"action_type": record.action_type.value},
+                    created_at=decided_at,
+                ),
+            )
+            refreshed = await conn.fetchrow(
+                f"{self._maker_checker_select()} WHERE request_id = $1", request_id
+            )
+            assert refreshed is not None
+            return self._maker_checker_from_row(refreshed)
+
+    async def append_security_audit_event(self, event: SecurityAuditEvent) -> None:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await self._insert_audit_event(conn, event)
+
+    async def get(
+        self, decision_id: str, *, visible_to_user_id: str | None = None
+    ) -> DecisionRecord | None:
+        if visible_to_user_id is None:
+            raw = await self.pool.fetchval(
+                "SELECT record::text FROM decisions WHERE decision_id = $1", decision_id
+            )
+        else:
+            raw = await self.pool.fetchval(
+                "SELECT record::text FROM decisions WHERE decision_id = $1 AND decided_by = $2",
+                decision_id,
+                visible_to_user_id,
+            )
         return DecisionRecord.model_validate_json(raw) if raw is not None else None
 
     async def list(
@@ -762,6 +1732,7 @@ class PostgresDecisionStore:
         offset: int = 0,
         application_id: str | None = None,
         decision: UnderwritingDecision | None = None,
+        visible_to_user_id: str | None = None,
     ) -> DecisionPage:
         where: list[str] = []
         params: list[Any] = []
@@ -771,6 +1742,9 @@ class PostgresDecisionStore:
         if decision:
             params.append(decision.value)
             where.append(f"decision = ${len(params)}")
+        if visible_to_user_id is not None:
+            params.append(visible_to_user_id)
+            where.append(f"decided_by = ${len(params)}")
         clause = f"WHERE {' AND '.join(where)}" if where else ""
         n = len(params)
 

@@ -39,7 +39,11 @@ Fields:
 - annual_operating_income: explicitly stated annual business operating income or loss
 - annual_debt_service: explicitly stated annual debt service
 
-Also identify the document type and date if visible. Return data matching the supplied JSON schema."""
+Also identify these identity fields only when explicitly visible: applicant_name, PAN, date_of_birth,
+pin_code, address_state, and registered_entity_name. Copy the text without correcting it, and use
+null when absent or ambiguous. These identity values are unverified candidates, not an identity
+decision. Also identify the document type and date if visible. Return data matching the supplied
+JSON schema."""
 
 
 def _structured_output_kwargs(schema: str) -> dict[str, Any]:

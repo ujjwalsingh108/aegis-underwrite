@@ -10,10 +10,16 @@ import os
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
-from decimal import InvalidOperation
-from typing import Any
+from decimal import Decimal, InvalidOperation
+from typing import Any, Literal
 
 from src.common.config import settings
+from src.common.identity_schemas import (
+    MakerCheckerAction,
+    MakerCheckerRequest,
+    MakerCheckerStatus,
+    UserRole,
+)
 from src.common.logger import get_logger, request_id_ctx
 from src.common.prompts import build_inference_prompt
 from src.common.schemas import (
@@ -25,6 +31,7 @@ from src.common.schemas import (
     DecisionRecord,
     ExtractedFinancialMetrics,
     FinalizeCaseRequest,
+    IncomeOverride,
     LLMAdvisoryStatus,
     UnderwriteRequest,
     UnderwritingDecision,
@@ -34,6 +41,9 @@ from src.engine.decision_store import (
     ApplicationCaseEvidenceError,
     ApplicationCaseStateError,
     DecisionRepository,
+    MakerCheckerNotFoundError,
+    MakerCheckerSeparationError,
+    MakerCheckerStateError,
 )
 from src.engine.guardrails import ESCALATION_RULE, reconcile_with_advisory
 from src.engine.income_policy import (
@@ -46,6 +56,7 @@ from src.engine.income_policy import (
 )
 from src.engine.pipeline import UnderwritingPipeline
 from src.engine.verification import build_verified_metrics
+from src.engine.verification_policy import VerificationPolicyService
 
 logger = get_logger("orchestrator")
 audit_logger = get_logger("audit")
@@ -96,10 +107,12 @@ class PipelineOrchestrator:
         store: DecisionRepository,
         llm: Any | None = None,
         pipeline: UnderwritingPipeline | None = None,
+        verification_policy: VerificationPolicyService | None = None,
         llm_enabled: bool | None = None,
     ):
         self.store = store
         self.pipeline = pipeline or UnderwritingPipeline()
+        self.verification_policy = verification_policy or VerificationPolicyService()
         self.llm_enabled = settings.llm_review_enabled if llm_enabled is None else llm_enabled
         self._llm = llm
 
@@ -133,11 +146,6 @@ class PipelineOrchestrator:
                 else request.liquid_reserves
             ),
             verified_collateral_value=request.verified_collateral_value,
-            kyc_confidence_score=request.kyc_confidence_score,
-            document_tampering_score=request.document_tampering_score,
-            synthetic_voice_probability=request.synthetic_voice_probability,
-            pep_or_sanctions_hit=request.pep_or_sanctions_hit,
-            ubo_verified=request.ubo_verified,
             supplied_flags=request.anomaly_flags,
         )
 
@@ -154,7 +162,10 @@ class PipelineOrchestrator:
         prompt = build_inference_prompt(profile, metrics, document_excerpt, currency=currency)
         try:
             raw = await asyncio.wait_for(
-                self.llm.generate_memo.remote.aio(prompt), timeout=settings.llm_timeout_seconds
+                self.llm.generate_memo.remote.aio(
+                    prompt, correlation_id=request_id_ctx.get()
+                ),
+                timeout=settings.llm_timeout_seconds,
             )
             llm_memo = raw if isinstance(raw, UnderwritingMemo) else UnderwritingMemo.model_validate(raw)
             return llm_memo, LLMAdvisoryStatus.COMPLETED, None
@@ -168,11 +179,36 @@ class PipelineOrchestrator:
     async def confirm_case(
         self, case_id: str, request: ConfirmCaseRequest, *, confirmed_by: str, role: str,
         document_ids: list[str], reference_errors: list[str],
+        income_override: IncomeOverride | None = None,
+        approved_override_request_id: str | None = None,
     ) -> ConfirmedInputSnapshot:
-        if role not in {"ADMIN", "UNDERWRITER"}:
+        if role not in {"ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"}:
             raise CaseAuthorizationError("A reviewer role is required.")
-        if request.income_override is not None and role != "ADMIN":
-            raise CaseAuthorizationError("Only an ADMIN may override income evidence.")
+        if income_override is not None:
+            if approved_override_request_id is None:
+                raise CaseAuthorizationError("An approved maker-checker request is required.")
+            approval = await self.store.get_maker_checker_request(approved_override_request_id)
+            try:
+                approved_income = (
+                    Decimal(str(approval.payload["monthly_income"])) if approval else None
+                )
+            except (KeyError, InvalidOperation, ValueError):
+                approved_income = None
+            if (
+                approval is None
+                or approval.case_id != case_id
+                or approval.action_type != MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE
+                or approval.status != MakerCheckerStatus.APPROVED
+                or approval.maker_user_id != confirmed_by
+                or approval.checker_user_id is None
+                or approval.checker_user_id == approval.maker_user_id
+                or approval.expires_at <= datetime.now(timezone.utc)
+                or approved_income != income_override.monthly_income
+                or approval.maker_reason != income_override.reason
+            ):
+                raise CaseAuthorizationError("Income override approval is invalid or expired.")
+        elif approved_override_request_id is not None:
+            raise CaseAuthorizationError("An override reference requires an income override.")
         evidence = request.income_evidence
         # Indian policy periods are calendar months in India, not UTC.
         as_of = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
@@ -190,24 +226,62 @@ class PipelineOrchestrator:
         if reference_errors:
             result.monthly_income = None
             result.blocked_reasons.extend(reference_errors)
-        if result.blocked_reasons and request.income_override is None:
+        if result.blocked_reasons and income_override is None:
             raise ApplicationCaseEvidenceError("; ".join(result.blocked_reasons))
-        if request.income_override is not None and not result.blocked_reasons:
+        if income_override is not None and not result.blocked_reasons:
             raise ApplicationCaseEvidenceError("An income override requires blocked evidence.")
         income = (
-            request.income_override.monthly_income
-            if request.income_override is not None else result.monthly_income
+            income_override.monthly_income if income_override is not None else result.monthly_income
         )
         if income is None or not math.isfinite(float(income)):
             raise ApplicationCaseEvidenceError("Eligible monthly income is not finite.")
         application = UnderwriteRequest.model_validate(
             {**request.application.model_dump(), "verified_monthly_income": float(income)}
         )
+        confirmed_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"]
+        if role == "ADMIN":
+            confirmed_role = "ADMIN"
+        elif role == "SENIOR_UNDERWRITER":
+            confirmed_role = "SENIOR_UNDERWRITER"
+        else:
+            confirmed_role = "UNDERWRITER"
         return await self.store.confirm_application_case(
             case_id, application, confirmed_by, request.currency,
-            income_evidence=evidence, income_result=result, income_override=request.income_override,
+            income_evidence=evidence, income_result=result, income_override=income_override,
             expected_document_ids=document_ids,
-            confirmed_by_role="ADMIN" if role == "ADMIN" else "UNDERWRITER",
+            confirmed_by_role=confirmed_role,
+            approved_override_request_id=approved_override_request_id,
+        )
+
+    async def decide_maker_checker_request(
+        self,
+        request_id: str,
+        checker_user_id: str,
+        checker_role: UserRole,
+        decision: MakerCheckerStatus,
+        checker_reason: str,
+        decided_at: datetime,
+        mfa_verified: bool,
+    ) -> MakerCheckerRequest:
+        request = await self.store.get_maker_checker_request(request_id)
+        if request is None:
+            raise MakerCheckerNotFoundError(request_id)
+        if request.maker_user_id == checker_user_id:
+            raise MakerCheckerSeparationError("Maker and checker must be different users.")
+        if (
+            decision == MakerCheckerStatus.APPROVED
+            and request.action_type == MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE
+            and await self.store.case_has_protected_rejection(request.case_id)
+        ):
+            raise MakerCheckerStateError("Fraud, sanctions, and PEP rejections cannot be overridden.")
+        return await self.store.decide_maker_checker_request(
+            request_id,
+            checker_user_id,
+            checker_role,
+            decision,
+            checker_reason,
+            decided_at,
+            mfa_verified,
         )
 
     async def evaluate_case(self, case_id: str, *, evaluated_by: str, role: str) -> CaseEvaluation:
@@ -297,7 +371,11 @@ class PipelineOrchestrator:
         if changed:
             if role != "ADMIN":
                 raise CaseAuthorizationError("Only an ADMIN may override a decision.")
-            if original == UnderwritingDecision.REJECT_FRAUD or snapshot.application.pep_or_sanctions_hit:
+            trusted_results = await self.store.list_latest_verification_results(case_id)
+            if (
+                original == UnderwritingDecision.REJECT_FRAUD
+                or self.verification_policy.is_protected_rejection(trusted_results)
+            ):
                 raise ApplicationCaseEvidenceError("Fraud or sanctions rejections cannot be overridden.")
             if target not in {
                 UnderwritingDecision.CONDITIONAL_APPROVAL,

@@ -49,4 +49,4 @@ async def test_orchestrator_sends_canonical_prompt(store, underwrite_payload):
     assert prompt.startswith("<|im_start|>system\nYou are an underwriting risk analyst.")
     assert "Applicant ID: APP-111\nEntity Type: INDIVIDUAL" in prompt
     assert record.llm_advisory.status.value == "FAILED"
-    assert record.memo.decision.value == "APPROVE"
+    assert record.memo.decision.value == "MANUAL_REVIEW"

@@ -6,7 +6,9 @@ decision logic lives in ``PipelineOrchestrator`` (src/engine/orchestrator.py).
 """
 
 import asyncio
+import hashlib
 import io
+import json
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -20,9 +22,21 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response, StreamingResponse
 
-from src.api.auth import AuthenticatedUser, RoleChecker, UserRole
+from src.api.auth import AuthenticatedUser, RoleChecker, UserRole, require_mfa
 from src.api.middleware import RequestContextMiddleware, enforce_rate_limit
 from src.common.config import settings
+from src.common.identity_schemas import (
+    IdentityRecord,
+    MakerCheckerAction,
+    MakerCheckerCreateRequest,
+    MakerCheckerDecisionRequest,
+    MakerCheckerRequest,
+    MakerCheckerStatus,
+    PolicyExceptionPayload,
+    SecurityAuditEvent,
+    UserAccessUpdateRequest,
+    UserProvisionRequest,
+)
 from src.common.logger import get_logger, request_id_ctx
 from src.common.schemas import (
     ApplicationCase,
@@ -34,9 +48,17 @@ from src.common.schemas import (
     DecisionPage,
     DecisionRecord,
     DocumentExtractionResponse,
+    DocumentScanStatus,
     FinalizeCaseRequest,
+    IncomeOverride,
     StoredDocumentExtraction,
     UnderwritingDecision,
+)
+from src.common.verification_schemas import (
+    KYCVerificationTrigger,
+    VerificationRequest,
+    VerificationResult,
+    VerificationType,
 )
 from src.engine.decision_store import (
     ApplicationCaseEvidenceError,
@@ -46,7 +68,20 @@ from src.engine.decision_store import (
     DocumentExtractionForbiddenError,
     DocumentExtractionNotConfirmableError,
     DocumentExtractionNotFoundError,
+    DocumentNotCleanError,
+    IdentityConflictError,
+    IdentityLastAdminError,
+    IdentityNotFoundError,
+    MakerCheckerNotFoundError,
+    MakerCheckerSeparationError,
+    MakerCheckerStateError,
+    VerificationIdempotencyConflictError,
     create_decision_store,
+)
+from src.engine.kyc_local import (
+    DeterministicIndianKYCAdapter,
+    build_kyc_attributes,
+    pan_mask,
 )
 from src.engine.orchestrator import (
     CaseAuthorizationError,
@@ -57,13 +92,21 @@ from src.engine.orchestrator import (
 from src.vision.document_service import (
     DocumentObjectStorage,
     DocumentPageLimitExceededError,
+    DocumentService,
+    DocumentTooLargeError,
+    DocumentVisionError,
     InvalidDocumentError,
+    MalwareDetectedError,
+    MalwareScannerUnavailableError,
     UnsupportedDocumentError,
     create_document_storage,
     extract_document_candidates,
     extraction_response,
     render_document_pages,
+    sha256_checksum,
+    verify_document_integrity,
 )
+from src.vision.scanner import MalwareScanner, create_malware_scanner
 
 logger = get_logger("api")
 
@@ -76,6 +119,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.store = store
     app.state.orchestrator = PipelineOrchestrator(store=store)
     app.state.document_storage = create_document_storage()
+    app.state.malware_scanner = create_malware_scanner()
     logger.info(
         "startup",
         extra={
@@ -97,7 +141,7 @@ app = FastAPI(
     title="Aegis Underwriting API",
     description=(
         "Deterministic, explainable loan underwriting with a non-binding LLM advisory review. "
-        "Authenticate with the `X-API-Key` header."
+        "Authenticate human workflows with an individual OIDC Bearer JWT."
     ),
     version="1.1.0",
     lifespan=lifespan,
@@ -126,15 +170,24 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["X-API-Key", "Content-Type", "X-Request-ID"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
 )
 
 
 # --- RBAC Role Guards ---
-allow_underwriting = RoleChecker([UserRole.ADMIN, UserRole.UNDERWRITER])
-allow_audit_read = RoleChecker([UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.AUDITOR])
+allow_underwriting = RoleChecker(
+    [UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER]
+)
+allow_reviewing = RoleChecker(
+    [UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER, UserRole.CHECKER]
+)
+allow_admin = RoleChecker([UserRole.ADMIN])
+allow_audit_read = RoleChecker(
+    [UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER, UserRole.AUDITOR]
+)
+allow_any_authenticated_role = RoleChecker(list(UserRole))
 
 
 @app.exception_handler(ApplicationCaseNotFoundError)
@@ -148,6 +201,63 @@ async def not_found_handler(request: Request, exc: Exception) -> JSONResponse:
 @app.exception_handler(DocumentExtractionNotConfirmableError)
 async def case_conflict_handler(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(DocumentNotCleanError)
+async def document_not_clean_handler(request: Request, exc: DocumentNotCleanError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": {
+                "code": "document_not_clean",
+                "message": "Document must pass malware scanning before use.",
+            }
+        },
+    )
+
+
+@app.exception_handler(MakerCheckerNotFoundError)
+async def maker_checker_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "Maker-checker request not found."})
+
+
+@app.exception_handler(MakerCheckerSeparationError)
+async def maker_checker_separation_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"detail": {"code": "maker_checker_separation", "message": str(exc)}},
+    )
+
+
+@app.exception_handler(MakerCheckerStateError)
+async def maker_checker_state_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(IdentityConflictError)
+@app.exception_handler(IdentityLastAdminError)
+async def identity_conflict_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(VerificationIdempotencyConflictError)
+async def verification_idempotency_conflict_handler(
+    request: Request, exc: VerificationIdempotencyConflictError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": {
+                "code": "idempotency_key_conflict",
+                "message": str(exc),
+            }
+        },
+    )
+
+
+@app.exception_handler(IdentityNotFoundError)
+async def identity_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "User identity not found."})
 
 
 @app.exception_handler(CaseAuthorizationError)
@@ -173,6 +283,10 @@ def get_document_storage(request: Request) -> DocumentObjectStorage | None:
     return request.app.state.document_storage
 
 
+def get_malware_scanner(request: Request) -> MalwareScanner:
+    return request.app.state.malware_scanner
+
+
 def _safe_filename(filename: str | None) -> str:
     basename = (filename or "document").replace("\\", "/").rsplit("/", 1)[-1]
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", basename).strip("._")[:128]
@@ -191,17 +305,18 @@ def _can_read_document(user: AuthenticatedUser, record: StoredDocumentExtraction
 
 
 async def _stream_document(
-    extraction: StoredDocumentExtraction, storage: DocumentObjectStorage | None,
+    extraction: StoredDocumentExtraction,
+    storage: DocumentObjectStorage | None,
+    store: DecisionRepository,
+    actor: AuthenticatedUser,
+    *,
+    case_id: str | None = None,
 ) -> StreamingResponse:
     if extraction.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Document retention period has expired.")
-    if storage is None:
-        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
-    try:
-        content = await asyncio.to_thread(storage.get_document, extraction.object_key)
-    except Exception as exc:
-        logger.error("document_storage_download_failed", extra={"error_type": type(exc).__name__})
-        raise HTTPException(status_code=503, detail="Private document storage is unavailable.") from None
+    content = await _read_clean_document(
+        extraction, storage, store, actor, case_id=case_id
+    )
     return StreamingResponse(
         io.BytesIO(content),
         media_type=extraction.content_type,
@@ -210,6 +325,64 @@ async def _stream_document(
             "Content-Disposition": f'attachment; filename="{extraction.filename}"',
         },
     )
+
+
+async def _read_clean_document(
+    extraction: StoredDocumentExtraction,
+    storage: DocumentObjectStorage | None,
+    store: DecisionRepository,
+    actor: AuthenticatedUser,
+    *,
+    case_id: str | None = None,
+) -> bytes:
+    if extraction.scan_status != DocumentScanStatus.CLEAN:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "document_not_clean",
+                "message": "Document must pass malware scanning before use.",
+            },
+        )
+    if storage is None:
+        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
+    try:
+        content = await asyncio.to_thread(storage.get_document, extraction.object_key)
+    except Exception as exc:
+        logger.error("document_storage_download_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Private document storage is unavailable.") from None
+    if not verify_document_integrity(extraction, content):
+        observed_checksum = sha256_checksum(content)
+        logger.error(
+            "document_integrity_mismatch",
+            extra={"document_id": extraction.document_id, "case_id": case_id},
+        )
+        await store.append_security_audit_event(SecurityAuditEvent(
+            event_id=str(uuid.uuid4()),
+            event_type="DOCUMENT_INTEGRITY_MISMATCH",
+            actor_user_id=actor.user_id,
+            actor_role=actor.role,
+            case_id=case_id,
+            target_id=extraction.document_id,
+            outcome="BLOCKED",
+            mfa_verified=actor.mfa_verified,
+            metadata={
+                "stored_sha256": extraction.sha256_checksum,
+                "observed_sha256": observed_checksum,
+            },
+            created_at=datetime.now(timezone.utc),
+        ))
+        await store.update_document_extraction(extraction.model_copy(update={
+            "scan_status": DocumentScanStatus.SCAN_ERROR,
+            "scan_threat_name": "integrity_mismatch",
+        }))
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "document_integrity_mismatch",
+                "message": "Stored document integrity verification failed.",
+            },
+        )
+    return content
 
 
 # --- Probes ---
@@ -235,10 +408,75 @@ async def readiness_check(store: DecisionRepository = Depends(get_store)) -> JSO
 
 @app.get("/auth/me", response_model=AuthenticatedUser, tags=["auth"])
 async def read_current_user(
-    current_user: AuthenticatedUser = Depends(allow_audit_read),
+    current_user: AuthenticatedUser = Depends(allow_any_authenticated_role),
 ) -> AuthenticatedUser:
     """Returns the authenticated caller's identity and assigned RBAC role."""
     return current_user
+
+
+@app.get(
+    "/admin/users",
+    response_model=list[IdentityRecord],
+    tags=["identity administration"],
+    dependencies=[Depends(require_mfa)],
+)
+async def list_user_identities(
+    limit: int = Query(100, ge=1, le=500),
+    _: AuthenticatedUser = Depends(allow_admin),
+    store: DecisionRepository = Depends(get_store),
+) -> list[IdentityRecord]:
+    return await store.list_user_identities(limit)
+
+
+@app.post(
+    "/admin/users",
+    response_model=IdentityRecord,
+    tags=["identity administration"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def provision_user_identity(
+    request: UserProvisionRequest,
+    actor: AuthenticatedUser = Depends(allow_admin),
+    store: DecisionRepository = Depends(get_store),
+) -> IdentityRecord:
+    return await store.create_user_identity(
+        request.external_subject,
+        request.email,
+        request.display_name,
+        request.role,
+        actor.user_id,
+        actor.role,
+        request.reason,
+    )
+
+
+@app.patch(
+    "/admin/users/{user_id}",
+    response_model=IdentityRecord,
+    tags=["identity administration"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def update_user_identity(
+    user_id: str,
+    request: UserAccessUpdateRequest,
+    actor: AuthenticatedUser = Depends(allow_admin),
+    store: DecisionRepository = Depends(get_store),
+) -> IdentityRecord:
+    if user_id == actor.user_id:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "self_access_change_denied", "message": "Use a different administrator to change your own access."},
+        )
+    return await store.update_user_identity(
+        user_id,
+        request.role,
+        request.is_active,
+        request.mfa_enabled,
+        actor.user_id,
+        actor.role,
+        datetime.now(timezone.utc),
+        request.reason,
+    )
 
 
 # --- Underwriting ---
@@ -252,6 +490,69 @@ async def disabled_direct_underwriting(
     raise HTTPException(status_code=410, detail="Direct underwriting is disabled; use the case workflow.")
 
 
+async def _process_document_upload(
+    file: UploadFile,
+    current_user: AuthenticatedUser,
+    store: DecisionRepository,
+    storage: DocumentObjectStorage | None,
+    scanner: MalwareScanner,
+    *,
+    case_id: str | None = None,
+) -> DocumentExtractionResponse:
+    """Extract evidence-backed candidates only; this endpoint never creates a decision."""
+    if storage is None:
+        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
+
+    max_bytes = int(settings.max_upload_mb * 1024 * 1024)
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB.")
+    try:
+        record = await DocumentService(
+            storage=storage,
+            scanner=scanner,
+            max_upload_bytes=max_bytes,
+            max_pages=settings.max_document_pages,
+            retention_days=settings.document_retention_days,
+            vision_extractor=extract_document_candidates,
+        ).process_upload(
+            content,
+            filename=_safe_filename(file.filename),
+            claimed_content_type=file.content_type or "",
+            uploaded_by=current_user.user_id,
+            actor_role=current_user.role,
+            mfa_verified=current_user.mfa_verified,
+            store=store,
+            case_id=case_id,
+        )
+    except MalwareDetectedError:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "malware_detected", "message": "Malware or suspicious content was detected."},
+        ) from None
+    except MalwareScannerUnavailableError:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "malware_scanner_unavailable", "message": "Document scanning is unavailable."},
+        ) from None
+    except UnsupportedDocumentError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from None
+    except DocumentPageLimitExceededError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
+    except DocumentTooLargeError:
+        raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB.") from None
+    except InvalidDocumentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except asyncio.TimeoutError:
+        logger.warning("document_vision_timeout")
+        raise HTTPException(status_code=504, detail="Vision extraction timed out.") from None
+    except DocumentVisionError as exc:
+        logger.error("document_vision_extraction_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=502, detail="Vision extraction failed.") from None
+
+    return _document_response(record)
+
+
 @app.post(
     "/documents/extract",
     response_model=DocumentExtractionResponse,
@@ -263,78 +564,10 @@ async def extract_document(
     current_user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    scanner: MalwareScanner = Depends(get_malware_scanner),
 ) -> DocumentExtractionResponse:
     """Extract evidence-backed candidates only; this endpoint never creates a decision."""
-    if storage is None:
-        raise HTTPException(status_code=503, detail="Private document storage is not configured.")
-
-    received_at = datetime.now(timezone.utc)
-    max_bytes = int(settings.max_upload_mb * 1024 * 1024)
-    content = await file.read(max_bytes + 1)
-    if len(content) > max_bytes:
-        raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB.")
-    try:
-        content_type, page_images = await asyncio.to_thread(
-            render_document_pages, content, max_pages=settings.max_document_pages
-        )
-    except UnsupportedDocumentError as exc:
-        raise HTTPException(status_code=415, detail=str(exc)) from None
-    except DocumentPageLimitExceededError as exc:
-        raise HTTPException(status_code=413, detail=str(exc)) from None
-    except InvalidDocumentError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-
-    try:
-        candidates = await extract_document_candidates(page_images)
-    except asyncio.TimeoutError:
-        logger.warning("document_vision_timeout")
-        raise HTTPException(status_code=504, detail="Vision extraction timed out.") from None
-    except Exception as exc:
-        logger.error(
-            "document_vision_extraction_failed",
-            extra={"error_type": type(exc).__name__},
-        )
-        raise HTTPException(status_code=502, detail="Vision extraction failed.") from None
-
-    filename = _safe_filename(file.filename)
-    document_id = str(uuid.uuid4())
-    extracted_at = datetime.now(timezone.utc)
-    object_key = storage.document_object_key(document_id, filename)
-    extraction = StoredDocumentExtraction(
-        document_id=document_id,
-        uploaded_by=current_user.user_id,
-        filename=filename,
-        content_type=content_type,
-        object_key=object_key,
-        extracted_at=extracted_at,
-        expires_at=received_at + timedelta(days=settings.document_retention_days),
-        candidates=candidates,
-    )
-    await store.save_document_extraction(extraction)
-    try:
-        await asyncio.to_thread(storage.put_document, object_key, content_type, content)
-    except Exception as exc:
-        logger.error("document_storage_upload_failed", extra={"error_type": type(exc).__name__})
-        try:
-            await asyncio.to_thread(storage.delete_document, object_key)
-        except Exception as cleanup_exc:
-            logger.error(
-                "document_storage_rollback_failed",
-                extra={"error_type": type(cleanup_exc).__name__},
-            )
-        else:
-            try:
-                await store.delete_document_extraction(document_id)
-            except Exception as cleanup_exc:
-                logger.error(
-                    "document_metadata_rollback_failed",
-                    extra={"error_type": type(cleanup_exc).__name__},
-                )
-        raise HTTPException(
-            status_code=503, detail="Private document storage is unavailable."
-        ) from None
-
-    return _document_response(extraction)
+    return await _process_document_upload(file, current_user, store, storage, scanner)
 
 
 @app.get(
@@ -355,6 +588,14 @@ async def get_document_extraction(
         raise HTTPException(status_code=403, detail="Not authorized to access this document.")
     if record.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Document retention period has expired.")
+    if record.scan_status != DocumentScanStatus.CLEAN:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "document_not_clean",
+                "message": "Document must pass malware scanning before use.",
+            },
+        )
     return _document_response(record)
 
 
@@ -398,6 +639,112 @@ async def get_case(
     return await _authorized_case(case_id, user, store, write=False)
 
 
+@app.post(
+    "/cases/{case_id}/verifications/kyc",
+    response_model=VerificationResult,
+    tags=["verifications"],
+    dependencies=[Depends(enforce_rate_limit)],
+)
+async def verify_case_kyc(
+    case_id: str,
+    request: KYCVerificationTrigger,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
+) -> VerificationResult:
+    case = await _authorized_case(case_id, user, store)
+    if case.state != ApplicationCaseState.CONFIRMED:
+        raise ApplicationCaseStateError("KYC requires a confirmed case snapshot.")
+    snapshot = await store.get_case_snapshot(case_id)
+    if snapshot is None:
+        raise ApplicationCaseStateError("KYC requires an active, unexpired confirmed snapshot.")
+
+    now = datetime.now(timezone.utc)
+    clean_documents = [
+        item.document
+        for item in await store.list_case_documents(case_id)
+        if item.document.scan_status == DocumentScanStatus.CLEAN
+        and item.document.expires_at > now
+    ]
+    identity_evidence = [
+        {
+            "document_id": document.document_id,
+            **document.candidates.identity.model_dump(mode="json"),
+        }
+        for document in clean_documents
+    ]
+    attributes = build_kyc_attributes(
+        pan=snapshot.application.pan,
+        declared_entity_type=snapshot.application.entity_type,
+        applicant_name=snapshot.application.applicant_name,
+        date_of_birth=snapshot.application.date_of_birth,
+        pin_code=snapshot.application.pin_code,
+        address_state=snapshot.application.address_state,
+        registered_entity_name=snapshot.application.registered_entity_name,
+        clean_documents=identity_evidence,
+    )
+    context_fingerprint = hashlib.sha256(
+        json.dumps(attributes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    verification_request = VerificationRequest(
+        case_id=case_id,
+        applicant_id=case.applicant_id,
+        verification_type=VerificationType.KYC,
+        requested_attributes={
+            "snapshot_id": snapshot.snapshot_id,
+            "context_sha256": context_fingerprint,
+        },
+        requesting_service="underwriting-api",
+        requested_at=now,
+        idempotency_key=request.idempotency_key,
+    )
+    persisted_request = await store.create_verification_request(verification_request)
+    existing_result = await store.get_verification_result_for_request(
+        case_id, persisted_request.verification_request_id
+    )
+    if existing_result is not None:
+        return existing_result
+
+    execution_request = persisted_request.model_copy(update={"requested_attributes": attributes})
+    result = await DeterministicIndianKYCAdapter().verify(execution_request)
+    result = await store.append_verification_result(result)
+    decoded_entity_type = result.match_details.get("decoded_entity_type")
+    if not isinstance(decoded_entity_type, str):
+        decoded_entity_type = None
+    ubo_required = result.match_details.get("ubo_required") is not False
+    await store.update_case_kyc_metadata(case_id, decoded_entity_type, ubo_required)
+    await store.append_security_audit_event(
+        SecurityAuditEvent(
+            event_id=str(uuid.uuid4()),
+            event_type="LOCAL_KYC_VERIFICATION_COMPLETED",
+            actor_user_id=user.user_id,
+            actor_role=user.role,
+            case_id=case_id,
+            target_id=result.verification_result_id,
+            outcome=result.status.value,
+            mfa_verified=user.mfa_verified,
+            request_id=request_id_ctx.get(),
+            metadata={
+                "provider_id": result.provider_id,
+                "reason_codes": result.match_details.get("reason_codes", []),
+                "decoded_entity_type": decoded_entity_type,
+                "ubo_required": ubo_required,
+            },
+            created_at=result.checked_at,
+        )
+    )
+    logger.info(
+        "local_kyc_verification_completed",
+        extra={
+            "case_id": case_id,
+            "verification_result_id": result.verification_result_id,
+            "status": result.status.value,
+            "pan": pan_mask(snapshot.application.pan),
+        },
+    )
+    return result
+
+
 @app.get("/cases/{case_id}/documents", response_model=list[DocumentExtractionResponse], tags=["cases"])
 async def list_case_documents(
     case_id: str, user: AuthenticatedUser = Depends(allow_audit_read),
@@ -417,7 +764,9 @@ async def get_case_document_content(
     documents = await store.list_case_documents(case_id)
     for item in documents:
         if item.document.document_id == document_id:
-            return await _stream_document(item.document, storage)
+            return await _stream_document(
+                item.document, storage, store, user, case_id=case_id
+            )
     raise DocumentExtractionNotFoundError(document_id)
 
 
@@ -451,11 +800,14 @@ async def upload_case_document(
     user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    scanner: MalwareScanner = Depends(get_malware_scanner),
 ) -> DocumentExtractionResponse:
     case = await _authorized_case(case_id, user, store)
     if case.state not in {ApplicationCaseState.DRAFT, ApplicationCaseState.EVIDENCE_UPLOADED}:
         raise ApplicationCaseStateError("Reopen the case before uploading evidence.")
-    extraction = await extract_document(file=file, current_user=user, store=store, storage=storage)
+    extraction = await _process_document_upload(
+        file, user, store, storage, scanner, case_id=case_id
+    )
     await store.link_case_document(
         case_id, extraction.document_id, allow_other_uploader=user.role == UserRole.ADMIN
     )
@@ -465,24 +817,34 @@ async def upload_case_document(
 async def _reference_errors(
     request: ConfirmCaseRequest, documents: list[StoredDocumentExtraction],
     storage: DocumentObjectStorage | None,
+    store: DecisionRepository,
+    actor: AuthenticatedUser,
+    case_id: str,
 ) -> list[str]:
     references = income_evidence_references(request.income_evidence)
     by_id = {document.document_id: document for document in documents}
+    contents: dict[str, bytes] = {}
+    for document in documents:
+        contents[document.document_id] = await _read_clean_document(
+            document, storage, store, actor, case_id=case_id
+        )
     errors = []
     counts: dict[str, int] = {}
     for reference in references:
-        document = by_id.get(reference.document_id)
-        if document is None:
+        referenced_document = by_id.get(reference.document_id)
+        if referenced_document is None:
             errors.append(f"Income source {reference.document_id} is not linked to this case.")
             continue
         if reference.document_id not in counts:
-            if storage is None:
-                raise HTTPException(status_code=503, detail="Private document storage is not configured.")
             try:
-                content = await asyncio.to_thread(storage.get_document, document.object_key)
                 _, pages = await asyncio.to_thread(
-                    render_document_pages, content, max_pages=settings.max_document_pages
+                    render_document_pages,
+                    contents[reference.document_id],
+                    max_pages=settings.max_document_pages,
                 )
+            except InvalidDocumentError:
+                errors.append(f"Income source {reference.document_id} could not be validated.")
+                continue
             except Exception as exc:
                 logger.error("document_source_validation_failed", extra={"error_type": type(exc).__name__})
                 raise HTTPException(status_code=503, detail="Document source could not be verified.") from None
@@ -500,16 +862,153 @@ async def confirm_case(
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
     orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
 ) -> ConfirmedInputSnapshot:
     await _authorized_case(case_id, user, store)
-    if request.income_override is not None and user.role != UserRole.ADMIN:
-        raise CaseAuthorizationError()
+    income_override: IncomeOverride | None = None
+    if request.approved_override_request_id is not None:
+        approved = await store.get_maker_checker_request(request.approved_override_request_id)
+        if (
+            approved is None
+            or approved.case_id != case_id
+            or approved.maker_user_id != user.user_id
+            or approved.action_type != MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE
+            or approved.status != MakerCheckerStatus.APPROVED
+            or approved.checker_user_id == approved.maker_user_id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "approved_override_required", "message": "A distinct checker-approved override is required."},
+            )
+        income_override = IncomeOverride(
+            monthly_income=approved.payload["monthly_income"],
+            reason=approved.maker_reason,
+        )
     documents = [item.document for item in await store.list_case_documents(case_id)]
-    errors = await _reference_errors(request, documents, storage)
+    errors = await _reference_errors(request, documents, storage, store, user, case_id)
     return await orchestrator.confirm_case(
         case_id, request, confirmed_by=user.user_id, role=user.role.value,
         document_ids=[document.document_id for document in documents], reference_errors=errors,
+        income_override=income_override,
+        approved_override_request_id=request.approved_override_request_id,
     )
+
+
+@app.post(
+    "/cases/{case_id}/maker-checker-requests",
+    response_model=MakerCheckerRequest,
+    tags=["maker-checker"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def create_maker_checker_request(
+    case_id: str,
+    request: MakerCheckerCreateRequest,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+) -> MakerCheckerRequest:
+    await _authorized_case(case_id, user, store)
+    if request.action_type == MakerCheckerAction.INCOME_EVIDENCE_OVERRIDE:
+        if set(request.payload) != {"monthly_income"}:
+            raise HTTPException(status_code=422, detail="Income override payload must contain monthly_income only.")
+        try:
+            override = IncomeOverride.model_validate(
+                {"monthly_income": request.payload["monthly_income"], "reason": request.reason}
+            )
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Income override payload is invalid.") from None
+        payload = {"monthly_income": str(override.monthly_income)}
+    else:
+        try:
+            policy_payload = PolicyExceptionPayload.model_validate(request.payload)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Policy exception payload is invalid.") from None
+        if any(
+            code.upper().startswith(("SANCTIONS", "PEP", "FRAUD"))
+            for code in policy_payload.policy_codes
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "protected_rejection_non_overridable", "message": "Protected rejection results cannot be overridden."},
+            )
+        payload = policy_payload.model_dump(mode="json")
+
+    now = datetime.now(timezone.utc)
+    return await store.create_maker_checker_request(
+        case_id,
+        request.action_type,
+        payload,
+        user.user_id,
+        user.role,
+        request.reason,
+        now,
+        now + timedelta(days=7),
+        user.mfa_verified,
+    )
+
+
+@app.get(
+    "/maker-checker-requests",
+    response_model=list[MakerCheckerRequest],
+    tags=["maker-checker"],
+)
+async def list_pending_maker_checker_requests(
+    limit: int = Query(100, ge=1, le=500),
+    _: AuthenticatedUser = Depends(allow_reviewing),
+    store: DecisionRepository = Depends(get_store),
+) -> list[MakerCheckerRequest]:
+    return await store.list_pending_maker_checker_requests(limit)
+
+
+@app.get(
+    "/maker-checker-requests/{request_id}",
+    response_model=MakerCheckerRequest,
+    tags=["maker-checker"],
+)
+async def get_maker_checker_request(
+    request_id: str,
+    user: AuthenticatedUser = Depends(allow_any_authenticated_role),
+    store: DecisionRepository = Depends(get_store),
+) -> MakerCheckerRequest:
+    item = await store.get_maker_checker_request(request_id)
+    if item is None:
+        raise MakerCheckerNotFoundError(request_id)
+    if user.role not in {
+        UserRole.ADMIN,
+        UserRole.SENIOR_UNDERWRITER,
+        UserRole.CHECKER,
+        UserRole.AUDITOR,
+    } and item.maker_user_id != user.user_id:
+        raise CaseAuthorizationError()
+    return item
+
+
+@app.post(
+    "/maker-checker-requests/{request_id}/decision",
+    response_model=MakerCheckerRequest,
+    tags=["maker-checker"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def decide_maker_checker_request(
+    request_id: str,
+    request: MakerCheckerDecisionRequest,
+    user: AuthenticatedUser = Depends(allow_reviewing),
+    orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+) -> MakerCheckerRequest:
+    item = await orchestrator.decide_maker_checker_request(
+        request_id,
+        user.user_id,
+        user.role,
+        request.decision,
+        request.reason,
+        datetime.now(timezone.utc),
+        user.mfa_verified,
+    )
+    if item.status == MakerCheckerStatus.EXPIRED:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "maker_checker_expired", "message": "Maker-checker request expired before review."},
+        )
+    return item
 
 
 @app.get("/cases/{case_id}/snapshot", response_model=ConfirmedInputSnapshot, tags=["cases"])
@@ -549,24 +1048,49 @@ async def get_case_evaluation(
 
 @app.post("/cases/{case_id}/finalize", response_model=DecisionRecord, tags=["cases"])
 async def finalize_case(
+    http_request: Request,
     case_id: str, request: FinalizeCaseRequest,
     user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
     orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
 ) -> DecisionRecord:
     await _authorized_case(case_id, user, store)
-    return await orchestrator.finalize_case(
-        case_id, request, reviewed_by=user.user_id, role=user.role.value
-    )
+    try:
+        return await orchestrator.finalize_case(
+            case_id, request, reviewed_by=user.user_id, role=user.role.value
+        )
+    except IndependentVerificationUnavailableError:
+        await store.append_security_audit_event(
+            SecurityAuditEvent(
+                event_id=str(uuid.uuid4()),
+                event_type="CASE_FINALIZATION_BLOCKED",
+                actor_user_id=user.user_id,
+                actor_role=user.role,
+                case_id=case_id,
+                target_id=case_id,
+                outcome="BLOCKED_INDEPENDENT_VERIFICATION",
+                mfa_verified=user.mfa_verified,
+                request_id=http_request.headers.get("X-Request-ID"),
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        raise
 
 
 @app.post("/cases/{case_id}/reopen", response_model=ApplicationCase, tags=["cases"])
 async def reopen_case(
     case_id: str, user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
 ) -> ApplicationCase:
     await _authorized_case(case_id, user, store)
-    await store.reopen_application_case(case_id)
+    await store.reopen_application_case(
+        case_id,
+        actor_user_id=user.user_id,
+        actor_role=user.role,
+        mfa_verified=user.mfa_verified,
+    )
     return await _authorized_case(case_id, user, store)
 
 
@@ -577,31 +1101,44 @@ async def list_decisions(
     offset: int = Query(0, ge=0),
     application_id: str | None = Query(None, max_length=64),
     decision: UnderwritingDecision | None = None,
-    _: AuthenticatedUser = Depends(allow_audit_read),
+    user: AuthenticatedUser = Depends(allow_audit_read),
     store: DecisionRepository = Depends(get_store),
 ) -> DecisionPage:
     """Paginated decision history, newest first. Readable by auditors."""
     return await store.list(
-        limit=limit, offset=offset, application_id=application_id, decision=decision
+        limit=limit,
+        offset=offset,
+        application_id=application_id,
+        decision=decision,
+        visible_to_user_id=(
+            user.user_id
+            if user.role in {UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER}
+            else None
+        )
     )
 
 
 @app.get("/decisions/{decision_id}", response_model=DecisionRecord, tags=["decisions"])
 async def get_decision(
     decision_id: str,
-    _: AuthenticatedUser = Depends(allow_audit_read),
+    user: AuthenticatedUser = Depends(allow_audit_read),
     store: DecisionRepository = Depends(get_store),
 ) -> DecisionRecord:
     record = await store.get(decision_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Decision not found.")
+    if (
+        user.role in {UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER}
+        and record.decided_by != user.user_id
+    ):
+        raise CaseAuthorizationError()
     return record
 
 
 @app.get("/decisions/{decision_id}/document", tags=["decisions"])
 async def get_decision_document(
     decision_id: str,
-    _: AuthenticatedUser = Depends(allow_audit_read),
+    user: AuthenticatedUser = Depends(allow_audit_read),
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
 ) -> StreamingResponse:
@@ -609,10 +1146,15 @@ async def get_decision_document(
     decision = await store.get(decision_id)
     if decision is None:
         raise HTTPException(status_code=404, detail="Decision not found.")
+    if (
+        user.role in {UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER}
+        and decision.decided_by != user.user_id
+    ):
+        raise CaseAuthorizationError()
     if decision.source_document_id is None:
         raise HTTPException(status_code=404, detail="Decision has no retained source document.")
 
     extraction = await store.get_document_extraction(decision.source_document_id)
     if extraction is None or extraction.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Document retention period has expired.")
-    return await _stream_document(extraction, storage)
+    return await _stream_document(extraction, storage, store, user)

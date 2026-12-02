@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from src.common.schemas import (
     DocumentFinancialCandidates,
+    DocumentIdentityEvidence,
     FinancialFigureCandidate,
     SignedFinancialFigureCandidate,
 )
@@ -58,6 +59,22 @@ def decoding_schema() -> dict[str, Any]:
     properties: dict[str, Any] = {
         "document_type": _nullable({"type": "string", "maxLength": 100}),
         "document_date": _nullable({"type": "string", "maxLength": 50}),
+        "identity": {
+            "type": "object",
+            "properties": {
+                "applicant_name": _nullable({"type": "string", "maxLength": 200}),
+                "pan": _nullable({"type": "string", "maxLength": 20}),
+                "date_of_birth": _nullable({"type": "string", "maxLength": 32}),
+                "pin_code": _nullable({"type": "string", "maxLength": 12}),
+                "address_state": _nullable({"type": "string", "maxLength": 100}),
+                "registered_entity_name": _nullable({"type": "string", "maxLength": 200}),
+            },
+            "required": [
+                "applicant_name", "pan", "date_of_birth", "pin_code",
+                "address_state", "registered_entity_name",
+            ],
+            "additionalProperties": False,
+        },
     }
     properties.update({name: figure for name in FIGURE_FIELDS})
     return {
@@ -125,6 +142,35 @@ def parse_candidates(
 
     figures: dict[str, FinancialFigureCandidate] = {}
     dropped: list[dict[str, str]] = []
+    identity_data = data.get("identity")
+    identity: DocumentIdentityEvidence
+    if isinstance(identity_data, dict):
+        identity_fields = {
+            key: _short_text(identity_data.get(key), limit)
+            for key, limit in (
+                ("applicant_name", 200),
+                ("pan", 20),
+                ("date_of_birth", 32),
+                ("pin_code", 12),
+                ("address_state", 100),
+                ("registered_entity_name", 200),
+            )
+        }
+        try:
+            identity = DocumentIdentityEvidence.model_validate(identity_fields)
+        except ValidationError as exc:
+            first = exc.errors(include_input=False)[0]
+            dropped.append({
+                "field": "identity",
+                "part": ".".join(str(part) for part in first["loc"]),
+                "error": first["type"],
+            })
+            identity = DocumentIdentityEvidence()
+    else:
+        identity = DocumentIdentityEvidence()
+        if identity_data is not None:
+            dropped.append({"field": "identity", "part": "", "error": "not_an_object"})
+
     for name, model in FIGURE_FIELDS.items():
         raw = data.get(name)
         if raw is None:
@@ -165,6 +211,7 @@ def parse_candidates(
     candidates = DocumentFinancialCandidates.model_validate({
         "document_type": _short_text(data.get("document_type"), 100),
         "document_date": _short_text(data.get("document_date"), 50),
+        "identity": identity.model_dump(),
         **{name: figure.model_dump() for name, figure in figures.items()},
     })
     return candidates, dropped

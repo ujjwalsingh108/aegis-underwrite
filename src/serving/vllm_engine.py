@@ -28,6 +28,19 @@ from src.serving.modal_app import app, app_volume, gpu_image
 logger = get_logger("vllm")
 
 
+def _log_memo_validation_failure(
+    error_type: type[BaseException], output_characters: int, correlation_id: str
+) -> None:
+    logger.warning(
+        "memo_schema_validation_failed",
+        extra={
+            "error_type": error_type.__name__,
+            "output_characters": output_characters,
+            "correlation_id": correlation_id,
+        },
+    )
+
+
 def _structured_output_kwargs(schema_str: str) -> dict[str, Any]:
     """Builds JSON-schema constrained decoding kwargs for whichever vLLM version is installed.
 
@@ -95,6 +108,7 @@ class UnderwritingLLMEngine:
         prompt: str,
         temperature: float = 0.1,
         max_tokens: int = 1024,
+        request_id: str | None = None,
     ) -> AsyncGenerator[str, None]:
         """Internal generator containing actual streaming inference logic via vLLM."""
         from vllm import SamplingParams
@@ -112,7 +126,7 @@ class UnderwritingLLMEngine:
             if self.has_lora else None
         )
 
-        request_id = str(uuid.uuid4())
+        request_id = request_id or str(uuid.uuid4())
         results_generator = self.engine.generate(
             prompt, sampling_params, request_id, lora_request=lora_request
         )
@@ -141,13 +155,17 @@ class UnderwritingLLMEngine:
         prompt: str,
         temperature: float = 0.0,
         max_tokens: int = 1024,
+        correlation_id: str | None = None,
     ) -> UnderwritingMemo:
         """
         Executes inference and strictly validates generated text against
         the UnderwritingMemo Pydantic schema.
         """
+        correlation_id = correlation_id or str(uuid.uuid4())
         raw_text_chunks = [
-            chunk async for chunk in self._stream_internal(prompt, temperature, max_tokens)
+            chunk async for chunk in self._stream_internal(
+                prompt, temperature, max_tokens, request_id=correlation_id
+            )
         ]
         full_output = "".join(raw_text_chunks).strip()
 
@@ -163,14 +181,9 @@ class UnderwritingLLMEngine:
             if "underwriting_memo" in parsed:
                 parsed = parsed["underwriting_memo"]
             return UnderwritingMemo.model_validate(parsed)
-        except Exception as e:
-            # Raw output can contain applicant PII: keep it in worker logs, not in the exception
-            # that propagates to the gateway (and potentially to clients).
-            logger.warning(
-                "memo_schema_validation_failed",
-                extra={"error": str(e)[:500], "raw_output": full_output[:2000]},
-            )
-            raise ValueError(f"LLM memo failed schema validation: {type(e).__name__}") from None
+        except Exception as exc:
+            _log_memo_validation_failure(type(exc), len(full_output), correlation_id)
+            raise ValueError(f"LLM memo failed schema validation: {type(exc).__name__}") from None
 
     @modal.exit()
     def cleanup_modal(self):
