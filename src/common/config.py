@@ -82,6 +82,10 @@ class AppSettings(BaseSettings):
     fraud_review_threshold: float = Field(default=0.40, gt=0, le=1)
     fraud_velocity_lookback_days: int = Field(default=90, ge=1, le=365)
     fraud_velocity_case_threshold: int = Field(default=3, ge=1, le=100)
+    ubo_provider_mode: Literal["local_graph", "rest"] = "local_graph"
+    ubo_provider_base_url: str | None = None
+    ubo_provider_api_key: SecretStr | None = None
+    ubo_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     document_retention_days: int = Field(
         default=90, ge=1, le=90,
         description="Days to retain source documents and extraction candidates (maximum 90)",
@@ -249,6 +253,13 @@ class AppSettings(BaseSettings):
                 or url.query or url.fragment
             ):
                 raise ValueError("FRAUD_PROVIDER_BASE_URL must be an HTTPS URL without credentials or query.")
+        if self.ubo_provider_base_url:
+            url = urlsplit(self.ubo_provider_base_url)
+            if (
+                url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.query or url.fragment
+            ):
+                raise ValueError("UBO_PROVIDER_BASE_URL must be an HTTPS URL without credentials or query.")
         if self.opensanctions_base_url and not self.opensanctions_base_url.startswith("https://"):
             raise ValueError("OPENSANCTIONS_BASE_URL must use HTTPS.")
         jwt_configured = any(

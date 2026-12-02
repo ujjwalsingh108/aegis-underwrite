@@ -142,6 +142,11 @@ class PipelineOrchestrator:
         ):
             raise SanctionsMatchNonOverridableError("A sanctions match cannot be overridden.")
         if result is not None and (
+            result.verification_type.value == "UBO"
+            and result.match_details.get("reason_code") == "UBO_SANCTIONS_MATCH"
+        ):
+            raise SanctionsMatchNonOverridableError("A UBO sanctions match cannot be cleared.")
+        if result is not None and (
             result.verification_type.value == "FRAUD" and result.status.value == "FAILED"
         ):
             raise FraudMatchNonOverridableError("Confirmed fraud cannot be overridden.")

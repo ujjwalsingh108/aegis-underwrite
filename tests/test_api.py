@@ -33,7 +33,13 @@ from src.common.schemas import (
     UnderwriteRequest,
     UnderwritingMemo,
 )
-from src.common.verification_schemas import VerificationStatus
+from src.common.verification_schemas import (
+    SourceTrustLevel,
+    VerificationRequest,
+    VerificationResult,
+    VerificationStatus,
+    VerificationType,
+)
 from src.engine.income_policy import IncomePolicyResult
 from src.engine.orchestrator import PipelineOrchestrator
 from src.vision.scanner import UnavailableMalwareScanner
@@ -874,6 +880,173 @@ def test_fraud_screening_locks_triage_and_idempotency(client, monkeypatch):
         "SELECT count(*) FROM security_audit_events WHERE case_id = $1 "
         "AND event_type = 'DOCUMENT_INTEGRITY_MISMATCH'", corrupt_case,
     ) == 1
+
+
+def test_ubo_verification_graph_idempotency_sanctions_lock_and_triage(client):
+    storage = _FakeDocumentStorage()
+    app.state.document_storage = storage
+
+    async def create_case(suffix, ubo_required=True, entity_type=EntityType.CORP):
+        store = app.state.store
+        now = datetime.now(timezone.utc)
+        case_id, document_id = str(uuid.uuid4()), str(uuid.uuid4())
+        content = _png_bytes()
+        object_key = f"verified/{document_id}/corporate.png"
+        storage.objects[object_key] = content
+        applicant_id = f"APP-UBO-{suffix}"
+        await store.create_application_case(ApplicationCase(
+            case_id=case_id, applicant_id=applicant_id, created_by="underwriter-a",
+            created_at=now, updated_at=now,
+        ))
+        await store.save_document_extraction(StoredDocumentExtraction(
+            document_id=document_id, uploaded_by="underwriter-a", filename="corporate.png",
+            content_type="image/png", object_key=object_key,
+            extracted_at=now, expires_at=now + timedelta(days=90),
+            candidates=DocumentFinancialCandidates(),
+            sha256_checksum=hashlib.sha256(content).hexdigest(),
+            byte_size=len(content), scan_status=DocumentScanStatus.CLEAN,
+        ))
+        await store.link_case_document(case_id, document_id)
+        await store.confirm_application_case(
+            case_id,
+            UnderwriteRequest(
+                applicant_id=applicant_id, entity_type=entity_type,
+                pan="ABCPS1234X" if entity_type == EntityType.INDIVIDUAL else None,
+                applicant_name="Example Person" if entity_type == EntityType.INDIVIDUAL else None,
+                requested_loan_amount=100000, stated_monthly_income=10000,
+                verified_monthly_income=10000, total_monthly_debt=1000, liquid_reserves=50000,
+            ),
+            confirmed_by="underwriter-a", currency="INR",
+            income_result=IncomePolicyResult(monthly_income=Decimal("10000")),
+            expected_document_ids=[document_id], confirmed_by_role="UNDERWRITER",
+        )
+        decoded_type = "INDIVIDUAL" if entity_type == EntityType.INDIVIDUAL else "COMPANY"
+        await store.update_case_kyc_metadata(case_id, decoded_type, ubo_required)
+        verification_request = VerificationRequest(
+            case_id=case_id, applicant_id=applicant_id, verification_type=VerificationType.KYC,
+            requested_attributes={"snapshot_id": "snapshot"},
+            requesting_service="test", requested_at=now, idempotency_key=f"kyc-{suffix}",
+        )
+        persisted = await store.create_verification_request(verification_request)
+        await store.append_verification_result(VerificationResult(
+            case_id=case_id, verification_request_id=persisted.verification_request_id,
+            verification_type=VerificationType.KYC, provider_id="local-indian-kyc-v1",
+            adapter_version="1", status=VerificationStatus.VERIFIED,
+            checked_at=now, expires_at=now + timedelta(days=90),
+            source_trust_level=SourceTrustLevel.SYSTEM_DETERMINISTIC,
+            normalization_metadata={"classification_source": "PAN_STRUCTURAL_ONLY"},
+        ))
+        return case_id, document_id, applicant_id
+
+    def graph_for(document_id, owner_name="Example Owner", owner_dob="1980-01-01",
+                  owner_pan="ABCPD1234F"):
+        return {
+            "root_entity_id": "applicant",
+            "nodes": [
+                {"node_id": "applicant", "node_type": "ENTITY", "full_name": "Applicant Co", "pan": "CIN123"},
+                {
+                    "node_id": "ubo", "node_type": "INDIVIDUAL", "full_name": owner_name,
+                    "pan": owner_pan, "date_of_birth": owner_dob, "nationality": "IN",
+                },
+                {
+                    "node_id": "other", "node_type": "INDIVIDUAL", "full_name": "Other Person",
+                    "pan": "ABCPD5678F", "date_of_birth": "1982-02-02", "nationality": "IN",
+                },
+            ],
+            "edges": [
+                {"owner_node_id": "ubo", "owned_entity_node_id": "applicant",
+                 "ownership_pct": 20, "evidence_document_id": document_id},
+                {"owner_node_id": "other", "owned_entity_node_id": "applicant",
+                 "ownership_pct": 80, "evidence_document_id": document_id},
+            ],
+        }
+
+    company_case, document_id, _ = client.portal.call(create_case, "COMPANY")
+    url = f"/cases/{company_case}/verifications/ubo"
+    payload = {"idempotency_key": "ubo-company-1", "ownership_graph": graph_for(document_id)}
+    response = client.post(url, json=payload, headers=UNDERWRITER)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "VERIFIED"
+    assert result["provider_id"] == "local-ubo-graph-v1"
+    assert client.post(url, json=payload, headers=UNDERWRITER).json() == result
+    assert client.post(url, json=payload, headers=UNDERWRITER_B).status_code == 403
+    owner = client.portal.call(
+        app.state.store.pool.fetchrow,
+        "SELECT full_name, pan_masked, pan_sha256, effective_ownership_pct, ownership_type, "
+        "watchlist_status FROM case_beneficial_owners WHERE case_id = $1 AND full_name = $2",
+        company_case, "Example Owner",
+    )
+    assert owner["pan_masked"] == "XXXXX1234F"
+    assert owner["pan_sha256"] == hashlib.sha256(b"ABCPD1234F").hexdigest()
+    assert owner["effective_ownership_pct"] == 20
+    assert owner["ownership_type"] == "DIRECT" and owner["watchlist_status"] == "CLEAR"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT count(*) FROM verification_requests WHERE case_id = $1 AND verification_type = 'UBO'",
+        company_case,
+    ) == 1
+
+    individual_case, _, _ = client.portal.call(
+        create_case, "INDIVIDUAL", False, EntityType.INDIVIDUAL,
+    )
+    not_required = client.post(
+        f"/cases/{individual_case}/verifications/ubo",
+        json={"idempotency_key": "ubo-individual"}, headers=UNDERWRITER,
+    )
+    assert not_required.status_code == 200
+    assert not_required.json()["status"] == "VERIFIED"
+    assert not_required.json()["match_details"]["reason_code"] == "UBO_NOT_REQUIRED_FOR_ENTITY_CLASS"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT count(*) FROM case_beneficial_owners WHERE case_id = $1", individual_case,
+    ) == 0
+
+    sanctions_case, sanctions_doc, _ = client.portal.call(create_case, "SANCTIONS")
+    sanctions_graph = graph_for(sanctions_doc, "Test Sanctioned Person", "1970-01-02")
+    hit = client.post(
+        f"/cases/{sanctions_case}/verifications/ubo",
+        json={"idempotency_key": "ubo-sanctions", "ownership_graph": sanctions_graph},
+        headers=UNDERWRITER,
+    )
+    assert hit.status_code == 200
+    assert hit.json()["status"] == "FAILED"
+    assert hit.json()["match_details"]["reason_code"] == "UBO_SANCTIONS_MATCH"
+    protection = client.portal.call(
+        app.state.store.pool.fetchrow,
+        "SELECT protection_type, reason_code FROM case_protected_rejections WHERE case_id = $1",
+        sanctions_case,
+    )
+    assert protection["protection_type"] == "SANCTIONS_MATCH"
+    assert protection["reason_code"] == "UBO_SANCTIONS_MATCH"
+    assert client.post(f"/cases/{sanctions_case}/reopen", headers=ADMIN).status_code == 409
+    triage_url = (
+        f"/cases/{sanctions_case}/verifications/{hit.json()['verification_result_id']}/triage"
+    )
+    denied = client.post(
+        triage_url,
+        json={"decision": "CLEAR_FALSE_POSITIVE", "rationale": "reviewed"},
+        headers=ADMIN,
+    )
+    assert denied.status_code == 409
+    assert denied.json()["detail"]["code"] == "sanctions_match_non_overridable"
+
+    pep_case, pep_doc, _ = client.portal.call(create_case, "PEP")
+    pep_graph = graph_for(pep_doc, "Test Public Office Holder")
+    pep = client.post(
+        f"/cases/{pep_case}/verifications/ubo",
+        json={"idempotency_key": "ubo-pep", "ownership_graph": pep_graph},
+        headers=UNDERWRITER,
+    )
+    assert pep.status_code == 200 and pep.json()["status"] == "NEEDS_REVIEW"
+    pep_triage = (
+        f"/cases/{pep_case}/verifications/{pep.json()['verification_result_id']}/triage"
+    )
+    assert client.post(
+        pep_triage,
+        json={"decision": "CONFIRM_SMO_OR_GAP", "rationale": "compliance review"},
+        headers=SENIOR,
+    ).json()["review_status"] == "CLEARED_BY_COMPLIANCE"
 
 
 def test_clean_upload_is_promoted_and_checksum_is_enforced(client, monkeypatch):

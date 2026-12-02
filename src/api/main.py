@@ -54,11 +54,13 @@ from src.common.schemas import (
     StoredDocumentExtraction,
     UnderwritingDecision,
 )
+from src.common.ubo_schemas import UBOVerificationTrigger
 from src.common.verification_schemas import (
     KYCVerificationTrigger,
     ScreeningTriageRequest,
     VerificationRequest,
     VerificationResult,
+    VerificationReviewStatus,
     VerificationStatus,
     VerificationType,
 )
@@ -96,6 +98,7 @@ from src.engine.orchestrator import (
     income_evidence_references,
 )
 from src.engine.sanctions_pep import screening_adapter
+from src.engine.ubo_verification import screen_resolved_owners, ubo_adapter
 from src.vision.document_service import (
     DocumentObjectStorage,
     DocumentPageLimitExceededError,
@@ -919,6 +922,201 @@ async def verify_case_fraud(
         raise HTTPException(
             status_code=503,
             detail={"code": "fraud_assessment_unavailable", "message": "Fraud assessment is unavailable."},
+        )
+    return result
+
+
+@app.post(
+    "/cases/{case_id}/verifications/ubo",
+    response_model=VerificationResult,
+    tags=["verifications"],
+    dependencies=[Depends(enforce_rate_limit)],
+)
+async def verify_case_ubo(
+    case_id: str,
+    request: UBOVerificationTrigger,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+) -> VerificationResult:
+    case = await _authorized_case(case_id, user, store)
+    if case.state != ApplicationCaseState.CONFIRMED:
+        raise ApplicationCaseStateError("UBO verification requires a confirmed case.")
+    snapshot = await store.get_case_snapshot(case_id)
+    if snapshot is None:
+        raise ApplicationCaseStateError("UBO verification requires an active snapshot.")
+    if case.decoded_entity_type is None:
+        raise ApplicationCaseStateError("KYC entity classification must be completed first.")
+    now = datetime.now(timezone.utc)
+    latest = await store.list_latest_verification_results(case_id)
+    kyc_result = next(
+        (item for item in latest if item.verification_type == VerificationType.KYC), None
+    )
+    if (
+        kyc_result is None
+        or kyc_result.status != VerificationStatus.VERIFIED
+        or kyc_result.expires_at <= now
+        or kyc_result.source_trust_level.value == "UNTRUSTED"
+    ):
+        raise ApplicationCaseStateError("A fresh, verified KYC result is required before UBO checks.")
+
+    graph_json = (
+        request.ownership_graph.model_dump(mode="json")
+        if request.ownership_graph is not None else None
+    )
+    context_sha = hashlib.sha256(
+        json.dumps(graph_json, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    verification_request = VerificationRequest(
+        case_id=case_id,
+        applicant_id=case.applicant_id,
+        verification_type=VerificationType.UBO,
+        requested_attributes={
+            "snapshot_id": snapshot.snapshot_id,
+            "context_sha256": context_sha,
+        },
+        requesting_service="underwriting-api",
+        requested_at=now,
+        idempotency_key=request.idempotency_key,
+        provider_routing_metadata={"initiator_user_id": user.user_id},
+    )
+    result: VerificationResult
+    async with store.screening_transaction(case_id, snapshot.snapshot_id):
+        persisted = await store.create_verification_request(verification_request)
+        existing_result = await store.get_verification_result_for_request(
+            case_id, persisted.verification_request_id
+        )
+        if existing_result is None:
+            owner_records: tuple[dict, ...] = ()
+            evidence_ids: set[str] = set()
+            if case.ubo_required:
+                linked = await store.list_case_documents(case_id)
+                clean_by_id = {
+                    item.document.document_id: item.document
+                    for item in linked
+                    if item.document.scan_status == DocumentScanStatus.CLEAN
+                    and item.document.expires_at > now
+                }
+                if (
+                    not clean_by_id
+                    or set(clean_by_id) != set(snapshot.document_ids)
+                    or request.ownership_graph is None
+                    or any(
+                        edge.evidence_document_id not in clean_by_id
+                        for edge in request.ownership_graph.edges
+                    )
+                ):
+                    assessment = ubo_adapter(settings).failed_assessment(
+                        persisted, "MISSING_CLEAN_UBO_EVIDENCE"
+                        if not clean_by_id or set(clean_by_id) != set(snapshot.document_ids)
+                        else "MISSING_OWNERSHIP_GRAPH",
+                    )
+                else:
+                    try:
+                        for extraction in clean_by_id.values():
+                            await _read_clean_document(
+                                extraction, storage, store, user, case_id=case_id
+                            )
+                        evidence_ids = set(clean_by_id)
+                        assessment = await ubo_adapter(settings).assess_graph(
+                            persisted, request.ownership_graph,
+                            case.decoded_entity_type, required=True,
+                        )
+                    except HTTPException as exc:
+                        if exc.status_code == 503:
+                            assessment = ubo_adapter(settings).failed_assessment(
+                                persisted, "UBO_DOCUMENT_STORAGE_UNAVAILABLE"
+                            )
+                        else:
+                            raise
+                result, owner_records = assessment.result, assessment.owners
+                if owner_records and result.status != VerificationStatus.FAILED:
+                    watchlist_status, watchlist_reason, owner_records = await screen_resolved_owners(
+                        persisted, owner_records, settings
+                    )
+                    if watchlist_reason:
+                        reason_codes = set(result.match_details.get("reason_codes", []))
+                        reason_codes.add(watchlist_reason)
+                        status = (
+                            VerificationStatus.FAILED
+                            if watchlist_status == VerificationStatus.FAILED
+                            else watchlist_status
+                        )
+                        result = result.model_copy(update={
+                            "status": status,
+                            "review_status": (
+                                VerificationReviewStatus.CONFIRMED
+                                if watchlist_reason == "UBO_SANCTIONS_MATCH"
+                                else VerificationReviewStatus.NEEDS_REVIEW
+                                if status == VerificationStatus.NEEDS_REVIEW
+                                else VerificationReviewStatus.NOT_REQUIRED
+                            ),
+                            "expires_at": (
+                                result.checked_at + timedelta(minutes=5)
+                                if status == VerificationStatus.UNAVAILABLE
+                                else result.expires_at
+                            ),
+                            "match_details": {
+                                **result.match_details,
+                                "reason_codes": sorted(reason_codes),
+                                "reason_code": watchlist_reason,
+                            },
+                        })
+            else:
+                assessment = await ubo_adapter(settings).assess_graph(
+                    persisted, request.ownership_graph,
+                    case.decoded_entity_type, required=False,
+                )
+                result, owner_records = assessment.result, assessment.owners
+
+            if evidence_ids:
+                result = result.model_copy(update={"evidence_refs": sorted(evidence_ids)})
+            result = await store.append_verification_result(result)
+            if owner_records:
+                persistent_owners = []
+                for owner in owner_records:
+                    persistent_owners.append({
+                        "owner_id": str(uuid.uuid5(
+                            uuid.NAMESPACE_URL,
+                            f"{result.verification_result_id}:{owner['node_id']}",
+                        )),
+                        **{
+                            key: value for key, value in owner.items()
+                            if key in {
+                            "full_name", "pan_masked", "pan_sha256", "dob",
+                            "nationality", "ownership_type", "effective_ownership_pct",
+                            "chain_depth", "watchlist_status",
+                            }
+                        },
+                    })
+                await store.save_case_beneficial_owners(
+                    case_id, result.verification_result_id, persistent_owners
+                )
+            await store.append_security_audit_event(SecurityAuditEvent(
+                event_id=str(uuid.uuid4()),
+                event_type="UBO_VERIFICATION_COMPLETED",
+                actor_user_id=user.user_id,
+                actor_role=user.role,
+                case_id=case_id,
+                target_id=result.verification_result_id,
+                outcome=result.status.value,
+                mfa_verified=user.mfa_verified,
+                request_id=request_id_ctx.get(),
+                metadata={
+                    "provider_id": result.provider_id,
+                    "reason_codes": result.match_details.get("reason_codes", []),
+                    "resolved_ubo_count": len(owner_records),
+                    "ubo_required": case.ubo_required,
+                },
+                created_at=result.checked_at,
+            ))
+        else:
+            result = existing_result
+    if result.status in {VerificationStatus.ERROR, VerificationStatus.UNAVAILABLE}:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "ubo_verification_unavailable", "message": "UBO verification is unavailable."},
         )
     return result
 

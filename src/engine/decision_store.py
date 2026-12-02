@@ -179,6 +179,9 @@ class DecisionRepository(Protocol):
         reviewer_user_id: str, reviewer_role: UserRole, mfa_verified: bool,
         request_id: str | None,
     ) -> VerificationResult: ...
+    async def save_case_beneficial_owners(
+        self, case_id: str, verification_result_id: str, owners: list[dict[str, Any]],
+    ) -> None: ...
     async def get(
         self, decision_id: str, *, visible_to_user_id: str | None = None
     ) -> DecisionRecord | None: ...
@@ -471,7 +474,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0007_fraud_assessment":
+        if version != "0008_ubo_verification":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -1257,7 +1260,9 @@ class PostgresDecisionStore:
         self, result: VerificationResult
     ) -> VerificationResult:
         async with self._verification_transaction() as conn:
-            if result.verification_type in {VerificationType.SANCTIONS, VerificationType.FRAUD}:
+            if result.verification_type in {
+                VerificationType.SANCTIONS, VerificationType.FRAUD, VerificationType.UBO,
+            }:
                 await self._lock_case(conn, result.case_id)
             request = await conn.fetchrow(
                 """
@@ -1390,6 +1395,21 @@ class PostgresDecisionStore:
                     "VALUES ($1, 'FRAUD', 'CONFIRMED_FRAUD') ON CONFLICT (case_id) DO NOTHING",
                     result.case_id,
                 )
+            reason_code = result.match_details.get("reason_code")
+            if (
+                result.verification_type == VerificationType.UBO
+                and reason_code == "UBO_SANCTIONS_MATCH"
+                and result.source_trust_level != "UNTRUSTED"
+            ):
+                await conn.execute(
+                    """
+                    INSERT INTO case_protected_rejections (case_id, protection_type, reason_code)
+                    VALUES ($1, 'SANCTIONS_MATCH', 'UBO_SANCTIONS_MATCH')
+                    ON CONFLICT (case_id) DO UPDATE
+                    SET protection_type = 'SANCTIONS_MATCH', reason_code = 'UBO_SANCTIONS_MATCH'
+                    """,
+                    result.case_id,
+                )
             return result
 
     async def get_verification_result_for_request(
@@ -1459,14 +1479,23 @@ class PostgresDecisionStore:
             result = self._verification_result_from_row(row)
             if result.verification_type == VerificationType.SANCTIONS and result.status == VerificationStatus.MATCH:
                 raise SanctionsMatchNonOverridableError("A sanctions match cannot be overridden.")
+            if (
+                result.verification_type == VerificationType.UBO
+                and result.match_details.get("reason_code") == "UBO_SANCTIONS_MATCH"
+            ):
+                raise SanctionsMatchNonOverridableError("A UBO sanctions match cannot be cleared.")
             if result.verification_type == VerificationType.FRAUD and result.status == VerificationStatus.FAILED:
                 raise FraudMatchNonOverridableError("Confirmed fraud cannot be overridden.")
             if reviewer_user_id in {case.created_by, row["initiator"]}:
                 raise MakerCheckerSeparationError("Case creator and screening initiator cannot triage.")
-            if result.verification_type not in {VerificationType.SANCTIONS, VerificationType.PEP, VerificationType.FRAUD}:
+            if result.verification_type not in {
+                VerificationType.SANCTIONS, VerificationType.PEP,
+                VerificationType.FRAUD, VerificationType.UBO,
+            }:
                 raise MakerCheckerStateError("Only screening results can be triaged.")
             expected_status = (
                 VerificationStatus.NEEDS_REVIEW if result.verification_type == VerificationType.FRAUD
+                or result.verification_type == VerificationType.UBO
                 else VerificationStatus.POTENTIAL_MATCH
             )
             if result.status != expected_status or result.review_status not in {
@@ -1477,20 +1506,25 @@ class PostgresDecisionStore:
                 raise MakerCheckerStateError("PEP due diligence requires a PEP result.")
             if result.verification_type == VerificationType.FRAUD:
                 valid_decisions = {"CLEAR_FALSE_POSITIVE", "CONFIRM_FRAUD"}
+            elif result.verification_type == VerificationType.UBO:
+                valid_decisions = {"CLEAR_FALSE_POSITIVE", "CONFIRM_SMO_OR_GAP", "REJECT_UBO"}
             else:
                 valid_decisions = {"CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH"}
             if decision not in valid_decisions:
                 raise MakerCheckerStateError("Invalid triage decision.")
             new_status = (
                 VerificationStatus.FAILED if decision == "CONFIRM_FRAUD"
+                or decision == "REJECT_UBO"
                 else VerificationStatus.MATCH if decision == "CONFIRM_MATCH"
                 else result.status
             )
             review_status = (
                 VerificationReviewStatus.CLEARED_BY_COMPLIANCE
-                if decision == "CLEAR_FALSE_POSITIVE"
+                if decision in {"CLEAR_FALSE_POSITIVE", "CONFIRM_SMO_OR_GAP"}
                 else VerificationReviewStatus.CONFIRMED_FRAUD
                 if decision == "CONFIRM_FRAUD"
+                else VerificationReviewStatus.REJECTED
+                if decision == "REJECT_UBO"
                 else VerificationReviewStatus.CONFIRMED
             )
             now = datetime.now(timezone.utc)
@@ -1544,6 +1578,26 @@ class PostgresDecisionStore:
                 )
             )
             return result.model_copy(update={"status": new_status, "review_status": review_status})
+
+    async def save_case_beneficial_owners(
+        self, case_id: str, verification_result_id: str, owners: list[dict[str, Any]],
+    ) -> None:
+        async with self._verification_transaction() as conn:
+            for owner in owners:
+                await conn.execute(
+                    """
+                    INSERT INTO case_beneficial_owners (
+                        owner_id, case_id, verification_result_id, full_name, pan_masked,
+                        pan_sha256, dob, nationality, ownership_type, effective_ownership_pct,
+                        chain_depth, watchlist_status, created_at
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                    """,
+                    owner["owner_id"], case_id, verification_result_id, owner["full_name"],
+                    owner["pan_masked"], owner["pan_sha256"], owner["dob"],
+                    owner["nationality"], owner["ownership_type"],
+                    owner["effective_ownership_pct"], owner["chain_depth"],
+                    owner["watchlist_status"], datetime.now(timezone.utc),
+                )
 
     async def list_latest_verification_results(
         self, case_id: str

@@ -203,7 +203,10 @@ class KYCVerificationTrigger(BaseModel):
 class ScreeningTriageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    decision: Literal["CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH", "CONFIRM_FRAUD"]
+    decision: Literal[
+        "CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH", "CONFIRM_FRAUD",
+        "CONFIRM_SMO_OR_GAP", "REJECT_UBO",
+    ]
     rationale: str = Field(..., min_length=1, max_length=2000)
 
     @model_validator(mode="after")

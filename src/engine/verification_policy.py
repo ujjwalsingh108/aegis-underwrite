@@ -158,6 +158,14 @@ class VerificationPolicyService:
                 and result.adapter_version == "1"
                 and settings.environment in {"development", "test"}
                 and result.normalization_metadata.get("assessment_source") == "LOCAL_FORENSICS"
+            ) or (
+                result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
+                and result.verification_type == VerificationType.UBO
+                and result.provider_id == "local-ubo-graph-v1"
+                and result.adapter_version == "1"
+                and settings.environment in {"development", "test"}
+                and result.normalization_metadata.get("resolution_source")
+                == "LOCAL_PMLA_RULE_9_3"
             )
             if not trusted:
                 untrusted.append(verification_type)
@@ -168,6 +176,8 @@ class VerificationPolicyService:
                     verification_type in {VerificationType.SANCTIONS, VerificationType.PEP}
                     and result.status == VerificationStatus.POTENTIAL_MATCH
                     or verification_type == VerificationType.FRAUD
+                    and result.status == VerificationStatus.NEEDS_REVIEW
+                    or verification_type == VerificationType.UBO
                     and result.status == VerificationStatus.NEEDS_REVIEW
                 )
                 and result.review_status == VerificationReviewStatus.CLEARED_BY_COMPLIANCE
