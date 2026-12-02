@@ -71,6 +71,7 @@ from src.engine.decision_store import (
     DocumentExtractionNotConfirmableError,
     DocumentExtractionNotFoundError,
     DocumentNotCleanError,
+    FraudMatchNonOverridableError,
     IdentityConflictError,
     IdentityLastAdminError,
     IdentityNotFoundError,
@@ -82,6 +83,7 @@ from src.engine.decision_store import (
     VerificationRequestNotFoundError,
     create_decision_store,
 )
+from src.engine.fraud_assessment import ForensicDocument, fraud_adapter
 from src.engine.kyc_local import (
     DeterministicIndianKYCAdapter,
     build_kyc_attributes,
@@ -268,6 +270,16 @@ async def sanctions_non_overridable_handler(
     return JSONResponse(
         status_code=409,
         content={"detail": {"code": "sanctions_match_non_overridable", "message": str(exc)}},
+    )
+
+
+@app.exception_handler(FraudMatchNonOverridableError)
+async def fraud_non_overridable_handler(
+    request: Request, exc: FraudMatchNonOverridableError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": {"code": "fraud_match_non_overridable", "message": str(exc)}},
     )
 
 
@@ -833,6 +845,82 @@ async def verify_case_sanctions_pep(
             detail={"code": "screening_unavailable", "message": "Screening is unavailable."},
         )
     return results
+
+
+@app.post(
+    "/cases/{case_id}/verifications/fraud",
+    response_model=VerificationResult,
+    tags=["verifications"],
+    dependencies=[Depends(enforce_rate_limit)],
+)
+async def verify_case_fraud(
+    case_id: str,
+    request: KYCVerificationTrigger,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+) -> VerificationResult:
+    case = await _authorized_case(case_id, user, store)
+    if case.state != ApplicationCaseState.CONFIRMED:
+        raise ApplicationCaseStateError("Fraud assessment requires a confirmed case.")
+    snapshot = await store.get_case_snapshot(case_id)
+    if snapshot is None:
+        raise ApplicationCaseStateError("Fraud assessment requires an active snapshot.")
+
+    async with store.screening_transaction(case_id, snapshot.snapshot_id):
+        verification_request = VerificationRequest(
+            case_id=case_id, applicant_id=case.applicant_id,
+            verification_type=VerificationType.FRAUD,
+            requested_attributes={"snapshot_id": snapshot.snapshot_id},
+            requesting_service="underwriting-api", requested_at=datetime.now(timezone.utc),
+            idempotency_key=request.idempotency_key,
+            provider_routing_metadata={"initiator_user_id": user.user_id},
+        )
+        persisted = await store.create_verification_request(verification_request)
+        result = await store.get_verification_result_for_request(
+            case_id, persisted.verification_request_id
+        )
+        if result is None:
+            linked = await store.list_case_documents(case_id)
+            documents: list[ForensicDocument] = []
+            if linked and {item.document.document_id for item in linked} == set(snapshot.document_ids):
+                try:
+                    for item in linked:
+                        document = item.document
+                        content = await _read_clean_document(
+                            document, storage, store, user, case_id=case_id
+                        )
+                        if document.sha256_checksum is None:
+                            raise HTTPException(status_code=409, detail="Document checksum is missing.")
+                        documents.append(ForensicDocument(
+                            document.document_id, document.content_type,
+                            document.sha256_checksum, content,
+                        ))
+                except HTTPException:
+                    documents = []
+            history = (
+                await store.fraud_history_signals(
+                    case_id, case.applicant_id, settings.fraud_velocity_lookback_days,
+                    settings.fraud_velocity_case_threshold,
+                )
+                if documents else []
+            )
+            result = await fraud_adapter(settings, documents, history).verify(persisted)
+            result = await store.append_verification_result(result)
+            await store.append_security_audit_event(SecurityAuditEvent(
+                event_id=str(uuid.uuid4()), event_type="FRAUD_ASSESSMENT_COMPLETED",
+                actor_user_id=user.user_id, actor_role=user.role, case_id=case_id,
+                target_id=result.verification_result_id, outcome=result.status.value,
+                mfa_verified=user.mfa_verified, request_id=request_id_ctx.get(),
+                metadata={"provider_id": result.provider_id},
+                created_at=result.checked_at,
+            ))
+    if result.status in {VerificationStatus.ERROR, VerificationStatus.UNAVAILABLE}:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "fraud_assessment_unavailable", "message": "Fraud assessment is unavailable."},
+        )
+    return result
 
 
 @app.post(

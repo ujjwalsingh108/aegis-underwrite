@@ -68,7 +68,7 @@ def _passing_results(
         VerificationType.KYC: VerificationStatus.VERIFIED,
         VerificationType.SANCTIONS: VerificationStatus.CLEAR,
         VerificationType.PEP: VerificationStatus.CLEAR,
-        VerificationType.FRAUD: VerificationStatus.CLEAR,
+        VerificationType.FRAUD: VerificationStatus.VERIFIED,
         VerificationType.UBO: VerificationStatus.VERIFIED,
     }
     return [_result(check, passing[check]) for check in required]

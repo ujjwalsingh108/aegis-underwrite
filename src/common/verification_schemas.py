@@ -38,6 +38,7 @@ class VerificationReviewStatus(str, Enum):
     PENDING = "PENDING"
     NEEDS_REVIEW = "NEEDS_REVIEW"
     CONFIRMED = "CONFIRMED"
+    CONFIRMED_FRAUD = "CONFIRMED_FRAUD"
     REJECTED = "REJECTED"
     CLEARED_BY_COMPLIANCE = "CLEARED_BY_COMPLIANCE"
 
@@ -87,6 +88,7 @@ PERMITTED_STATUSES: dict[VerificationType, frozenset[VerificationStatus]] = {
     VerificationType.FRAUD: frozenset(
         {
             VerificationStatus.PENDING,
+            VerificationStatus.VERIFIED,
             VerificationStatus.CLEAR,
             VerificationStatus.MATCH,
             VerificationStatus.POTENTIAL_MATCH,
@@ -201,7 +203,7 @@ class KYCVerificationTrigger(BaseModel):
 class ScreeningTriageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    decision: Literal["CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH"]
+    decision: Literal["CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH", "CONFIRM_FRAUD"]
     rationale: str = Field(..., min_length=1, max_length=2000)
 
     @model_validator(mode="after")

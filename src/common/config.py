@@ -6,6 +6,7 @@ so a malformed or insecure deployment fails fast at startup instead of mid-reque
 """
 
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -73,6 +74,14 @@ class AppSettings(BaseSettings):
     sanctions_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     sanctions_match_threshold: float = Field(default=0.85, gt=0, le=1)
     sanctions_potential_match_threshold: float = Field(default=0.65, gt=0, le=1)
+    fraud_provider_mode: Literal["local_forensics", "rest"] = "local_forensics"
+    fraud_provider_base_url: str | None = None
+    fraud_provider_api_key: SecretStr | None = None
+    fraud_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    fraud_confirmed_threshold: float = Field(default=0.80, gt=0, le=1)
+    fraud_review_threshold: float = Field(default=0.40, gt=0, le=1)
+    fraud_velocity_lookback_days: int = Field(default=90, ge=1, le=365)
+    fraud_velocity_case_threshold: int = Field(default=3, ge=1, le=100)
     document_retention_days: int = Field(
         default=90, ge=1, le=90,
         description="Days to retain source documents and extraction candidates (maximum 90)",
@@ -231,6 +240,15 @@ class AppSettings(BaseSettings):
     def _validate_security(self) -> "AppSettings":
         if self.sanctions_potential_match_threshold >= self.sanctions_match_threshold:
             raise ValueError("The potential match threshold must be lower than the match threshold.")
+        if self.fraud_review_threshold >= self.fraud_confirmed_threshold:
+            raise ValueError("The fraud review threshold must be lower than the confirmed threshold.")
+        if self.fraud_provider_base_url:
+            url = urlsplit(self.fraud_provider_base_url)
+            if (
+                url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.query or url.fragment
+            ):
+                raise ValueError("FRAUD_PROVIDER_BASE_URL must be an HTTPS URL without credentials or query.")
         if self.opensanctions_base_url and not self.opensanctions_base_url.startswith("https://"):
             raise ValueError("OPENSANCTIONS_BASE_URL must use HTTPS.")
         jwt_configured = any(

@@ -54,7 +54,7 @@ class VerificationPolicyService:
         VerificationType.KYC: VerificationStatus.VERIFIED,
         VerificationType.SANCTIONS: VerificationStatus.CLEAR,
         VerificationType.PEP: VerificationStatus.CLEAR,
-        VerificationType.FRAUD: VerificationStatus.CLEAR,
+        VerificationType.FRAUD: VerificationStatus.VERIFIED,
         VerificationType.UBO: VerificationStatus.VERIFIED,
     }
 
@@ -151,14 +151,25 @@ class VerificationPolicyService:
                 and settings.environment in {"development", "test"}
                 and result.normalization_metadata.get("watchlist_source")
                 == "SYNTHETIC_TEST_FIXTURE"
+            ) or (
+                result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
+                and result.verification_type == VerificationType.FRAUD
+                and result.provider_id == "local-fraud-forensics-v1"
+                and result.adapter_version == "1"
+                and settings.environment in {"development", "test"}
+                and result.normalization_metadata.get("assessment_source") == "LOCAL_FORENSICS"
             )
             if not trusted:
                 untrusted.append(verification_type)
             if result.checked_at > checked_at or result.expires_at <= checked_at:
                 stale.append(verification_type)
             cleared_potential = (
-                verification_type in {VerificationType.SANCTIONS, VerificationType.PEP}
-                and result.status == VerificationStatus.POTENTIAL_MATCH
+                (
+                    verification_type in {VerificationType.SANCTIONS, VerificationType.PEP}
+                    and result.status == VerificationStatus.POTENTIAL_MATCH
+                    or verification_type == VerificationType.FRAUD
+                    and result.status == VerificationStatus.NEEDS_REVIEW
+                )
                 and result.review_status == VerificationReviewStatus.CLEARED_BY_COMPLIANCE
             )
             if not cleared_potential and (result.status in {
@@ -196,13 +207,14 @@ class VerificationPolicyService:
     def is_protected_rejection(results: list[VerificationResult]) -> bool:
         """A normalized fraud/sanctions/PEP match is never eligible for reviewer override."""
         return any(
-            result.source_trust_level == SourceTrustLevel.SERVER_NORMALIZED
-            and result.status == VerificationStatus.MATCH
-            and result.verification_type
-            in {
-                VerificationType.SANCTIONS,
-                VerificationType.PEP,
-                VerificationType.FRAUD,
-            }
+            result.source_trust_level != SourceTrustLevel.UNTRUSTED
+            and (
+                result.status == VerificationStatus.MATCH
+                and result.verification_type in {
+                    VerificationType.SANCTIONS, VerificationType.PEP, VerificationType.FRAUD
+                }
+                or result.status == VerificationStatus.FAILED
+                and result.verification_type == VerificationType.FRAUD
+            )
             for result in results
         )

@@ -52,6 +52,7 @@ from src.common.verification_schemas import (
     VerificationType,
     is_valid_status_transition,
 )
+from src.engine.fraud_assessment import FraudSignal
 from src.engine.income_policy import (
     BusinessIncomeEvidence,
     IncomePolicyResult,
@@ -130,6 +131,9 @@ class DecisionRepository(Protocol):
     async def get_verification_result_for_request(
         self, case_id: str, request_id: str
     ) -> VerificationResult | None: ...
+    async def get_verification_result(
+        self, case_id: str, result_id: str
+    ) -> VerificationResult | None: ...
     async def list_latest_verification_results(
         self, case_id: str
     ) -> list[VerificationResult]: ...
@@ -167,6 +171,9 @@ class DecisionRepository(Protocol):
     def screening_transaction(
         self, case_id: str, snapshot_id: str
     ) -> AbstractAsyncContextManager[None]: ...
+    async def fraud_history_signals(
+        self, case_id: str, applicant_id: str, lookback_days: int, velocity_threshold: int,
+    ) -> list[FraudSignal]: ...
     async def triage_screening_result(
         self, case_id: str, result_id: str, decision: str, rationale: str,
         reviewer_user_id: str, reviewer_role: UserRole, mfa_verified: bool,
@@ -224,6 +231,10 @@ class VerificationIdempotencyConflictError(Exception):
 
 class SanctionsMatchNonOverridableError(Exception):
     """A confirmed sanctions match cannot be cleared or overridden."""
+
+
+class FraudMatchNonOverridableError(Exception):
+    """A confirmed fraud result cannot be cleared or overridden."""
 
 
 class InvalidVerificationTransitionError(Exception):
@@ -460,7 +471,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0006_sanctions_pep_screening":
+        if version != "0007_fraud_assessment":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -535,7 +546,8 @@ class PostgresDecisionStore:
         )
 
     async def update_document_extraction(self, record: StoredDocumentExtraction) -> None:
-        result = await self.pool.execute(
+        executor = self._screening_connection.get() or self.pool
+        result = await executor.execute(
             "UPDATE document_extractions SET filename = $2, content_type = $3, object_key = $4, "
             "extracted_at = $5, expires_at = $6, candidates = $7::jsonb, status = $8, "
             "decision_id = $9, sha256_checksum = $10, byte_size = $11, scan_status = $12, "
@@ -804,21 +816,81 @@ class PostgresDecisionStore:
             )
 
     async def list_case_documents(self, case_id: str) -> list[CaseDocument]:
-        if await self.get_application_case(case_id) is None:
+        conn = self._screening_connection.get()
+        if conn is None and await self.get_application_case(case_id) is None:
             raise ApplicationCaseNotFoundError(case_id)
-        rows = await self.pool.fetch(
+        executor = conn or self.pool
+        rows = await executor.fetch(
             "SELECT d.document_id, d.uploaded_by, d.filename, d.content_type, d.object_key, "
             "d.extracted_at, d.expires_at, d.candidates::text AS candidates_json, d.status, "
             "d.decision_id, d.sha256_checksum, d.byte_size, d.scan_status, d.scanner_version, "
             "d.scan_threat_name, d.scanned_at, d.quarantine_object_key, c.linked_at FROM case_documents c "
             "JOIN document_extractions d ON d.document_id = c.document_id "
-            "WHERE c.case_id = $1 AND d.expires_at > $2 ORDER BY d.document_id",
+            "WHERE c.case_id = $1 AND d.expires_at > $2 ORDER BY d.document_id"
+            + (" FOR UPDATE OF d" if conn is not None else ""),
             case_id, datetime.now(timezone.utc),
         )
         return [
             CaseDocument(case_id=case_id, document=self._extraction_from_row(row), linked_at=row["linked_at"])
             for row in rows
         ]
+
+    async def fraud_history_signals(
+        self, case_id: str, applicant_id: str, lookback_days: int, velocity_threshold: int,
+    ) -> list[FraudSignal]:
+        conn = self._screening_connection.get()
+        if conn is None:
+            raise RuntimeError("Fraud history must be queried in a case-locked transaction.")
+        rows = await conn.fetch(
+            """
+            SELECT d.document_id,
+                bool_or(other.applicant_id <> $2 AND other.case_id <> $1) AS different_applicant,
+                bool_or(rejection.case_id IS NOT NULL AND other.case_id <> $1) AS protected_hash
+            FROM case_documents linked
+            JOIN document_extractions d ON d.document_id = linked.document_id
+            JOIN document_extractions matches ON matches.sha256_checksum = d.sha256_checksum
+            JOIN case_documents other_link ON other_link.document_id = matches.document_id
+            JOIN application_cases other ON other.case_id = other_link.case_id
+            LEFT JOIN case_protected_rejections rejection ON rejection.case_id = other.case_id
+            WHERE linked.case_id = $1 AND d.sha256_checksum IS NOT NULL
+            GROUP BY d.document_id
+            """,
+            case_id, applicant_id,
+        )
+        signals: list[FraudSignal] = []
+        for row in rows:
+            if row["different_applicant"]:
+                signals.append(FraudSignal(
+                    "DUPLICATE_DOCUMENT_ACROSS_APPLICANTS", "HIGH", row["document_id"],
+                    "Document hash is linked to another applicant.", 0.8,
+                ))
+            if row["protected_hash"]:
+                signals.append(FraudSignal(
+                    "PREVIOUSLY_REJECTED_DOCUMENT_HASH", "CRITICAL", row["document_id"],
+                    "Document hash is linked to a protected case.", 1.0,
+                ))
+        velocity = await conn.fetchrow(
+            """
+            SELECT count(*) AS recent_count,
+                   count(*) FILTER (WHERE p.protection_type = 'FRAUD' OR EXISTS (
+                       SELECT 1 FROM verification_results r WHERE r.case_id = c.case_id
+                       AND r.verification_type = 'FRAUD' AND r.status = 'FAILED'
+                       AND r.source_trust_level <> 'UNTRUSTED'
+                   )) AS prior_fraud
+            FROM application_cases c
+            LEFT JOIN case_protected_rejections p ON p.case_id = c.case_id
+            WHERE c.applicant_id = $1 AND c.case_id <> $2 AND c.created_at >= $3
+            """,
+            applicant_id, case_id, datetime.now(timezone.utc) - timedelta(days=lookback_days),
+        )
+        if velocity is None:
+            raise RuntimeError("Fraud velocity query returned no result.")
+        if velocity["recent_count"] >= velocity_threshold or velocity["prior_fraud"]:
+            signals.append(FraudSignal(
+                "APPLICANT_VELOCITY_SPIKE", "MEDIUM", None,
+                "Recent case volume or a prior fraud rejection requires review.", 0.4,
+            ))
+        return signals
 
     async def confirm_application_case(
         self, case_id: str, application: UnderwriteRequest, confirmed_by: str, currency: Literal["INR"],
@@ -1185,7 +1257,7 @@ class PostgresDecisionStore:
         self, result: VerificationResult
     ) -> VerificationResult:
         async with self._verification_transaction() as conn:
-            if result.verification_type == VerificationType.SANCTIONS:
+            if result.verification_type in {VerificationType.SANCTIONS, VerificationType.FRAUD}:
                 await self._lock_case(conn, result.case_id)
             request = await conn.fetchrow(
                 """
@@ -1308,6 +1380,16 @@ class PostgresDecisionStore:
                     """,
                     result.case_id,
                 )
+            if (
+                result.verification_type == VerificationType.FRAUD
+                and result.status == VerificationStatus.FAILED
+                and result.source_trust_level != "UNTRUSTED"
+            ):
+                await conn.execute(
+                    "INSERT INTO case_protected_rejections (case_id, protection_type, reason_code) "
+                    "VALUES ($1, 'FRAUD', 'CONFIRMED_FRAUD') ON CONFLICT (case_id) DO NOTHING",
+                    result.case_id,
+                )
             return result
 
     async def get_verification_result_for_request(
@@ -1329,6 +1411,23 @@ class PostgresDecisionStore:
             """,
             case_id,
             request_id,
+        )
+        return self._verification_result_from_row(row) if row is not None else None
+
+    async def get_verification_result(
+        self, case_id: str, result_id: str
+    ) -> VerificationResult | None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT verification_result_id, case_id, verification_request_id,
+                   verification_type, provider_id, adapter_version, status,
+                   provider_correlation_id, evidence_refs::text AS evidence_refs_json,
+                   match_details::text AS match_details_json, checked_at, expires_at,
+                   review_status, normalization_metadata::text AS normalization_metadata_json,
+                   error_code, source_trust_level
+            FROM verification_results WHERE case_id = $1 AND verification_result_id = $2
+            """,
+            case_id, result_id,
         )
         return self._verification_result_from_row(row) if row is not None else None
 
@@ -1360,22 +1459,38 @@ class PostgresDecisionStore:
             result = self._verification_result_from_row(row)
             if result.verification_type == VerificationType.SANCTIONS and result.status == VerificationStatus.MATCH:
                 raise SanctionsMatchNonOverridableError("A sanctions match cannot be overridden.")
+            if result.verification_type == VerificationType.FRAUD and result.status == VerificationStatus.FAILED:
+                raise FraudMatchNonOverridableError("Confirmed fraud cannot be overridden.")
             if reviewer_user_id in {case.created_by, row["initiator"]}:
                 raise MakerCheckerSeparationError("Case creator and screening initiator cannot triage.")
-            if result.verification_type not in {VerificationType.SANCTIONS, VerificationType.PEP}:
+            if result.verification_type not in {VerificationType.SANCTIONS, VerificationType.PEP, VerificationType.FRAUD}:
                 raise MakerCheckerStateError("Only screening results can be triaged.")
-            if result.status != VerificationStatus.POTENTIAL_MATCH or result.review_status not in {
+            expected_status = (
+                VerificationStatus.NEEDS_REVIEW if result.verification_type == VerificationType.FRAUD
+                else VerificationStatus.POTENTIAL_MATCH
+            )
+            if result.status != expected_status or result.review_status not in {
                 VerificationReviewStatus.PENDING, VerificationReviewStatus.NEEDS_REVIEW
             }:
-                raise MakerCheckerStateError("Only an unresolved potential match can be triaged.")
+                raise MakerCheckerStateError("Only an unresolved screening result can be triaged.")
             if decision == "CONFIRM_PEP_EDD" and result.verification_type != VerificationType.PEP:
                 raise MakerCheckerStateError("PEP due diligence requires a PEP result.")
-            if decision not in {"CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH"}:
+            if result.verification_type == VerificationType.FRAUD:
+                valid_decisions = {"CLEAR_FALSE_POSITIVE", "CONFIRM_FRAUD"}
+            else:
+                valid_decisions = {"CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH"}
+            if decision not in valid_decisions:
                 raise MakerCheckerStateError("Invalid triage decision.")
-            new_status = VerificationStatus.MATCH if decision == "CONFIRM_MATCH" else result.status
+            new_status = (
+                VerificationStatus.FAILED if decision == "CONFIRM_FRAUD"
+                else VerificationStatus.MATCH if decision == "CONFIRM_MATCH"
+                else result.status
+            )
             review_status = (
                 VerificationReviewStatus.CLEARED_BY_COMPLIANCE
                 if decision == "CLEAR_FALSE_POSITIVE"
+                else VerificationReviewStatus.CONFIRMED_FRAUD
+                if decision == "CONFIRM_FRAUD"
                 else VerificationReviewStatus.CONFIRMED
             )
             now = datetime.now(timezone.utc)
@@ -1413,6 +1528,12 @@ class PostgresDecisionStore:
                     ON CONFLICT (case_id) DO UPDATE
                     SET protection_type = 'SANCTIONS_MATCH', reason_code = 'SANCTIONS_MATCH'
                     """, case_id,
+                )
+            if result.verification_type == VerificationType.FRAUD and new_status == VerificationStatus.FAILED:
+                await conn.execute(
+                    "INSERT INTO case_protected_rejections (case_id, protection_type, reason_code) "
+                    "VALUES ($1, 'FRAUD', 'CONFIRMED_FRAUD') ON CONFLICT (case_id) DO NOTHING",
+                    case_id,
                 )
             await self._insert_audit_event(
                 conn, SecurityAuditEvent(

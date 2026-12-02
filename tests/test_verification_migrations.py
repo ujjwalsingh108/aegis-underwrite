@@ -54,7 +54,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             schema,
             "SELECT version_num FROM alembic_version"
         )
-        assert version == "0006_sanctions_pep_screening"
+        assert version == "0007_fraud_assessment"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -104,7 +104,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             schema_connection,
             schema,
             "SELECT version_num FROM alembic_version"
-        ) == "0006_sanctions_pep_screening"
+        ) == "0007_fraud_assessment"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -185,7 +185,7 @@ async def test_upgrade_existing_seven_table_schema_preserves_rows():
             schema_connection,
             schema,
             "SELECT version_num FROM alembic_version"
-        ) == "0006_sanctions_pep_screening"
+        ) == "0007_fraud_assessment"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -257,7 +257,7 @@ async def test_document_security_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0006_sanctions_pep_screening"
+        ) == "0007_fraud_assessment"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -291,7 +291,7 @@ async def test_document_security_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0006_sanctions_pep_screening"
+        ) == "0007_fraud_assessment"
     finally:
         if previous_schema is None:
             os.environ.pop("ALEMBIC_SCHEMA", None)
@@ -330,7 +330,7 @@ async def test_sanctions_migration_upgrade_downgrade_and_reupgrade():
             "VALUES ('case-before', 'APP-1', 'user-1', now(), now(), 'DRAFT')",
         )
         await asyncio.to_thread(migrate, "upgrade", "head")
-        assert await _schema_fetchval(conn, schema, "SELECT version_num FROM alembic_version") == "0006_sanctions_pep_screening"
+        assert await _schema_fetchval(conn, schema, "SELECT version_num FROM alembic_version") == "0007_fraud_assessment"
         assert await _schema_fetchval(conn, schema, "SELECT COUNT(*) FROM application_cases") == 1
         await asyncio.to_thread(migrate, "downgrade", "0005_kyc_entity_metadata")
         assert await _schema_fetchval(conn, schema, "SELECT version_num FROM alembic_version") == "0005_kyc_entity_metadata"
@@ -380,7 +380,7 @@ async def test_kyc_entity_metadata_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0006_sanctions_pep_screening"
+        ) == "0007_fraud_assessment"
         await _schema_execute(
             schema_connection,
             schema,
@@ -424,7 +424,7 @@ async def test_kyc_entity_metadata_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0006_sanctions_pep_screening"
+        ) == "0007_fraud_assessment"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -554,7 +554,7 @@ async def test_identity_maker_checker_constraints_and_append_only_audit():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0006_sanctions_pep_screening"
+        ) == "0007_fraud_assessment"
     finally:
         if previous_schema is None:
             os.environ.pop("ALEMBIC_SCHEMA", None)

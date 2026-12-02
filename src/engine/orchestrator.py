@@ -41,6 +41,7 @@ from src.engine.decision_store import (
     ApplicationCaseEvidenceError,
     ApplicationCaseStateError,
     DecisionRepository,
+    FraudMatchNonOverridableError,
     MakerCheckerNotFoundError,
     MakerCheckerSeparationError,
     MakerCheckerStateError,
@@ -126,7 +127,7 @@ class PipelineOrchestrator:
     @staticmethod
     def _require_independent_verification() -> None:
         raise IndependentVerificationUnavailableError(
-            "Independent KYC, sanctions, fraud, and UBO verification is not implemented; "
+            "Independent KYC, sanctions, fraud, and UBO verification is not fully configured; "
             "evaluation and finalization are unavailable."
         )
 
@@ -135,14 +136,15 @@ class PipelineOrchestrator:
         reviewer_user_id: str, reviewer_role: UserRole, mfa_verified: bool,
         request_id: str | None,
     ) -> Any:
-        results = await self.store.list_latest_verification_results(case_id)
-        if any(
-            result.verification_result_id == result_id
-            and result.verification_type.value == "SANCTIONS"
-            and result.status.value == "MATCH"
-            for result in results
+        result = await self.store.get_verification_result(case_id, result_id)
+        if result is not None and (
+            result.verification_type.value == "SANCTIONS" and result.status.value == "MATCH"
         ):
             raise SanctionsMatchNonOverridableError("A sanctions match cannot be overridden.")
+        if result is not None and (
+            result.verification_type.value == "FRAUD" and result.status.value == "FAILED"
+        ):
+            raise FraudMatchNonOverridableError("Confirmed fraud cannot be overridden.")
         return await self.store.triage_screening_result(
             case_id, result_id, decision, rationale, reviewer_user_id, reviewer_role,
             mfa_verified, request_id,
@@ -376,11 +378,11 @@ class PipelineOrchestrator:
     async def finalize_case(
         self, case_id: str, request: FinalizeCaseRequest, *, reviewed_by: str, role: str,
     ) -> DecisionRecord:
+        self._require_independent_verification()
         evaluation = await self.store.get_case_evaluation(case_id)
         snapshot = await self.store.get_case_snapshot(case_id)
         if evaluation is None or snapshot is None or evaluation.snapshot_id != snapshot.snapshot_id:
             raise ApplicationCaseStateError("An active case evaluation is required.")
-        self._require_independent_verification()
         record = evaluation.record
         original = record.memo.decision
         target = request.decision or original

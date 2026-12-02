@@ -688,6 +688,194 @@ def test_sanctions_screening_and_triage_protection(client, monkeypatch):
     ) == "SANCTIONS_MATCH"
 
 
+def test_fraud_screening_locks_triage_and_idempotency(client, monkeypatch):
+    from PIL import PngImagePlugin
+
+    from src.engine.decision_store import FraudMatchNonOverridableError
+    from src.engine.fraud_assessment import LocalFraudForensicsAdapter
+
+    storage = _FakeDocumentStorage()
+    app.state.document_storage = storage
+
+    async def create_case(applicant_id, content, creator="underwriter-a"):
+        store = app.state.store
+        now = datetime.now(timezone.utc)
+        case_id, document_id = str(uuid.uuid4()), str(uuid.uuid4())
+        key = f"verified/{document_id}/test.png"
+        storage.objects[key] = content
+        await store.create_application_case(ApplicationCase(
+            case_id=case_id, applicant_id=applicant_id, created_by=creator,
+            created_at=now, updated_at=now,
+        ))
+        await store.save_document_extraction(StoredDocumentExtraction(
+            document_id=document_id, uploaded_by=creator, filename="test.png",
+            content_type="image/png", object_key=key,
+            extracted_at=now, expires_at=now + timedelta(days=90),
+            candidates=DocumentFinancialCandidates(), sha256_checksum=hashlib.sha256(content).hexdigest(),
+            byte_size=len(content), scan_status=DocumentScanStatus.CLEAN,
+        ))
+        await store.link_case_document(case_id, document_id)
+        await store.confirm_application_case(
+            case_id, UnderwriteRequest(
+                applicant_id=applicant_id, applicant_name="Example Person",
+                requested_loan_amount=100000, stated_monthly_income=10000,
+                verified_monthly_income=10000, total_monthly_debt=1000, liquid_reserves=50000,
+            ),
+            confirmed_by=creator, currency="INR",
+            income_result=IncomePolicyResult(monthly_income=Decimal("10000")),
+            expected_document_ids=[document_id],
+            confirmed_by_role="SENIOR_UNDERWRITER" if creator == "senior-1" else "UNDERWRITER",
+        )
+        return case_id
+
+    executions = []
+    original = LocalFraudForensicsAdapter.execute
+
+    async def counted(self, normalized_request, idempotency_key):
+        executions.append(idempotency_key)
+        return await original(self, normalized_request, idempotency_key)
+
+    monkeypatch.setattr(LocalFraudForensicsAdapter, "execute", counted)
+    case = client.portal.call(create_case, "APP-FRAUD-1", _png_bytes())
+    url = f"/cases/{case}/verifications/fraud"
+    payload = {"idempotency_key": "fraud-first"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(
+            lambda _: client.post(url, json=payload, headers=UNDERWRITER), range(2)
+        ))
+    assert responses[0].status_code == responses[1].status_code == 200
+    assert responses[0].json() == responses[1].json()
+    assert responses[0].json()["status"] == "VERIFIED"
+    assert executions == ["fraud-first"]
+    assert client.post(url, json=payload, headers=UNDERWRITER_B).status_code == 403
+    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 503
+    assert client.post(f"/cases/{case}/finalize", json={}, headers=UNDERWRITER).status_code == 503
+    for table in ("verification_requests", "verification_results", "verification_history"):
+        assert client.portal.call(
+            app.state.store.pool.fetchval,
+            f"SELECT count(*) FROM {table} WHERE case_id = $1", case,
+        ) == (2 if table == "verification_history" else 1)
+
+    duplicate = client.portal.call(create_case, "APP-FRAUD-2", _png_bytes())
+    response = client.post(
+        f"/cases/{duplicate}/verifications/fraud",
+        json={"idempotency_key": "fraud-duplicate"}, headers=UNDERWRITER,
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "FAILED"
+    assert result["review_status"] == "CONFIRMED_FRAUD"
+    assert "DUPLICATE_DOCUMENT_ACROSS_APPLICANTS" in {
+        signal["signal_code"] for signal in result["normalization_metadata"]["fraud_signals"]
+    }
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT protection_type FROM case_protected_rejections WHERE case_id = $1", duplicate,
+    ) == "FRAUD"
+    assert client.post(f"/cases/{duplicate}/reopen", headers=ADMIN).status_code == 409
+    denied = client.post(
+        f"/cases/{duplicate}/verifications/{result['verification_result_id']}/triage",
+        json={"decision": "CLEAR_FALSE_POSITIVE", "rationale": "reviewed"}, headers=ADMIN,
+    )
+    assert denied.status_code == 409
+    assert denied.json()["detail"]["code"] == "fraud_match_non_overridable"
+    with pytest.raises(FraudMatchNonOverridableError):
+        client.portal.call(
+            app.state.store.triage_screening_result, duplicate, result["verification_result_id"],
+            "CLEAR_FALSE_POSITIVE", "reviewed", "admin-1", "ADMIN", True, None,
+        )
+
+    third = client.portal.call(create_case, "APP-FRAUD-3", _png_bytes())
+    previous = client.post(
+        f"/cases/{third}/verifications/fraud",
+        json={"idempotency_key": "fraud-previous"}, headers=UNDERWRITER,
+    ).json()
+    assert "PREVIOUSLY_REJECTED_DOCUMENT_HASH" in {
+        signal["signal_code"] for signal in previous["normalization_metadata"]["fraud_signals"]
+    }
+
+    output = BytesIO()
+    Image.new("RGB", (9, 9), "red").save(output, format="PNG")
+    prior_fraud_case = client.portal.call(create_case, "APP-FRAUD-2", output.getvalue())
+    velocity = client.post(
+        f"/cases/{prior_fraud_case}/verifications/fraud",
+        json={"idempotency_key": "fraud-prior"}, headers=UNDERWRITER,
+    )
+    assert velocity.status_code == 200 and velocity.json()["status"] == "NEEDS_REVIEW"
+    assert "APPLICANT_VELOCITY_SPIKE" in {
+        signal["signal_code"]
+        for signal in velocity.json()["normalization_metadata"]["fraud_signals"]
+    }
+
+    output = BytesIO()
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Software", "GIMP")
+    Image.new("RGB", (10, 10), "white").save(output, format="PNG", pnginfo=info)
+    review_case = client.portal.call(create_case, "APP-FRAUD-REVIEW", output.getvalue())
+    review = client.post(
+        f"/cases/{review_case}/verifications/fraud",
+        json={"idempotency_key": "fraud-review"}, headers=UNDERWRITER,
+    ).json()
+    assert review["status"] == "NEEDS_REVIEW"
+    triage = f"/cases/{review_case}/verifications/{review['verification_result_id']}/triage"
+    data = {"decision": "CLEAR_FALSE_POSITIVE", "rationale": "independent review"}
+    assert client.post(triage, json=data, headers=UNDERWRITER).status_code == 403
+    assert client.post(triage, json=data, headers=ADMIN_NO_MFA).status_code == 403
+    assert client.post(triage, json={**data, "rationale": " "}, headers=SENIOR).status_code == 422
+    assert client.post(triage, json=data, headers=SENIOR).json()["review_status"] == "CLEARED_BY_COMPLIANCE"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT count(*) FROM verification_triage_records WHERE case_id = $1", review_case,
+    ) == 1
+
+    output = BytesIO()
+    Image.new("RGB", (11, 11), "white").save(output, format="PNG", pnginfo=info)
+    self_case = client.portal.call(create_case, "APP-FRAUD-SELF", output.getvalue(), "senior-1")
+    self_review = client.post(
+        f"/cases/{self_case}/verifications/fraud",
+        json={"idempotency_key": "fraud-self"}, headers=SENIOR,
+    ).json()
+    assert self_review["status"] == "NEEDS_REVIEW"
+    self_triage = f"/cases/{self_case}/verifications/{self_review['verification_result_id']}/triage"
+    assert client.post(self_triage, json=data, headers=SENIOR).status_code == 403
+    confirmed = client.post(
+        self_triage, json={"decision": "CONFIRM_FRAUD", "rationale": "independent confirmation"},
+        headers=ADMIN,
+    )
+    assert confirmed.status_code == 200 and confirmed.json()["status"] == "FAILED"
+    assert confirmed.json()["review_status"] == "CONFIRMED_FRAUD"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT protection_type FROM case_protected_rejections WHERE case_id = $1", self_case,
+    ) == "FRAUD"
+    assert client.post(self_triage, json=data, headers=ADMIN).status_code == 409
+    assert client.post(f"/cases/{self_case}/reopen", headers=ADMIN).status_code == 409
+
+    corrupt_case = client.portal.call(create_case, "APP-FRAUD-CORRUPT", _png_bytes())
+    key = client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT d.object_key FROM document_extractions d JOIN case_documents c "
+        "ON c.document_id = d.document_id WHERE c.case_id = $1",
+        corrupt_case,
+    )
+    storage.objects[key] = b"corrupted"
+    response = client.post(
+        f"/cases/{corrupt_case}/verifications/fraud",
+        json={"idempotency_key": "fraud-corrupt"}, headers=UNDERWRITER,
+    )
+    assert response.status_code == 503
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT d.scan_status FROM document_extractions d JOIN case_documents c "
+        "ON c.document_id = d.document_id WHERE c.case_id = $1", corrupt_case,
+    ) == "SCAN_ERROR"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT count(*) FROM security_audit_events WHERE case_id = $1 "
+        "AND event_type = 'DOCUMENT_INTEGRITY_MISMATCH'", corrupt_case,
+    ) == 1
+
+
 def test_clean_upload_is_promoted_and_checksum_is_enforced(client, monkeypatch):
     storage = _FakeDocumentStorage()
     app.state.document_storage = storage
@@ -972,7 +1160,7 @@ def test_case_confirmation_uses_reviewed_income_and_evaluation_remains_blocked(
     assert "Independent KYC" in evaluated.json()["detail"]
     assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
     assert client.get(f"/cases/{case_id}/evaluation", headers=AUDITOR).status_code == 404
-    assert client.post(f"/cases/{case_id}/finalize", json={}, headers=UNDERWRITER).status_code == 409
+    assert client.post(f"/cases/{case_id}/finalize", json={}, headers=UNDERWRITER).status_code == 503
     assert client.get(f"/cases/{case_id}", headers=UNDERWRITER).json()["state"] == "CONFIRMED"
     assert all(
         client.get(f"/documents/{doc}", headers=UNDERWRITER).json()["status"] == "PENDING_CONFIRMATION"
@@ -1128,7 +1316,7 @@ def test_case_reopen_requires_new_confirmation_and_evaluation(client, monkeypatc
     assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 503
     assert client.post(f"/cases/{case}/reopen", headers=UNDERWRITER).status_code == 200
     assert client.get(f"/cases/{case}/evaluation", headers=UNDERWRITER).status_code == 404
-    assert client.post(f"/cases/{case}/finalize", json={}, headers=ADMIN).status_code == 409
+    assert client.post(f"/cases/{case}/finalize", json={}, headers=ADMIN).status_code == 503
     assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
     assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 503
 
@@ -1279,5 +1467,5 @@ def test_admin_cannot_finalize_before_independent_verification(client, monkeypat
     evaluated = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER)
     assert evaluated.status_code == 503
     review = {"decision": "CONDITIONAL_APPROVAL", "approved_loan_amount": 50000, "reason": "Mitigants"}
-    assert client.post(f"/cases/{case}/finalize", json=review, headers=UNDERWRITER).status_code == 409
-    assert client.post(f"/cases/{case}/finalize", json=review, headers=ADMIN).status_code == 409
+    assert client.post(f"/cases/{case}/finalize", json=review, headers=UNDERWRITER).status_code == 503
+    assert client.post(f"/cases/{case}/finalize", json=review, headers=ADMIN).status_code == 503

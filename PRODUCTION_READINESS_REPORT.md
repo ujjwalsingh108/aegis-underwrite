@@ -93,6 +93,23 @@ record `watchlist_source=SYNTHETIC_TEST_FIXTURE` and `SYSTEM_DETERMINISTIC` trus
 authoritative. A current authoritative source and live provider validation remain outstanding.
 Fraud and UBO providers remain unconfigured; evaluation and finalization stay blocked with HTTP 503.
 
+### Phase 6 implementation update
+
+The owned-case fraud endpoint records idempotent requests, results, history and audit in a
+case-locked transaction. Development/test local forensics checks clean, checksum-verified PDF and
+image bytes, cross-case hashes and applicant history. Its `SYSTEM_DETERMINISTIC` provenance does
+not represent an external fraud bureau. The HTTPS REST adapter has bounded timeouts and retries;
+no external fraud bureau has been configured or verified. Unavailable or unreadable inputs fail
+closed.
+
+Confirmed fraud creates a protected rejection that cannot be reopened or cleared, including by
+ADMIN. MFA and independent reviewer triage can clear an ambiguous result or confirm fraud with a
+written rationale. Hash reuse and editing metadata are heuristic signals, not proof of fraud;
+the automatic non-overridable lock and its thresholds require risk/legal validation before real
+applicant use. Migration `0007_fraud_assessment` adds forensic lookup indexes and expands fraud
+result/triage constraints. UBO verification remains pending in Phase 7; evaluation and
+finalization remain blocked with HTTP 503.
+
 ## 1. Executive Summary
 
 ### What exists
@@ -119,8 +136,8 @@ Fraud and UBO providers remain unconfigured; evaluation and finalization stay bl
 1. `PipelineOrchestrator._require_independent_verification()` always raises
    `IndependentVerificationUnavailableError`. `evaluate_case()` and `finalize_case()` call it
    before performing or persisting their work. Valid eligible cases therefore receive HTTP 503
-   for all roles, including ADMIN. Cases failing earlier state/evidence checks can receive 409
-   instead. The gate is explicit code, not an observed provider outage.
+   for all roles, including ADMIN. Evaluation requests failing earlier evidence checks can receive
+   409 instead. The gate is explicit code, not an observed provider outage.
 2. Caller-controlled verification trust: **resolved in the Phase 1 implementation update.**
    The API schema rejects caller-supplied KYC/tampering scores, PEP/sanctions/UBO flags, and
    result claims; the metrics builder does not consume caller-supplied verification values.
@@ -152,9 +169,11 @@ Fraud and UBO providers remain unconfigured; evaluation and finalization stay bl
 | Phase 4: `python -m pytest -q` with configured `.env` PostgreSQL | **227 passed, 0 failed, 0 errors, 0 skipped** (561.71 s) | Includes Phase 4 KYC/API/idempotency and Alembic upgrade/downgrade/re-upgrade coverage. No Docker was used. |
 | Phase 5: `python -m pytest -q` | **239 passed, 4 failed** (749.65 s) | Four API tests encountered expired MFA freshness on module-level test JWTs during the long run. The fixture was corrected afterward; the full suite was not rerun. |
 | Phase 5 targeted after fixture fix: `python -m pytest tests/test_api.py tests/test_sanctions_pep.py -q` | **71 passed** (270.54 s) | Includes all four previously failing API cases, synthetic watchlist, mocked HTTP, concurrent replay and compliance triage; no live provider call. |
-| `python -m ruff check src tests` | **Passed** | Phase 5 current repository lint command. |
-| `python -m mypy src` | **Passed** | 39 source files; mypy notes that untyped function bodies are not checked by default. |
-| Alembic database revision and test-row cleanup | **Passed** | Database at `0006_sanctions_pep_screening`; all 15 application tables have 0 rows after tests. |
+| Phase 6: `python -m pytest -q` with configured `.env` PostgreSQL | **261 passed, 0 failed, 0 errors, 0 skipped** (730.90 s) | Full suite, including fraud forensics, API, triage and isolated migration lifecycle tests; no Docker or live provider call. |
+| Phase 6 targeted fraud and compliance checks | **19 passed** (153.05 s) | Fraud adapter, migration and fraud/sanctions API tests after final transaction changes. |
+| Phase 6: `python -m ruff check src tests` | **All checks passed!** | Final repository lint command. |
+| Phase 6: `python -m mypy src` | **Success: no issues found in 40 source files** | Mypy notes that untyped function bodies are not checked by default. |
+| Phase 6 Alembic revision and test-row cleanup | **Passed** | Database at `0007_fraud_assessment`; all 15 application tables have 0 rows after tests. |
 | Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
 | Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
 | Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
@@ -167,7 +186,9 @@ confirmed Alembic head `0005_kyc_entity_metadata` and zero rows in all 14 applic
 Phase 5 targeted tests used that database directly. Following the interrupted full run, the
 identified test case and fixture users were removed, and all 15 application tables were verified
 empty at `0006_sanctions_pep_screening`. Never use these fixtures on a database without explicit
-authorization. No connection string or other secret is included here.
+authorization. Phase 6 used the configured PostgreSQL database directly and verified it empty
+before and after the full run at `0007_fraud_assessment`. No connection string or other secret is
+included here.
 
 ## 2. Scope and Assessment Methodology
 
@@ -325,17 +346,18 @@ flowchart TB
 | Authentication | `src/api/auth.py` | Validates required JWT signature/claims, OIDC JWKS or local/test HS256, user active status, email binding, MFA claims/freshness, and JTI revocation. External IdP/JWKS configuration is not installed here. |
 | Authorization | `src/api/main.py` | Roles come from the individual `users` record; underwriters/senior underwriters are case-owner scoped, auditors are read-only, and ADMIN access is individually attributed. |
 | Request hardening | `src/api/middleware.py` | Request IDs, token-free JSON request logs, security headers, and in-process sliding-window rate limiting keyed by individual `user_id`. The limiter is per container, not a global cap. |
-| Case workflow | `src/api/main.py`, `src/engine/orchestrator.py` | Draft, evidence upload/link, confirmation, evaluation, finalization and reopen routes. Evaluation/finalization are blocked after required snapshot checks by an unconditional verification exception. |
+| Case workflow | `src/api/main.py`, `src/engine/orchestrator.py` | Draft, evidence upload/link, confirmation, evaluation, finalization and reopen routes. Evaluation and finalization are blocked by an unconditional verification exception. |
 | Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; does not parse source files or verify that asserted values are printed in them. |
 | Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall. Uses request-provided metrics; no independently verified KYC/fraud/sanctions facts currently reach it through the blocked case endpoint. |
 | Advisory guardrail | `src/engine/guardrails.py` | Treats deterministic rules as binding; an LLM can only escalate an otherwise positive outcome to manual review. Not called by the case path because evaluation stops at the verification gate. |
 | Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL receives pages only after successful scan and promotion to `verified/`; it returns unverified financial candidates and structured identity evidence. Candidate data remains unverified. The deployed synthetic result check failed in the observed invocation. |
 | Local KYC | `src/engine/kyc_local.py`, `src/api/main.py` | Deterministic PAN/entity classification and cross-document consistency checks on clean identity evidence; it does not perform registry verification. The authenticated KYC trigger persists results and entity/UBO metadata. |
 | Sanctions / PEP | `src/engine/sanctions_pep.py`, `src/api/main.py` | OpenSanctions HTTP adapter and compliance triage; local mode uses synthetic test entries, not an actual screening list. No live provider verified. |
+| Fraud forensics | `src/engine/fraud_assessment.py`, `src/api/main.py` | Local deterministic document/hash/history signals for development/test and a fail-closed HTTPS adapter; no live bureau configured or verified. |
 | PDF parsing | `src/vision/parser.py` | Utility can extract PDF text and tables. Active case upload uses page rendering and Vision instead. Legacy `process_application()` logs table count and sends PDF text to the advisory, but direct API routes are HTTP 410; no structured PDF table persistence path exists. |
 | Malware scanning | `src/vision/scanner.py`, `src/vision/document_service.py` | Built-in heuristic scanning in development/test; ClamAV TCP INSTREAM when configured. Uploads remain quarantined and are not parsed on infected, error, or unavailable outcomes. No production ClamAV host is configured or verified. |
 | Object storage | `src/vision/document_service.py` | Private S3-compatible storage, `quarantine/` then `verified/`, AES256 SSE request, path-safe keys, checksum-gated reads, and cleanup of either prefix. No deployed connectivity or access-policy test was run. |
-| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup checks Alembic head `0006_sanctions_pep_screening`; schema mutation is a deployment migration step. |
+| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup checks Alembic head `0007_fraud_assessment`; schema mutation is a deployment migration step. |
 | Logging | `src/common/logger.py`, `src/serving/vllm_engine.py` | Structured redaction of sensitive fields, Bearer/S3 query credentials, Indian PAN/Aadhaar-like identifiers; vLLM schema failures log metadata only, not generated output. |
 | Final decision ledger and security audit | `decisions`, `security_audit_events` | Decisions remain JSONB records; security events are transactionally appended and DB triggers reject update/delete. Final records are not included in the 90-day snapshot cleanup. |
 | Frontend | `src/ui/dashboard.py` | No functioning case frontend. `FRONTEND_INTEGRATION_PROMPT.md` documents the current API contract, but is not executable product UI. |
@@ -462,7 +484,7 @@ evaluation does not advance the case to `EVALUATED`.
 | `document_extractions` | Upload identity, filename/content type, verified object key, quarantine key, SHA-256, byte size, scan status/version/threat/time, extracted/expiry timestamps, Vision candidates, lifecycle status and optional decision ID. | Migration `0004_document_security_quarantine`; unscanned legacy rows default to `PENDING` and cannot be linked/read/confirmed. Maximum configured retention is 90 days. |
 | `case_documents` | Case/document association and link time. One document can be linked only once due the unique `document_id`. | Cascades when case/document is deleted. |
 | `case_input_snapshots` | Confirmed application, typed income evidence/result, override, document IDs and reviewer identity in JSONB. | Expires exactly 90 days after confirmation. |
-| `verification_requests`, `verification_results`, `verification_history` | Case-bound verification requests, normalized results and status history. | KYC and sanctions/PEP include idempotency, freshness and provenance. |
+| `verification_requests`, `verification_results`, `verification_history` | Case-bound verification requests, normalized results and status history. | KYC, sanctions/PEP and fraud include idempotency, freshness and provenance. |
 | `users`, `revoked_tokens`, `maker_checker_requests`, `security_audit_events` | Identity, revocations, maker-checker workflow and security audit. | Audit events reject row updates/deletes. |
 | `case_evaluations` | Evaluation JSON and evaluation ID keyed by snapshot ID. | Cascades with the snapshot. |
 | `case_protected_rejections` | Case IDs that cannot be reopened after fraud rejection or a sanctions match; includes protection type and reason. | Case-level protected marker; cascades with case deletion. |
@@ -476,7 +498,7 @@ Logs supplement but do not replace durable audit records.
 
 ### 7.2 Database transactions and consistency
 
-- Startup opens an asyncpg pool and verifies Alembic head `0006_sanctions_pep_screening`;
+- Startup opens an asyncpg pool and verifies Alembic head `0007_fraud_assessment`;
   schema changes are applied separately and no startup DDL runs.
 - Linking, confirmation, evaluation persistence, reopening, finalization, and cleanup operations
   use PostgreSQL transactions and row locks for relevant case/document rows.
@@ -486,9 +508,9 @@ Logs supplement but do not replace durable audit records.
   orphaned objects after process termination remains an operational task.
 - Finalization inserts the final decision and updates document status and case state in the same
   transaction. The store checks the expected evaluation ID and active snapshot.
-- KYC and sanctions/PEP screening use case-scoped idempotency keys; screening results, audit and
-  sanctions locks are committed together under a case row lock.
-- Alembic migrations `0001`-`0006` provide versioned schema history. No outbox, orphan-object reconciliation process, or external immutable
+- KYC, sanctions/PEP and fraud use case-scoped idempotency keys; sanctions/PEP and fraud results,
+  audit and protection locks are committed together under a case row lock.
+- Alembic migrations `0001`-`0007` provide versioned schema history. No outbox, orphan-object reconciliation process, or external immutable
   audit copy is present.
 
 ### 7.3 Data not persisted or not verified
@@ -532,7 +554,8 @@ retention decision.
 | `POST /cases/{case_id}/confirm`, `GET /cases/{case_id}/snapshot` | Confirm inputs and read current expiring snapshot. |
 | `POST /cases/{case_id}/verifications/kyc` | Run or replay the idempotent local deterministic KYC check for an owned case with a confirmed snapshot. |
 | `POST /cases/{case_id}/verifications/sanctions-pep` | Run or replay sanctions and PEP screening for an owned confirmed case; provider unavailability returns 503. |
-| `POST /cases/{case_id}/verifications/{result_id}/triage` | MFA-authenticated senior/ADMIN compliance review with four-eyes checks; sanctions matches cannot be cleared. |
+| `POST /cases/{case_id}/verifications/fraud` | Run or replay a case-locked fraud assessment on clean checksum-verified documents; unavailability returns 503. |
+| `POST /cases/{case_id}/verifications/{result_id}/triage` | MFA-authenticated senior/ADMIN compliance review with four-eyes checks; sanctions matches and confirmed fraud cannot be cleared. |
 | `POST /cases/{case_id}/evaluate` | Current valid-case result is HTTP 503 due to explicit verification gate. |
 | `GET /cases/{case_id}/evaluation` | Reads an existing evaluation if present; it does not re-verify it. |
 | `POST /cases/{case_id}/finalize` | Current eligible-case result is HTTP 503 due to explicit verification gate; no ADMIN bypass. |
@@ -560,7 +583,8 @@ request ID and logs the exception server-side.
 | Groq | Offline synthetic dataset generation only. | `GROQ_API_KEY`, model setting. | No dataset generation call made. |
 | Local KYC | Deterministic PAN structure/entity decoding and clean-document consistency checks. | Internal adapter; no external credentials. | Unit/API/PostgreSQL tests pass; no registry query is performed. |
 | OpenSanctions/yente | HTTP adapter for sanctions and PEP; local mode has synthetic test data only. | `SANCTIONS_PROVIDER_MODE`, HTTPS endpoint and API key. | Mocked HTTP tests only; live provider not configured or verified. |
-| External KYC registry (NSDL/CKYC), fraud and UBO | None integrated. | No provider adapters or secrets found in application configuration. | Missing; case evaluation remains fail-closed. |
+| Fraud bureau | HTTPS adapter implemented; local forensic heuristics restricted to development/test. | `FRAUD_PROVIDER_MODE`, HTTPS endpoint and secret. | Mocked HTTP only; no live bureau configured or verified. |
+| External KYC registry (NSDL/CKYC) and UBO | None integrated. | No provider adapters or secrets found in application configuration. | Missing; case evaluation remains fail-closed. |
 | Speech-to-text | None integrated. | No configuration or service. | Missing. |
 
 No durable message queue or external integration event bus is defined. Vision and advisory
@@ -610,6 +634,9 @@ function timeouts. No general retry/circuit-breaker framework is present.
 - Sanctions matches create a protected case marker; compliance triage requires MFA, separation
   from the case creator and screening initiator, and a rationale. Sanctions matches are
   non-overridable at the orchestration and repository layers.
+- Trusted fraud failures also create a non-overridable protection marker, including when
+  independently confirmed through MFA compliance triage. Local signals are heuristic and require
+  governance before use on real applicants.
 
 ### Material gaps
 
@@ -621,7 +648,7 @@ function timeouts. No general retry/circuit-breaker framework is present.
 - Policy-exception requests can be recorded/reviewed but cannot affect evaluation or finalization
   while the unconditional verification gate remains active.
 - Deterministic local KYC does not contact NSDL, CKYC or another identity registry. Live
-  sanctions/PEP provider validation and fraud/UBO ownership verification are still absent, so
+  sanctions/PEP and fraud provider validation and UBO ownership verification are still absent, so
   locally verified results do not enable evaluation or finalization.
 - No production ClamAV endpoint is configured/verified. Built-in heuristics are not full
   antivirus, and content-disarm/reconstruction or provider checks of document authenticity are
@@ -694,11 +721,11 @@ Statuses below use only the categories requested by the architecture-discovery p
 
 | Feature | Current status | Evidence | Business impact | Target architecture | Priority | Dependencies | Acceptance criteria |
 |---|---|---|---|---|---|---|---|
-| PostgreSQL repository/schema | Implemented; migration and PostgreSQL tests pass | `decision_store.py`, Alembic `0001`-`0006`; test suite runs against the explicitly authorized configured database | Does not establish managed availability, backup, restore, or production operational readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
+| PostgreSQL repository/schema | Implemented; migration and PostgreSQL tests pass | `decision_store.py`, Alembic `0001`-`0007`; test suite runs against the explicitly authorized configured database | Does not establish managed availability, backup, restore, or production operational readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
 | Durable final decision ledger | Implemented but decision path remains blocked | Transactional `finalize_application_case()`, `decisions`, and append-only `security_audit_events` | Final decisions are not yet produced through active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Verification gate, evaluator, reviewer UI | Idempotent finalized decision; transaction rollback and replay tests. |
 | Local deterministic KYC | Implemented; external registry verification not implemented | `DeterministicIndianKYCAdapter`, owned-case API trigger, persisted `VerificationResult`, history/audit and migration `0005`; PAN structure/entity and clean-document checks | Does not establish identity against NSDL/CKYC or another authoritative registry. | Retain structural checks and add an approved independent registry provider. | P0 | Provider/legal selection, data agreements | Local checks and idempotency pass; registry match/ambiguity/outage tests remain required before enabling decisions. |
 | Sanctions/PEP screening | Adapter and triage implemented; live provider unverified; local list synthetic only | HTTP adapter, case-level screening and protected match marker; no authoritative local list or live provider validation | Synthetic test data cannot establish compliance clearance. | Current authoritative lists, operational provider and human escalation. | P0 | Jurisdiction, provider, data licensing and policy approval | Live provider matches, ambiguity, freshness and outages validated; no synthetic list in production. |
-| Fraud verification | Not implemented | Caller supplies scores; no independent model/service | Fraud rejection inputs can be fabricated. | Versioned fraud provider/feature service and evidence record. | P0 | Provider/model governance | Only trusted provider result can feed rule engine; provenance and failure tests. |
+| Fraud verification | Local forensics and REST adapter implemented; live bureau unverified | Clean-document metadata/hash/history checks, stored provenance, triage and protected locks | Local signals are heuristic and can misclassify legitimate cases; irreversible locks require risk/legal validation. | Governed independent bureau and reviewed evidence with calibrated thresholds. | P0 | Provider/model governance | Validate provider, false-positive rates, triage and non-overridable-lock policy before deployment. |
 | UBO requirement classification | Implemented from PAN entity class; ownership verification not implemented | Migration-backed `decoded_entity_type` and fail-closed `ubo_required`; policy adds UBO requirement for applicable decoded classes | Correctly flags cases requiring UBO checks but does not establish beneficial owners. | Add ownership graph, registry/provider evidence and reviewer workflow. | P0 | Entity policy and jurisdiction | Missing/mismatched owners block or review; all owners traceable to evidence. |
 | Case evaluation | Blocked by dependency | Explicit unconditional guard; API 503 on otherwise eligible case | No recommendation generated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | External KYC, sanctions/PEP, fraud, and UBO verification when required | Required fresh results before evaluation; stable policy/version-bound evaluation and negative tests. |
 | Finalization / human decision | Blocked by dependency | Explicit guard before final ledger write | No active case can reach final state. | Atomic, idempotent finalization with reviewer authorization and immutable audit. | P0 | Verified evaluation, identity, UI | Gate cannot be bypassed by role/client flags; transaction, retry, and override tests. |
@@ -1145,9 +1172,9 @@ the fail-closed evaluation/finalization behavior until the necessary integration
   `src/engine/decision_store.py`.
 - Implemented security boundary: public underwriting input rejects caller verification scores,
   flags, and result claims; no client route creates trusted verification results.
-- Implemented database changes: Alembic baseline adoption, verification and identity tables, and
-  document scan/integrity and KYC entity metadata through revision
-  `0006_sanctions_pep_screening`; schema changes are decoupled from application startup.
+- Implemented database changes: Alembic baseline adoption, verification and identity tables,
+  document scan/integrity, KYC entity metadata and fraud indexes/constraints through revision
+  `0007_fraud_assessment`; schema changes are decoupled from application startup.
 - Phase 4 implemented a local deterministic PAN/entity classifier and clean-document consistency
   checks, with persisted KYC results, idempotency, audit, and policy-derived UBO requirements.
 - Phase 5 adds an OpenSanctions adapter and compliance triage; local screening uses synthetic
@@ -1204,6 +1231,8 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 
 - Phase 5: OpenSanctions HTTP adapter and protected sanctions/triage persistence are implemented;
   real provider setup, list freshness and coverage validation remain outstanding.
+- Phase 6: local forensic signals, fraud triage, protected locks and an HTTPS adapter are implemented;
+  external bureau configuration, policy/threshold validation and live provider tests remain.
 
 - Existing local KYC: `src/engine/kyc_local.py` performs deterministic PAN structure/entity
   classification and cross-document consistency only. Existing verification contracts:
@@ -1438,6 +1467,9 @@ cannot guarantee these anchors remain current after code changes.
 - KYC entity metadata migration and trust constraint: `alembic/versions/0005_kyc_entity_metadata.py`.
 - Sanctions/PEP adapters and triage migration: `src/engine/sanctions_pep.py`,
   `alembic/versions/0006_sanctions_pep_screening.py`, `tests/test_sanctions_pep.py`.
+- Fraud forensics, endpoint, protection and migration: `src/engine/fraud_assessment.py`,
+  `src/api/main.py`, `src/engine/decision_store.py`,
+  `alembic/versions/0007_fraud_assessment.py`, `tests/test_fraud_assessment.py`.
 - Deterministic PAN/entity and cross-document KYC tests: `tests/test_kyc_local.py`;
   API/idempotency/ownership coverage: `tests/test_api.py`.
 - Central log redaction filter/formatter: `src/common/logger.py`; vLLM schema-failure metadata logging:
