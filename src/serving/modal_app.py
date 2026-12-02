@@ -25,6 +25,7 @@ gateway_image = (
         "pypdf>=4.2.0",             # /underwrite/document text extraction
         "pdfplumber>=0.11.0",       # /underwrite/document table extraction
         "asyncpg==0.30.0",          # PostgreSQL decision ledger (DATABASE_URL)
+        "httpx>=0.27.0",            # External sanctions and PEP screening
         "boto3>=1.35.0",            # Private Neon Object Storage
         "Pillow>=10.3.0",            # Image validation and page rendering
         "pypdfium2>=4.30.0",        # PDF pages to images for Qwen2-VL

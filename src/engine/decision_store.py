@@ -11,6 +11,9 @@ directly. ``create_decision_store()`` builds the store from ``DATABASE_URL``.
 import hashlib
 import json
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -44,7 +47,9 @@ from src.common.verification_schemas import (
     VerificationHistoryEntry,
     VerificationRequest,
     VerificationResult,
+    VerificationReviewStatus,
     VerificationStatus,
+    VerificationType,
     is_valid_status_transition,
 )
 from src.engine.income_policy import (
@@ -159,6 +164,14 @@ class DecisionRepository(Protocol):
         mfa_verified: bool,
     ) -> MakerCheckerRequest: ...
     async def append_security_audit_event(self, event: SecurityAuditEvent) -> None: ...
+    def screening_transaction(
+        self, case_id: str, snapshot_id: str
+    ) -> AbstractAsyncContextManager[None]: ...
+    async def triage_screening_result(
+        self, case_id: str, result_id: str, decision: str, rationale: str,
+        reviewer_user_id: str, reviewer_role: UserRole, mfa_verified: bool,
+        request_id: str | None,
+    ) -> VerificationResult: ...
     async def get(
         self, decision_id: str, *, visible_to_user_id: str | None = None
     ) -> DecisionRecord | None: ...
@@ -207,6 +220,10 @@ class VerificationRequestNotFoundError(Exception):
 
 class VerificationIdempotencyConflictError(Exception):
     """An idempotency key was reused with different request content."""
+
+
+class SanctionsMatchNonOverridableError(Exception):
+    """A confirmed sanctions match cannot be cleared or overridden."""
 
 
 class InvalidVerificationTransitionError(Exception):
@@ -320,12 +337,47 @@ class PostgresDecisionStore:
         self._max_size = max_size
         self._command_timeout = command_timeout
         self._pool: asyncpg.Pool | None = None
+        self._screening_connection: ContextVar[asyncpg.Connection | None] = ContextVar(
+            "screening_connection", default=None
+        )
 
     @property
     def pool(self) -> "asyncpg.Pool":
         if self._pool is None:
             raise RuntimeError("PostgresDecisionStore is not open; call aopen() first.")
         return self._pool
+
+    @asynccontextmanager
+    async def _verification_transaction(self) -> AsyncIterator["asyncpg.Connection"]:
+        conn = self._screening_connection.get()
+        if conn is not None:
+            yield conn
+        else:
+            async with self.pool.acquire() as conn, conn.transaction():
+                yield conn
+
+    @asynccontextmanager
+    async def screening_transaction(
+        self, case_id: str, snapshot_id: str
+    ) -> AsyncIterator[None]:
+        async with self.pool.acquire() as conn, conn.transaction():
+            case = await self._lock_case(conn, case_id)
+            if (
+                case.state != ApplicationCaseState.CONFIRMED
+                or case.active_snapshot_id != snapshot_id
+            ):
+                raise ApplicationCaseStateError("The confirmed snapshot changed during screening.")
+            if not await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM case_input_snapshots "
+                "WHERE case_id = $1 AND snapshot_id = $2 AND expires_at > now())",
+                case_id, snapshot_id,
+            ):
+                raise ApplicationCaseStateError("The confirmed snapshot expired before screening.")
+            token = self._screening_connection.set(conn)
+            try:
+                yield
+            finally:
+                self._screening_connection.reset(token)
 
     @staticmethod
     def _verification_request_from_row(row: Any) -> VerificationRequest:
@@ -408,7 +460,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0005_kyc_entity_metadata":
+        if version != "0006_sanctions_pep_screening":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -1016,7 +1068,7 @@ class PostgresDecisionStore:
             separators=(",", ":"),
         )
         fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._verification_transaction() as conn:
             case_applicant_id = await conn.fetchval(
                 "SELECT applicant_id FROM application_cases WHERE case_id = $1",
                 request.case_id,
@@ -1132,7 +1184,9 @@ class PostgresDecisionStore:
     async def append_verification_result(
         self, result: VerificationResult
     ) -> VerificationResult:
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._verification_transaction() as conn:
+            if result.verification_type == VerificationType.SANCTIONS:
+                await self._lock_case(conn, result.case_id)
             request = await conn.fetchrow(
                 """
                 SELECT verification_type FROM verification_requests
@@ -1240,12 +1294,27 @@ class PostgresDecisionStore:
                 "verification-adapter",
                 result.error_code,
             )
+            if (
+                result.verification_type == VerificationType.SANCTIONS
+                and result.status == VerificationStatus.MATCH
+                and result.source_trust_level != "UNTRUSTED"
+            ):
+                await conn.execute(
+                    """
+                    INSERT INTO case_protected_rejections (case_id, protection_type, reason_code)
+                    VALUES ($1, 'SANCTIONS_MATCH', 'SANCTIONS_MATCH')
+                    ON CONFLICT (case_id) DO UPDATE
+                    SET protection_type = 'SANCTIONS_MATCH', reason_code = 'SANCTIONS_MATCH'
+                    """,
+                    result.case_id,
+                )
             return result
 
     async def get_verification_result_for_request(
         self, case_id: str, request_id: str
     ) -> VerificationResult | None:
-        row = await self.pool.fetchrow(
+        executor = self._screening_connection.get() or self.pool
+        row = await executor.fetchrow(
             """
             SELECT verification_result_id, case_id, verification_request_id,
                    verification_type, provider_id, adapter_version, status,
@@ -1262,6 +1331,98 @@ class PostgresDecisionStore:
             request_id,
         )
         return self._verification_result_from_row(row) if row is not None else None
+
+    async def triage_screening_result(
+        self, case_id: str, result_id: str, decision: str, rationale: str,
+        reviewer_user_id: str, reviewer_role: UserRole, mfa_verified: bool,
+        request_id: str | None,
+    ) -> VerificationResult:
+        if reviewer_role not in {UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER} or not mfa_verified:
+            raise MakerCheckerSeparationError("An MFA-authenticated senior reviewer is required.")
+        if not rationale.strip():
+            raise MakerCheckerStateError("A written rationale is required.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            case = await self._lock_case(conn, case_id)
+            row = await conn.fetchrow(
+                """
+                SELECT r.*, r.evidence_refs::text AS evidence_refs_json,
+                    r.match_details::text AS match_details_json,
+                    r.normalization_metadata::text AS normalization_metadata_json,
+                    q.provider_routing_metadata->>'initiator_user_id' AS initiator
+                FROM verification_results r
+                JOIN verification_requests q ON q.verification_request_id = r.verification_request_id
+                WHERE r.case_id = $1 AND r.verification_result_id = $2 FOR UPDATE OF r
+                """,
+                case_id, result_id,
+            )
+            if row is None:
+                raise VerificationRequestNotFoundError(result_id)
+            result = self._verification_result_from_row(row)
+            if result.verification_type == VerificationType.SANCTIONS and result.status == VerificationStatus.MATCH:
+                raise SanctionsMatchNonOverridableError("A sanctions match cannot be overridden.")
+            if reviewer_user_id in {case.created_by, row["initiator"]}:
+                raise MakerCheckerSeparationError("Case creator and screening initiator cannot triage.")
+            if result.verification_type not in {VerificationType.SANCTIONS, VerificationType.PEP}:
+                raise MakerCheckerStateError("Only screening results can be triaged.")
+            if result.status != VerificationStatus.POTENTIAL_MATCH or result.review_status not in {
+                VerificationReviewStatus.PENDING, VerificationReviewStatus.NEEDS_REVIEW
+            }:
+                raise MakerCheckerStateError("Only an unresolved potential match can be triaged.")
+            if decision == "CONFIRM_PEP_EDD" and result.verification_type != VerificationType.PEP:
+                raise MakerCheckerStateError("PEP due diligence requires a PEP result.")
+            if decision not in {"CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH"}:
+                raise MakerCheckerStateError("Invalid triage decision.")
+            new_status = VerificationStatus.MATCH if decision == "CONFIRM_MATCH" else result.status
+            review_status = (
+                VerificationReviewStatus.CLEARED_BY_COMPLIANCE
+                if decision == "CLEAR_FALSE_POSITIVE"
+                else VerificationReviewStatus.CONFIRMED
+            )
+            now = datetime.now(timezone.utc)
+            await conn.execute(
+                "UPDATE verification_results SET status = $2, review_status = $3 WHERE verification_result_id = $1",
+                result_id, new_status.value, review_status.value,
+            )
+            if new_status != result.status:
+                await conn.execute(
+                    """
+                    INSERT INTO verification_history (
+                        history_id, case_id, verification_request_id, verification_result_id,
+                        verification_type, from_status, to_status, changed_at, changed_by, error_code
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL)
+                    """,
+                    str(uuid.uuid4()), case_id, result.verification_request_id, result_id,
+                    result.verification_type.value, result.status.value, new_status.value, now,
+                    reviewer_user_id,
+                )
+            await conn.execute(
+                """
+                INSERT INTO verification_triage_records
+                (triage_id, case_id, verification_result_id, decision, rationale,
+                 reviewer_user_id, reviewer_role, mfa_verified, created_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                """,
+                str(uuid.uuid4()), case_id, result_id, decision, rationale.strip(),
+                reviewer_user_id, reviewer_role.value, mfa_verified, now,
+            )
+            if result.verification_type == VerificationType.SANCTIONS and new_status == VerificationStatus.MATCH:
+                await conn.execute(
+                    """
+                    INSERT INTO case_protected_rejections (case_id, protection_type, reason_code)
+                    VALUES ($1, 'SANCTIONS_MATCH', 'SANCTIONS_MATCH')
+                    ON CONFLICT (case_id) DO UPDATE
+                    SET protection_type = 'SANCTIONS_MATCH', reason_code = 'SANCTIONS_MATCH'
+                    """, case_id,
+                )
+            await self._insert_audit_event(
+                conn, SecurityAuditEvent(
+                    event_id=str(uuid.uuid4()), event_type="SCREENING_TRIAGED",
+                    actor_user_id=reviewer_user_id, actor_role=reviewer_role, case_id=case_id,
+                    target_id=result_id, outcome=decision, mfa_verified=True,
+                    request_id=request_id, created_at=now,
+                )
+            )
+            return result.model_copy(update={"status": new_status, "review_status": review_status})
 
     async def list_latest_verification_results(
         self, case_id: str
@@ -1708,7 +1869,7 @@ class PostgresDecisionStore:
             return self._maker_checker_from_row(refreshed)
 
     async def append_security_audit_event(self, event: SecurityAuditEvent) -> None:
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._verification_transaction() as conn:
             await self._insert_audit_event(conn, event)
 
     async def get(

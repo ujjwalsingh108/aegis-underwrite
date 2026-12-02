@@ -56,8 +56,10 @@ from src.common.schemas import (
 )
 from src.common.verification_schemas import (
     KYCVerificationTrigger,
+    ScreeningTriageRequest,
     VerificationRequest,
     VerificationResult,
+    VerificationStatus,
     VerificationType,
 )
 from src.engine.decision_store import (
@@ -75,7 +77,9 @@ from src.engine.decision_store import (
     MakerCheckerNotFoundError,
     MakerCheckerSeparationError,
     MakerCheckerStateError,
+    SanctionsMatchNonOverridableError,
     VerificationIdempotencyConflictError,
+    VerificationRequestNotFoundError,
     create_decision_store,
 )
 from src.engine.kyc_local import (
@@ -89,6 +93,7 @@ from src.engine.orchestrator import (
     PipelineOrchestrator,
     income_evidence_references,
 )
+from src.engine.sanctions_pep import screening_adapter
 from src.vision.document_service import (
     DocumentObjectStorage,
     DocumentPageLimitExceededError,
@@ -183,6 +188,7 @@ allow_underwriting = RoleChecker(
 allow_reviewing = RoleChecker(
     [UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER, UserRole.CHECKER]
 )
+allow_compliance_triage = RoleChecker([UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER])
 allow_admin = RoleChecker([UserRole.ADMIN])
 allow_audit_read = RoleChecker(
     [UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER, UserRole.AUDITOR]
@@ -253,6 +259,21 @@ async def verification_idempotency_conflict_handler(
             }
         },
     )
+
+
+@app.exception_handler(SanctionsMatchNonOverridableError)
+async def sanctions_non_overridable_handler(
+    request: Request, exc: SanctionsMatchNonOverridableError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": {"code": "sanctions_match_non_overridable", "message": str(exc)}},
+    )
+
+
+@app.exception_handler(VerificationRequestNotFoundError)
+async def verification_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "Verification result not found."})
 
 
 @app.exception_handler(IdentityNotFoundError)
@@ -743,6 +764,94 @@ async def verify_case_kyc(
         },
     )
     return result
+
+
+@app.post(
+    "/cases/{case_id}/verifications/sanctions-pep",
+    response_model=list[VerificationResult],
+    tags=["verifications"],
+    dependencies=[Depends(enforce_rate_limit)],
+)
+async def verify_case_sanctions_pep(
+    case_id: str,
+    request: KYCVerificationTrigger,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+) -> list[VerificationResult]:
+    case = await _authorized_case(case_id, user, store)
+    if case.state != ApplicationCaseState.CONFIRMED:
+        raise ApplicationCaseStateError("Screening requires a confirmed case snapshot.")
+    snapshot = await store.get_case_snapshot(case_id)
+    if snapshot is None:
+        raise ApplicationCaseStateError("Screening requires an active confirmed snapshot.")
+    application = snapshot.application
+    attrs = {
+        "name": (
+            application.applicant_name if application.entity_type.value == "INDIVIDUAL"
+            else application.registered_entity_name
+        ) or "",
+        "entity_type": application.entity_type.value,
+        "aliases": json.dumps(application.aliases),
+        "date_of_birth": application.date_of_birth.isoformat() if application.date_of_birth else "",
+        "id_number": application.pan or application.registration_id or "",
+        "nationality": application.nationality or "",
+    }
+    digest = hashlib.sha256(
+        json.dumps(attrs, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    results: list[VerificationResult] = []
+    async with store.screening_transaction(case_id, snapshot.snapshot_id):
+        for screening_type in (VerificationType.SANCTIONS, VerificationType.PEP):
+            verification_request = VerificationRequest(
+                case_id=case_id, applicant_id=case.applicant_id,
+                verification_type=screening_type,
+                requested_attributes={"snapshot_id": snapshot.snapshot_id, "context_sha256": digest},
+                requesting_service="underwriting-api",
+                requested_at=datetime.now(timezone.utc), idempotency_key=request.idempotency_key,
+                provider_routing_metadata={"initiator_user_id": user.user_id},
+            )
+            persisted = await store.create_verification_request(verification_request)
+            result = await store.get_verification_result_for_request(
+                case_id, persisted.verification_request_id
+            )
+            if result is None:
+                execution_request = persisted.model_copy(update={"requested_attributes": attrs})
+                result = await screening_adapter(screening_type, settings).verify(execution_request)
+                result = await store.append_verification_result(result)
+                await store.append_security_audit_event(SecurityAuditEvent(
+                    event_id=str(uuid.uuid4()), event_type="SCREENING_COMPLETED",
+                    actor_user_id=user.user_id, actor_role=user.role, case_id=case_id,
+                    target_id=result.verification_result_id, outcome=result.status.value,
+                    mfa_verified=user.mfa_verified, request_id=request_id_ctx.get(),
+                    metadata={"verification_type": screening_type.value, "provider_id": result.provider_id},
+                    created_at=result.checked_at,
+                ))
+            results.append(result)
+    if any(item.status in {VerificationStatus.ERROR, VerificationStatus.UNAVAILABLE} for item in results):
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "screening_unavailable", "message": "Screening is unavailable."},
+        )
+    return results
+
+
+@app.post(
+    "/cases/{case_id}/verifications/{result_id}/triage",
+    response_model=VerificationResult,
+    tags=["verifications"],
+)
+async def triage_screening_result(
+    case_id: str,
+    result_id: str,
+    request: ScreeningTriageRequest,
+    user: AuthenticatedUser = Depends(allow_compliance_triage),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
+    orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+) -> VerificationResult:
+    return await orchestrator.triage_screening(
+        case_id, result_id, request.decision, request.rationale, user.user_id,
+        user.role, user.mfa_verified, request_id_ctx.get(),
+    )
 
 
 @app.get("/cases/{case_id}/documents", response_model=list[DocumentExtractionResponse], tags=["cases"])

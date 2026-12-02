@@ -5,6 +5,7 @@ document upload and error sanitisation.
 
 import hashlib
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
@@ -156,6 +157,21 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
 def client():
     if not PG_URL:
         pytest.skip(requires_db.kwargs["reason"])
+    for header, user_id, options in (
+        (ADMIN, "admin-1", {}),
+        (ADMIN_NO_MFA, "admin-1", {"amr": ["pwd"]}),
+        (UNDERWRITER, "underwriter-a", {}),
+        (UNDERWRITER_B, "underwriter-b", {}),
+        (SENIOR, "senior-1", {}),
+        (CHECKER, "checker-1", {}),
+        (AUDITOR, "auditor-1", {}),
+        (NO_MFA, "underwriter-a", {"amr": ["pwd"], "claims": {"auth_time": None}}),
+        (
+            STALE_MFA, "underwriter-a",
+            {"auth_time": int(datetime.now(timezone.utc).timestamp()) - settings.mfa_max_age_seconds - 60},
+        ),
+    ):
+        header.update(_token_header(user_id, **options))
     underwriting_limiter.reset()
     with TestClient(app) as c:
         async def reset_and_seed():
@@ -557,6 +573,119 @@ def test_case_kyc_is_owned_idempotent_audited_and_keeps_evaluation_blocked(clien
     assert denied.status_code == 403
     evaluation = client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER)
     assert evaluation.status_code == 503
+
+
+def test_sanctions_screening_and_triage_protection(client, monkeypatch):
+    async def create_case(name, suffix):
+        store = app.state.store
+        now = datetime.now(timezone.utc)
+        case_id, document_id = str(uuid.uuid4()), str(uuid.uuid4())
+        await store.create_application_case(ApplicationCase(
+            case_id=case_id, applicant_id=f"APP-{suffix}", created_by="underwriter-a",
+            created_at=now, updated_at=now,
+        ))
+        await store.save_document_extraction(StoredDocumentExtraction(
+            document_id=document_id, uploaded_by="underwriter-a", filename="test.png",
+            content_type="image/png", object_key=f"verified/{document_id}/test.png",
+            extracted_at=now, expires_at=now + timedelta(days=90),
+            candidates=DocumentFinancialCandidates(), sha256_checksum="a" * 64,
+            byte_size=100, scan_status=DocumentScanStatus.CLEAN,
+        ))
+        await store.link_case_document(case_id, document_id)
+        await store.confirm_application_case(
+            case_id, UnderwriteRequest(
+                applicant_id=f"APP-{suffix}", applicant_name=name,
+                requested_loan_amount=100000, stated_monthly_income=10000,
+                verified_monthly_income=10000, total_monthly_debt=1000, liquid_reserves=50000,
+            ),
+            confirmed_by="underwriter-a", currency="INR",
+            income_result=IncomePolicyResult(monthly_income=Decimal("10000")),
+            expected_document_ids=[document_id], confirmed_by_role="UNDERWRITER",
+        )
+        return case_id
+
+    case_id = client.portal.call(create_case, "Test Sanctioned Person", "MATCH")
+    url = f"/cases/{case_id}/verifications/sanctions-pep"
+    from src.engine.sanctions_pep import LocalWatchlistSanctionsPEPAdapter
+
+    executions = []
+    original_execute = LocalWatchlistSanctionsPEPAdapter.execute
+
+    async def counted_execute(self, normalized_request, idempotency_key):
+        executions.append(self.verification_type)
+        return await original_execute(self, normalized_request, idempotency_key)
+
+    monkeypatch.setattr(LocalWatchlistSanctionsPEPAdapter, "execute", counted_execute)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(client.post, url, json={"idempotency_key": "screen-1"}, headers=UNDERWRITER)
+            for _ in range(2)
+        ]
+        first, concurrent_replay = [future.result() for future in futures]
+    assert first.status_code == 200
+    assert concurrent_replay.json() == first.json()
+    assert len(executions) == 2
+    sanction = first.json()[0]
+    assert sanction["status"] == "MATCH"
+    replay = client.post(url, json={"idempotency_key": "screen-1"}, headers=UNDERWRITER)
+    assert replay.json() == first.json()
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT protection_type FROM case_protected_rejections WHERE case_id = $1", case_id,
+    ) == "SANCTIONS_MATCH"
+    assert client.post(f"/cases/{case_id}/reopen", headers=ADMIN).status_code == 409
+    triage = f"/cases/{case_id}/verifications/{sanction['verification_result_id']}/triage"
+    denied = client.post(triage, json={
+        "decision": "CLEAR_FALSE_POSITIVE", "rationale": "reviewed",
+    }, headers=ADMIN)
+    assert denied.status_code == 409
+    assert denied.json()["detail"]["code"] == "sanctions_match_non_overridable"
+    assert client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER).status_code == 503
+
+    potential_case = client.portal.call(create_case, "Test Sanctioned", "POTENTIAL")
+    screened = client.post(
+        f"/cases/{potential_case}/verifications/sanctions-pep",
+        json={"idempotency_key": "screen-2"}, headers=UNDERWRITER,
+    )
+    assert screened.status_code == 200
+    potential = screened.json()[0]
+    assert potential["status"] == "POTENTIAL_MATCH"
+    triage = f"/cases/{potential_case}/verifications/{potential['verification_result_id']}/triage"
+    data = {"decision": "CLEAR_FALSE_POSITIVE", "rationale": "independent review"}
+    assert client.post(triage, json=data, headers=UNDERWRITER).status_code == 403
+    assert client.post(triage, json=data, headers=ADMIN_NO_MFA).status_code == 403
+    assert client.post(triage, json={**data, "rationale": " "}, headers=SENIOR).status_code == 422
+    cleared = client.post(triage, json=data, headers=SENIOR)
+    assert cleared.status_code == 200
+    assert cleared.json()["review_status"] == "CLEARED_BY_COMPLIANCE"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT COUNT(*) FROM verification_triage_records WHERE case_id = $1", potential_case,
+    ) == 1
+    self_case = client.portal.call(create_case, "Test Sanctioned", "SELF")
+    client.portal.call(
+        app.state.store.pool.execute,
+        "UPDATE application_cases SET created_by = $2 WHERE case_id = $1", self_case, "senior-1",
+    )
+    screened = client.post(
+        f"/cases/{self_case}/verifications/sanctions-pep",
+        json={"idempotency_key": "screen-self"}, headers=SENIOR,
+    )
+    assert screened.status_code == 200
+    result_id = screened.json()[0]["verification_result_id"]
+    assert client.post(
+        f"/cases/{self_case}/verifications/{result_id}/triage", json=data, headers=SENIOR
+    ).status_code == 403
+    confirmed = client.post(
+        f"/cases/{self_case}/verifications/{result_id}/triage",
+        json={"decision": "CONFIRM_MATCH", "rationale": "independent confirmation"},
+        headers=ADMIN,
+    )
+    assert confirmed.status_code == 200 and confirmed.json()["status"] == "MATCH"
+    assert client.portal.call(
+        app.state.store.pool.fetchval,
+        "SELECT protection_type FROM case_protected_rejections WHERE case_id = $1", self_case,
+    ) == "SANCTIONS_MATCH"
 
 
 def test_clean_upload_is_promoted_and_checksum_is_enforced(client, monkeypatch):

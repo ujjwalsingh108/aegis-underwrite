@@ -67,6 +67,12 @@ class AppSettings(BaseSettings):
     clamav_host: str | None = Field(default=None, description="ClamAV daemon host; required in staging/production")
     clamav_port: int = Field(default=3310, ge=1, le=65535, description="ClamAV daemon TCP port")
     clamav_timeout_seconds: float = Field(default=10.0, gt=0, le=60, description="ClamAV scan timeout")
+    sanctions_provider_mode: Literal["local_watchlist", "opensanctions"] = "local_watchlist"
+    opensanctions_base_url: str | None = None
+    opensanctions_api_key: SecretStr | None = None
+    sanctions_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    sanctions_match_threshold: float = Field(default=0.85, gt=0, le=1)
+    sanctions_potential_match_threshold: float = Field(default=0.65, gt=0, le=1)
     document_retention_days: int = Field(
         default=90, ge=1, le=90,
         description="Days to retain source documents and extraction candidates (maximum 90)",
@@ -223,6 +229,10 @@ class AppSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_security(self) -> "AppSettings":
+        if self.sanctions_potential_match_threshold >= self.sanctions_match_threshold:
+            raise ValueError("The potential match threshold must be lower than the match threshold.")
+        if self.opensanctions_base_url and not self.opensanctions_base_url.startswith("https://"):
+            raise ValueError("OPENSANCTIONS_BASE_URL must use HTTPS.")
         jwt_configured = any(
             (self.auth_jwt_issuer, self.auth_jwt_audience, self.auth_jwt_secret, self.auth_jwks_url)
         )

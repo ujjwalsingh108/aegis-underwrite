@@ -1,7 +1,7 @@
 """Normalized verification contracts shared by adapters, policy, and persistence."""
 
 from enum import Enum
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -36,8 +36,10 @@ class VerificationStatus(str, Enum):
 class VerificationReviewStatus(str, Enum):
     NOT_REQUIRED = "NOT_REQUIRED"
     PENDING = "PENDING"
+    NEEDS_REVIEW = "NEEDS_REVIEW"
     CONFIRMED = "CONFIRMED"
     REJECTED = "REJECTED"
+    CLEARED_BY_COMPLIANCE = "CLEARED_BY_COMPLIANCE"
 
 
 class SourceTrustLevel(str, Enum):
@@ -194,6 +196,19 @@ class KYCVerificationTrigger(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     idempotency_key: str = Field(..., min_length=1, max_length=128)
+
+
+class ScreeningTriageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["CLEAR_FALSE_POSITIVE", "CONFIRM_PEP_EDD", "CONFIRM_MATCH"]
+    rationale: str = Field(..., min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def require_written_rationale(self) -> "ScreeningTriageRequest":
+        if not self.rationale.strip():
+            raise ValueError("A written rationale is required.")
+        return self
 
 
 class VerificationResult(BaseModel):

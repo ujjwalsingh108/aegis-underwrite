@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
+from src.common.config import settings
 from src.common.schemas import ApplicationCase, EntityType
 from src.common.verification_schemas import (
     SourceTrustLevel,
@@ -142,18 +143,33 @@ class VerificationPolicyService:
                 and result.adapter_version == "1"
                 and result.normalization_metadata.get("classification_source")
                 == "PAN_STRUCTURAL_ONLY"
+            ) or (
+                result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
+                and result.verification_type in {VerificationType.SANCTIONS, VerificationType.PEP}
+                and result.provider_id == "local-watchlist-screener-v1"
+                and result.adapter_version == "1"
+                and settings.environment in {"development", "test"}
+                and result.normalization_metadata.get("watchlist_source")
+                == "SYNTHETIC_TEST_FIXTURE"
             )
             if not trusted:
                 untrusted.append(verification_type)
             if result.checked_at > checked_at or result.expires_at <= checked_at:
                 stale.append(verification_type)
-            if result.status in {
+            cleared_potential = (
+                verification_type in {VerificationType.SANCTIONS, VerificationType.PEP}
+                and result.status == VerificationStatus.POTENTIAL_MATCH
+                and result.review_status == VerificationReviewStatus.CLEARED_BY_COMPLIANCE
+            )
+            if not cleared_potential and (result.status in {
                 VerificationStatus.POTENTIAL_MATCH,
                 VerificationStatus.NEEDS_REVIEW,
-            } or result.review_status == VerificationReviewStatus.PENDING:
+            } or result.review_status in {
+                VerificationReviewStatus.PENDING, VerificationReviewStatus.NEEDS_REVIEW
+            }):
                 ambiguous.append(verification_type)
             if (
-                result.status != self._PASSING_STATUS[verification_type]
+                (result.status != self._PASSING_STATUS[verification_type] and not cleared_potential)
                 or result.review_status == VerificationReviewStatus.REJECTED
             ):
                 failed.append(verification_type)

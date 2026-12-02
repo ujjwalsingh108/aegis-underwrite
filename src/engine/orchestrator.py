@@ -44,6 +44,7 @@ from src.engine.decision_store import (
     MakerCheckerNotFoundError,
     MakerCheckerSeparationError,
     MakerCheckerStateError,
+    SanctionsMatchNonOverridableError,
 )
 from src.engine.guardrails import ESCALATION_RULE, reconcile_with_advisory
 from src.engine.income_policy import (
@@ -127,6 +128,24 @@ class PipelineOrchestrator:
         raise IndependentVerificationUnavailableError(
             "Independent KYC, sanctions, fraud, and UBO verification is not implemented; "
             "evaluation and finalization are unavailable."
+        )
+
+    async def triage_screening(
+        self, case_id: str, result_id: str, decision: str, rationale: str,
+        reviewer_user_id: str, reviewer_role: UserRole, mfa_verified: bool,
+        request_id: str | None,
+    ) -> Any:
+        results = await self.store.list_latest_verification_results(case_id)
+        if any(
+            result.verification_result_id == result_id
+            and result.verification_type.value == "SANCTIONS"
+            and result.status.value == "MATCH"
+            for result in results
+        ):
+            raise SanctionsMatchNonOverridableError("A sanctions match cannot be overridden.")
+        return await self.store.triage_screening_result(
+            case_id, result_id, decision, rationale, reviewer_user_id, reviewer_role,
+            mfa_verified, request_id,
         )
 
     # ----------------------------------------------------------------------------------

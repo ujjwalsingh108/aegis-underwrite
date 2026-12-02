@@ -173,6 +173,11 @@ class UnderwriteRequest(BaseModel):
     entity_type: EntityType = EntityType.INDIVIDUAL
     pan: str | None = Field(default=None, max_length=10)
     applicant_name: str | None = Field(default=None, max_length=200)
+    aliases: list[Annotated[str, StringConstraints(max_length=200)]] = Field(
+        default_factory=list, max_length=20
+    )
+    nationality: str | None = Field(default=None, max_length=100)
+    registration_id: str | None = Field(default=None, max_length=100)
     date_of_birth: date | None = None
     pin_code: str | None = Field(default=None, max_length=12)
     address_state: str | None = Field(default=None, max_length=100)
