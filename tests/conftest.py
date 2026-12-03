@@ -44,6 +44,7 @@ from src.common.schemas import ApplicantProfile, EntityType  # noqa: E402
 PG_URL = os.environ["DATABASE_URL"]
 LEDGER_TABLES = (
     "security_audit_events, maker_checker_requests, revoked_tokens, users, "
+    "review_queue_items, "
     "document_field_corrections, document_extracted_tables, "
     "case_beneficial_owners, verification_triage_records, verification_history, verification_results, verification_requests, "
     "application_cases, case_documents, case_protected_rejections, case_evaluations, "

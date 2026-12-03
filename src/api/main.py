@@ -56,6 +56,12 @@ from src.common.schemas import (
     EvidenceReconciliation,
     FinalizeCaseRequest,
     IncomeOverride,
+    ReviewEvidenceRef,
+    ReviewItemType,
+    ReviewPriority,
+    ReviewQueueItem,
+    ReviewQueueResolutionRequest,
+    ReviewQueueStatus,
     StoredDocumentExtraction,
     UnderwritingDecision,
 )
@@ -85,6 +91,9 @@ from src.engine.decision_store import (
     MakerCheckerNotFoundError,
     MakerCheckerSeparationError,
     MakerCheckerStateError,
+    ReviewQueueConflictError,
+    ReviewQueueForbiddenError,
+    ReviewQueueItemNotFoundError,
     SanctionsMatchNonOverridableError,
     VerificationIdempotencyConflictError,
     VerificationRequestNotFoundError,
@@ -103,8 +112,10 @@ from src.engine.orchestrator import (
     income_evidence_claim_values,
     income_evidence_references,
 )
+from src.engine.review_queue import build_review_queue_item
 from src.engine.sanctions_pep import screening_adapter
 from src.engine.ubo_verification import screen_resolved_owners, ubo_adapter
+from src.ui.bff import router as bff_router
 from src.vision.document_service import (
     DocumentObjectStorage,
     DocumentPageLimitExceededError,
@@ -165,6 +176,7 @@ app = FastAPI(
     redoc_url="/redoc" if settings.docs_enabled else None,
     openapi_url="/openapi.json" if settings.docs_enabled else None,
 )
+app.include_router(bff_router)
 
 
 @app.middleware("http")
@@ -187,7 +199,7 @@ app.add_middleware(
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-CSRF-Token"],
     expose_headers=["X-Request-ID"],
 )
 
@@ -205,6 +217,18 @@ allow_audit_read = RoleChecker(
     [UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER, UserRole.AUDITOR]
 )
 allow_any_authenticated_role = RoleChecker(list(UserRole))
+allow_review_queue_claim = RoleChecker(
+    [UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER, UserRole.CHECKER]
+)
+allow_review_queue_read = RoleChecker(
+    [
+        UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER,
+        UserRole.CHECKER, UserRole.AUDITOR,
+    ]
+)
+allow_review_queue_resolution = RoleChecker(
+    [UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER, UserRole.CHECKER]
+)
 
 
 @app.exception_handler(ApplicationCaseNotFoundError)
@@ -236,6 +260,30 @@ async def document_not_clean_handler(request: Request, exc: DocumentNotCleanErro
 @app.exception_handler(MakerCheckerNotFoundError)
 async def maker_checker_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=404, content={"detail": "Maker-checker request not found."})
+
+
+@app.exception_handler(ReviewQueueItemNotFoundError)
+async def review_queue_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=404,
+        content={"detail": {"code": "review_item_not_found", "message": "Review item not found."}},
+    )
+
+
+@app.exception_handler(ReviewQueueForbiddenError)
+async def review_queue_forbidden_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"detail": {"code": "review_queue_forbidden", "message": str(exc)}},
+    )
+
+
+@app.exception_handler(ReviewQueueConflictError)
+async def review_queue_conflict_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": {"code": "review_queue_conflict", "message": str(exc)}},
+    )
 
 
 @app.exception_handler(MakerCheckerSeparationError)
@@ -329,6 +377,110 @@ def get_malware_scanner(request: Request) -> MalwareScanner:
     return request.app.state.malware_scanner
 
 
+async def _enqueue_verification_review(
+    store: DecisionRepository,
+    result: VerificationResult,
+    initiator_user_id: str | None,
+    snapshot_id: str | None = None,
+) -> None:
+    if result.status not in {
+        VerificationStatus.NEEDS_REVIEW,
+        VerificationStatus.POTENTIAL_MATCH,
+        VerificationStatus.UNAVAILABLE,
+        VerificationStatus.ERROR,
+    }:
+        return
+    outage = result.status in {VerificationStatus.UNAVAILABLE, VerificationStatus.ERROR}
+    item = build_review_queue_item(
+        case_id=result.case_id,
+        snapshot_id=(
+            str(result.normalization_metadata["snapshot_id"])
+            if result.normalization_metadata.get("snapshot_id") else snapshot_id
+        ),
+        item_type=ReviewItemType.PROVIDER_OUTAGE if outage else ReviewItemType.VERIFICATION_NEEDS_REVIEW,
+        priority=ReviewPriority.HIGH if outage or result.status == VerificationStatus.POTENTIAL_MATCH
+        else ReviewPriority.MEDIUM,
+        source_key=f"verification:{result.verification_result_id}",
+        reason_codes=[
+            result.status.value,
+            *([result.error_code] if result.error_code else []),
+        ],
+        evidence_refs=[
+            ReviewEvidenceRef(
+                verification_result_id=result.verification_result_id,
+                reference=reference,
+            )
+            for reference in result.evidence_refs
+        ],
+        initiated_by_user_id=initiator_user_id,
+        now=result.checked_at,
+    )
+    await store.enqueue_review_queue_item(item)
+
+
+async def _enqueue_confirmation_reviews(
+    store: DecisionRepository,
+    snapshot: ConfirmedInputSnapshot,
+    documents: list[StoredDocumentExtraction],
+    initiator_user_id: str,
+) -> None:
+    for index, reference in enumerate(snapshot.evidence_reconciliation):
+        if reference.reconciliation_status != "UNCORROBORATED_MANUAL_ENTRY":
+            continue
+        item = build_review_queue_item(
+            case_id=snapshot.case_id,
+            snapshot_id=snapshot.snapshot_id,
+            item_type=ReviewItemType.INCOME_EVIDENCE_DISCREPANCY,
+            priority=ReviewPriority.HIGH,
+            source_key=f"confirmation:{snapshot.snapshot_id}:manual:{index}",
+            reason_codes=["UNCORROBORATED_MANUAL_ENTRY"],
+            evidence_refs=[ReviewEvidenceRef(
+                document_id=reference.document_id,
+                page_number=reference.page_number,
+                table_index=reference.table_index,
+                cell_ref=reference.cell_ref,
+            )],
+            initiated_by_user_id=initiator_user_id,
+            now=snapshot.confirmed_at,
+        )
+        await store.enqueue_review_queue_item(item)
+
+    referenced_documents = {item.document_id for item in snapshot.evidence_reconciliation}
+    for document in documents:
+        if document.document_id not in referenced_documents:
+            continue
+        low_confidence = [
+            getattr(document.candidates, field)
+            for field in (
+                "monthly_income", "monthly_liabilities", "liquid_reserves",
+                "collateral_value", "annual_operating_income", "annual_debt_service",
+            )
+            if getattr(document.candidates, field).value is not None
+            and getattr(document.candidates, field).confidence is not None
+            and getattr(document.candidates, field).confidence < 0.5
+        ]
+        if not low_confidence:
+            continue
+        item = build_review_queue_item(
+            case_id=snapshot.case_id,
+            snapshot_id=snapshot.snapshot_id,
+            item_type=ReviewItemType.LOW_CONFIDENCE_EXTRACTION,
+            priority=ReviewPriority.MEDIUM,
+            source_key=f"confirmation:{snapshot.snapshot_id}:low-confidence:{document.document_id}",
+            reason_codes=["VISION_CONFIDENCE_BELOW_0_5"],
+            evidence_refs=[
+                ReviewEvidenceRef(
+                    document_id=document.document_id,
+                    page_number=candidate.page_number,
+                )
+                for candidate in low_confidence
+            ],
+            initiated_by_user_id=initiator_user_id,
+            now=snapshot.confirmed_at,
+        )
+        await store.enqueue_review_queue_item(item)
+
+
 def _safe_filename(filename: str | None) -> str:
     basename = (filename or "document").replace("\\", "/").rsplit("/", 1)[-1]
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", basename).strip("._")[:128]
@@ -353,6 +505,7 @@ async def _stream_document(
     actor: AuthenticatedUser,
     *,
     case_id: str | None = None,
+    inline: bool = False,
 ) -> StreamingResponse:
     if extraction.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Document retention period has expired.")
@@ -364,7 +517,9 @@ async def _stream_document(
         media_type=extraction.content_type,
         headers={
             "Cache-Control": "no-store",
-            "Content-Disposition": f'attachment; filename="{extraction.filename}"',
+            "Content-Disposition": (
+                f'{"inline" if inline else "attachment"}; filename="{extraction.filename}"'
+            ),
         },
     )
 
@@ -739,12 +894,16 @@ async def verify_case_kyc(
         requesting_service="underwriting-api",
         requested_at=now,
         idempotency_key=request.idempotency_key,
+        provider_routing_metadata={"initiator_user_id": user.user_id},
     )
     persisted_request = await store.create_verification_request(verification_request)
     existing_result = await store.get_verification_result_for_request(
         case_id, persisted_request.verification_request_id
     )
     if existing_result is not None:
+        await _enqueue_verification_review(
+            store, existing_result, user.user_id, snapshot.snapshot_id
+        )
         return existing_result
 
     execution_request = persisted_request.model_copy(update={"requested_attributes": attributes})
@@ -775,6 +934,7 @@ async def verify_case_kyc(
             created_at=result.checked_at,
         )
     )
+    await _enqueue_verification_review(store, result, user.user_id, snapshot.snapshot_id)
     logger.info(
         "local_kyc_verification_completed",
         extra={
@@ -848,6 +1008,8 @@ async def verify_case_sanctions_pep(
                     created_at=result.checked_at,
                 ))
             results.append(result)
+    for result in results:
+        await _enqueue_verification_review(store, result, user.user_id, snapshot.snapshot_id)
     if any(item.status in {VerificationStatus.ERROR, VerificationStatus.UNAVAILABLE} for item in results):
         raise HTTPException(
             status_code=503,
@@ -924,6 +1086,7 @@ async def verify_case_fraud(
                 metadata={"provider_id": result.provider_id},
                 created_at=result.checked_at,
             ))
+    await _enqueue_verification_review(store, result, user.user_id, snapshot.snapshot_id)
     if result.status in {VerificationStatus.ERROR, VerificationStatus.UNAVAILABLE}:
         raise HTTPException(
             status_code=503,
@@ -1157,7 +1320,8 @@ async def list_case_documents(
 
 @app.get("/cases/{case_id}/documents/{document_id}/content", tags=["cases"])
 async def get_case_document_content(
-    case_id: str, document_id: str, user: AuthenticatedUser = Depends(allow_audit_read),
+    case_id: str, document_id: str, inline: bool = False,
+    user: AuthenticatedUser = Depends(allow_audit_read),
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
 ) -> StreamingResponse:
@@ -1166,7 +1330,7 @@ async def get_case_document_content(
     for item in documents:
         if item.document.document_id == document_id:
             return await _stream_document(
-                item.document, storage, store, user, case_id=case_id
+                item.document, storage, store, user, case_id=case_id, inline=inline
             )
     raise DocumentExtractionNotFoundError(document_id)
 
@@ -1178,7 +1342,7 @@ async def get_case_document_content(
 async def get_case_document_evidence(
     case_id: str,
     document_id: str,
-    user: AuthenticatedUser = Depends(allow_audit_read),
+    user: AuthenticatedUser = Depends(allow_review_queue_read),
     store: DecisionRepository = Depends(get_store),
     storage: DocumentObjectStorage | None = Depends(get_document_storage),
 ) -> dict:
@@ -1198,6 +1362,7 @@ async def get_case_document_evidence(
     return {
         "document_id": document_id,
         "document_sha256": linked.sha256_checksum,
+        "scan_status": linked.scan_status.value,
         "extracted_text_pages": linked.extracted_text_pages,
         "extraction_version": linked.extraction_version,
         "tables": tables,
@@ -1505,13 +1670,15 @@ async def confirm_case(
             status_code=409,
             detail="; ".join(errors),
         )
-    return await orchestrator.confirm_case(
+    snapshot = await orchestrator.confirm_case(
         case_id, request, confirmed_by=user.user_id, role=user.role.value,
         document_ids=[document.document_id for document in documents], reference_errors=errors,
         evidence_reconciliation=reconciliations,
         income_override=income_override,
         approved_override_request_id=request.approved_override_request_id,
     )
+    await _enqueue_confirmation_reviews(store, snapshot, documents, user.user_id)
+    return snapshot
 
 
 @app.post(
@@ -1553,7 +1720,7 @@ async def create_maker_checker_request(
         payload = policy_payload.model_dump(mode="json")
 
     now = datetime.now(timezone.utc)
-    return await store.create_maker_checker_request(
+    maker_request = await store.create_maker_checker_request(
         case_id,
         request.action_type,
         payload,
@@ -1564,6 +1731,21 @@ async def create_maker_checker_request(
         now + timedelta(days=7),
         user.mfa_verified,
     )
+    item_type = (
+        ReviewItemType.POLICY_EXCEPTION
+        if request.action_type == MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE
+        else ReviewItemType.MAKER_CHECKER_APPROVAL
+    )
+    await store.enqueue_review_queue_item(build_review_queue_item(
+        case_id=case_id,
+        item_type=item_type,
+        priority=ReviewPriority.MEDIUM,
+        source_key=f"maker-checker:{maker_request.request_id}",
+        reason_codes=[request.action_type.value],
+        initiated_by_user_id=user.user_id,
+        now=now,
+    ))
+    return maker_request
 
 
 @app.get(
@@ -1629,6 +1811,87 @@ async def decide_maker_checker_request(
             detail={"code": "maker_checker_expired", "message": "Maker-checker request expired before review."},
         )
     return item
+
+
+@app.get(
+    "/review-queue",
+    response_model=list[ReviewQueueItem],
+    tags=["review"],
+)
+async def list_review_queue(
+    status_filter: ReviewQueueStatus | None = Query(default=None, alias="status"),
+    priority: ReviewPriority | None = None,
+    assigned_to_me: bool = False,
+    limit: int = Query(default=100, ge=1, le=500),
+    user: AuthenticatedUser = Depends(allow_audit_read),
+    store: DecisionRepository = Depends(get_store),
+) -> list[ReviewQueueItem]:
+    return await store.list_review_queue_items(
+        user.user_id,
+        user.role,
+        status=status_filter,
+        priority=priority,
+        assigned_to_me=assigned_to_me,
+        limit=limit,
+    )
+
+
+@app.post(
+    "/review-queue/{review_item_id}/claim",
+    response_model=ReviewQueueItem,
+    tags=["review"],
+    dependencies=[Depends(enforce_rate_limit)],
+)
+async def claim_review_queue_item(
+    review_item_id: str,
+    user: AuthenticatedUser = Depends(allow_review_queue_claim),
+    store: DecisionRepository = Depends(get_store),
+) -> ReviewQueueItem:
+    event = SecurityAuditEvent(
+        event_id=str(uuid.uuid4()),
+        event_type="REVIEW_QUEUE_ITEM_CLAIMED",
+        actor_user_id=user.user_id,
+        actor_role=user.role,
+        outcome="CLAIMED",
+        mfa_verified=user.mfa_verified,
+        request_id=request_id_ctx.get(),
+        metadata={},
+        created_at=datetime.now(timezone.utc),
+    )
+    return await store.claim_review_queue_item(review_item_id, user.user_id, user.role, event)
+
+
+@app.post(
+    "/review-queue/{review_item_id}/resolve",
+    response_model=ReviewQueueItem,
+    tags=["review"],
+    dependencies=[Depends(enforce_rate_limit), Depends(require_mfa)],
+)
+async def resolve_review_queue_item(
+    review_item_id: str,
+    request: ReviewQueueResolutionRequest,
+    user: AuthenticatedUser = Depends(allow_review_queue_resolution),
+    store: DecisionRepository = Depends(get_store),
+) -> ReviewQueueItem:
+    event = SecurityAuditEvent(
+        event_id=str(uuid.uuid4()),
+        event_type="REVIEW_QUEUE_ITEM_RESOLVED",
+        actor_user_id=user.user_id,
+        actor_role=user.role,
+        outcome="RESOLVED",
+        mfa_verified=user.mfa_verified,
+        request_id=request_id_ctx.get(),
+        metadata={},
+        created_at=datetime.now(timezone.utc),
+    )
+    return await store.resolve_review_queue_item(
+        review_item_id,
+        user.user_id,
+        user.role,
+        request.resolution_disposition,
+        request.resolution_notes,
+        event,
+    )
 
 
 @app.get("/cases/{case_id}/snapshot", response_model=ConfirmedInputSnapshot, tags=["cases"])

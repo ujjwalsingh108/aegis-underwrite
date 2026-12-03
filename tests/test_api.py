@@ -22,6 +22,7 @@ from src.api.auth import AuthenticatedUser, get_current_user
 from src.api.main import app, get_orchestrator, get_store
 from src.api.middleware import underwriting_limiter
 from src.common.config import settings
+from src.common.identity_schemas import UserRole
 from src.common.schemas import (
     ApplicationCase,
     DocumentFinancialCandidates,
@@ -238,6 +239,62 @@ def _png_bytes() -> bytes:
     buffer = BytesIO()
     Image.new("RGB", (32, 32), "white").save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_review_queue_scope_and_auditor_claim_rejection():
+    store = MagicMock()
+    store.list_review_queue_items = AsyncMock(return_value=[])
+    store.claim_review_queue_item = AsyncMock()
+    users = {
+        UNDERWRITER["Authorization"]: AuthenticatedUser(
+            user_id="underwriter-svc",
+            role="UNDERWRITER",
+            email="underwriter-a@example.test",
+            display_name="Underwriter A",
+            mfa_enabled=True,
+            mfa_verified=True,
+            mfa_claim_present=True,
+            auth_time=int(datetime.now(timezone.utc).timestamp()),
+            jti="review-queue-underwriter",
+            token_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        ),
+        AUDITOR["Authorization"]: AuthenticatedUser(
+            user_id="auditor-1",
+            role="AUDITOR",
+            email="auditor@example.test",
+            display_name="Test Auditor",
+            mfa_enabled=True,
+            mfa_verified=True,
+            mfa_claim_present=True,
+            auth_time=int(datetime.now(timezone.utc).timestamp()),
+            jti="review-queue-auditor",
+            token_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        ),
+    }
+
+    async def current_user(request: Request):
+        return users[request.headers["authorization"]]
+
+    previous_overrides = app.dependency_overrides.copy()
+    app.dependency_overrides[get_store] = lambda: store
+    app.dependency_overrides[get_current_user] = current_user
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            listed = await client.get("/review-queue", headers=UNDERWRITER)
+            assert listed.status_code == 200
+            store.list_review_queue_items.assert_awaited_once()
+            assert store.list_review_queue_items.await_args.args[:2] == (
+                "underwriter-svc", UserRole.UNDERWRITER,
+            )
+            claimed = await client.post(
+                "/review-queue/item-1/claim", headers=AUDITOR
+            )
+            assert claimed.status_code == 403
+            store.claim_review_queue_item.assert_not_awaited()
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
 
 
 def test_health_and_ready_are_public(client):
@@ -1334,6 +1391,12 @@ def test_case_confirmation_uses_reviewed_income_and_evaluation_remains_blocked(
     original = client.get(f"/cases/{case_id}/documents/{documents[0]}/content", headers=UNDERWRITER)
     assert original.status_code == 200 and original.content == _png_bytes()
     assert original.headers["cache-control"] == "no-store"
+    inline_original = client.get(
+        f"/cases/{case_id}/documents/{documents[0]}/content?inline=true",
+        headers=UNDERWRITER,
+    )
+    assert inline_original.status_code == 200
+    assert inline_original.headers["content-disposition"].startswith("inline;")
     assert "object_key" not in client.get(f"/cases/{case_id}/documents", headers=AUDITOR).text
     before_evidence = client.get(
         f"/cases/{case_id}/documents/{documents[0]}/evidence", headers=UNDERWRITER
@@ -1445,6 +1508,14 @@ def test_case_confirmation_uses_reviewed_income_and_evaluation_remains_blocked(
     assert any(
         item["reconciliation_status"] == "UNCORROBORATED_MANUAL_ENTRY"
         for item in reconciliations
+    )
+    review_items = client.get("/review-queue", headers=UNDERWRITER)
+    assert review_items.status_code == 200
+    assert any(
+        item["case_id"] == case_id
+        and item["item_type"] == "INCOME_EVIDENCE_DISCREPANCY"
+        and "UNCORROBORATED_MANUAL_ENTRY" in item["reason_codes"]
+        for item in review_items.json()
     )
     assert client.get(f"/cases/{case_id}/snapshot", headers=AUDITOR).status_code == 200
     assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0

@@ -344,6 +344,81 @@ class EvidenceReconciliation(BaseModel):
     ]
 
 
+class ReviewItemType(str, Enum):
+    LOW_CONFIDENCE_EXTRACTION = "LOW_CONFIDENCE_EXTRACTION"
+    VERIFICATION_NEEDS_REVIEW = "VERIFICATION_NEEDS_REVIEW"
+    PROVIDER_OUTAGE = "PROVIDER_OUTAGE"
+    INCOME_EVIDENCE_DISCREPANCY = "INCOME_EVIDENCE_DISCREPANCY"
+    MAKER_CHECKER_APPROVAL = "MAKER_CHECKER_APPROVAL"
+    POLICY_EXCEPTION = "POLICY_EXCEPTION"
+
+
+class ReviewPriority(str, Enum):
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+
+
+class ReviewQueueStatus(str, Enum):
+    OPEN = "OPEN"
+    IN_REVIEW = "IN_REVIEW"
+    RESOLVED = "RESOLVED"
+    ESCALATED = "ESCALATED"
+
+
+class ReviewResolutionDisposition(str, Enum):
+    APPROVED_WITH_EVIDENCE = "APPROVED_WITH_EVIDENCE"
+    CORRECTED_AND_RESUBMITTED = "CORRECTED_AND_RESUBMITTED"
+    ESCALATED_TO_SENIOR = "ESCALATED_TO_SENIOR"
+    REJECTED_INSUFFICIENT_EVIDENCE = "REJECTED_INSUFFICIENT_EVIDENCE"
+
+
+class ReviewEvidenceRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str | None = None
+    page_number: int | None = Field(default=None, ge=1)
+    table_index: int | None = Field(default=None, ge=0)
+    cell_ref: str | None = None
+    verification_result_id: str | None = None
+    reference: str | None = None
+
+
+class ReviewQueueItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_item_id: str
+    case_id: str
+    snapshot_id: str | None = None
+    item_type: ReviewItemType
+    priority: ReviewPriority
+    status: ReviewQueueStatus
+    reason_codes: list[str] = Field(default_factory=list)
+    evidence_refs: list[ReviewEvidenceRef] = Field(default_factory=list)
+    assigned_to_user_id: str | None = None
+    sla_due_at: AwareDatetime
+    resolution_disposition: ReviewResolutionDisposition | None = None
+    resolution_notes: str | None = None
+    resolved_by_user_id: str | None = None
+    resolved_at: AwareDatetime | None = None
+    created_at: AwareDatetime
+    source_key: str
+    initiated_by_user_id: str | None = None
+
+
+class ReviewQueueResolutionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resolution_disposition: ReviewResolutionDisposition
+    resolution_notes: str = Field(..., min_length=1, max_length=4000)
+
+    @model_validator(mode="after")
+    def require_nonblank_notes(self) -> "ReviewQueueResolutionRequest":
+        if not self.resolution_notes.strip():
+            raise ValueError("Resolution notes are required.")
+        return self
+
+
 class FinancialFigureCandidate(BaseModel):
     """A model-extracted value with source evidence; never a verified underwriting input."""
 

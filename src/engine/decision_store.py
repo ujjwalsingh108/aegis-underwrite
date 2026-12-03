@@ -42,6 +42,12 @@ from src.common.schemas import (
     EvidenceReconciliation,
     ExtractedTableArtifact,
     IncomeOverride,
+    ReviewEvidenceRef,
+    ReviewItemType,
+    ReviewPriority,
+    ReviewQueueItem,
+    ReviewQueueStatus,
+    ReviewResolutionDisposition,
     StoredDocumentExtraction,
     StoredExtractedTable,
     UnderwriteRequest,
@@ -62,6 +68,7 @@ from src.engine.income_policy import (
     IncomePolicyResult,
     SalaryIncomeEvidence,
 )
+from src.engine.review_queue import build_review_queue_item, reviewer_satisfies_four_eyes
 
 if TYPE_CHECKING:
     import asyncpg
@@ -196,6 +203,18 @@ class DecisionRepository(Protocol):
         reviewer_user_id: str, reviewer_role: UserRole, mfa_verified: bool,
         request_id: str | None,
     ) -> VerificationResult: ...
+    async def enqueue_review_queue_item(self, item: ReviewQueueItem) -> ReviewQueueItem: ...
+    async def list_review_queue_items(
+        self, user_id: str, role: UserRole, *, status: ReviewQueueStatus | None = None,
+        priority: ReviewPriority | None = None, assigned_to_me: bool = False, limit: int = 100,
+    ) -> list[ReviewQueueItem]: ...
+    async def claim_review_queue_item(
+        self, review_item_id: str, user_id: str, role: UserRole, event: SecurityAuditEvent
+    ) -> ReviewQueueItem: ...
+    async def resolve_review_queue_item(
+        self, review_item_id: str, user_id: str, role: UserRole,
+        disposition: ReviewResolutionDisposition, notes: str, event: SecurityAuditEvent,
+    ) -> ReviewQueueItem: ...
     async def save_case_beneficial_owners(
         self, case_id: str, verification_result_id: str, owners: list[dict[str, Any]],
     ) -> None: ...
@@ -266,6 +285,18 @@ class MakerCheckerNotFoundError(Exception):
 
 
 class MakerCheckerStateError(Exception):
+    pass
+
+
+class ReviewQueueItemNotFoundError(Exception):
+    pass
+
+
+class ReviewQueueConflictError(Exception):
+    pass
+
+
+class ReviewQueueForbiddenError(Exception):
     """The request is no longer pending or has expired."""
 
 
@@ -465,6 +496,28 @@ class PostgresDecisionStore:
             expires_at=row["expires_at"],
         )
 
+    @staticmethod
+    def _review_queue_item_from_row(row: Any) -> ReviewQueueItem:
+        return ReviewQueueItem(
+            review_item_id=row["review_item_id"],
+            case_id=row["case_id"],
+            snapshot_id=row["snapshot_id"],
+            item_type=row["item_type"],
+            priority=row["priority"],
+            status=row["status"],
+            reason_codes=json.loads(row["reason_codes_text"]),
+            evidence_refs=json.loads(row["evidence_refs_text"]),
+            assigned_to_user_id=row["assigned_to_user_id"],
+            sla_due_at=row["sla_due_at"],
+            resolution_disposition=row["resolution_disposition"],
+            resolution_notes=row["resolution_notes"],
+            resolved_by_user_id=row["resolved_by_user_id"],
+            resolved_at=row["resolved_at"],
+            created_at=row["created_at"],
+            source_key=row["source_key"],
+            initiated_by_user_id=row["initiated_by_user_id"],
+        )
+
     async def aopen(self) -> None:
         if self._pool is not None:
             return
@@ -491,7 +544,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0009_document_evidence_persistence":
+        if version != "0010_human_review_workflow":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -1204,6 +1257,25 @@ class PostgresDecisionStore:
                 "WHERE case_id = $1",
                 case_id, ApplicationCaseState.CONFIRMED.value, snapshot.snapshot_id, now,
             )
+            for index, reference in enumerate(snapshot.evidence_reconciliation):
+                if reference.reconciliation_status != "UNCORROBORATED_MANUAL_ENTRY":
+                    continue
+                await self._insert_review_queue_item(conn, build_review_queue_item(
+                    case_id=case_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    item_type=ReviewItemType.INCOME_EVIDENCE_DISCREPANCY,
+                    priority=ReviewPriority.HIGH,
+                    source_key=f"confirmation:{snapshot.snapshot_id}:manual:{index}",
+                    reason_codes=["UNCORROBORATED_MANUAL_ENTRY"],
+                    evidence_refs=[ReviewEvidenceRef(
+                        document_id=reference.document_id,
+                        page_number=reference.page_number,
+                        table_index=reference.table_index,
+                        cell_ref=reference.cell_ref,
+                    )],
+                    initiated_by_user_id=confirmed_by,
+                    now=now,
+                ))
             return snapshot
 
     async def get_case_snapshot(self, case_id: str) -> ConfirmedInputSnapshot | None:
@@ -1495,7 +1567,10 @@ class PostgresDecisionStore:
                 await self._lock_case(conn, result.case_id)
             request = await conn.fetchrow(
                 """
-                SELECT verification_type FROM verification_requests
+                SELECT verification_type,
+                       requested_attributes::text AS requested_attributes_json,
+                       provider_routing_metadata::text AS provider_routing_metadata_json
+                FROM verification_requests
                 WHERE case_id = $1 AND verification_request_id = $2
                 FOR UPDATE
                 """,
@@ -1639,6 +1714,48 @@ class PostgresDecisionStore:
                     """,
                     result.case_id,
                 )
+            if result.status in {
+                VerificationStatus.NEEDS_REVIEW,
+                VerificationStatus.POTENTIAL_MATCH,
+                VerificationStatus.UNAVAILABLE,
+                VerificationStatus.ERROR,
+            }:
+                request_attributes = json.loads(request["requested_attributes_json"])
+                request_metadata = json.loads(request["provider_routing_metadata_json"])
+                provider_outage = result.status in {
+                    VerificationStatus.UNAVAILABLE, VerificationStatus.ERROR,
+                }
+                review_item = build_review_queue_item(
+                    case_id=result.case_id,
+                    snapshot_id=(
+                        str(request_attributes["snapshot_id"])
+                        if request_attributes.get("snapshot_id") else None
+                    ),
+                    item_type=(
+                        ReviewItemType.PROVIDER_OUTAGE if provider_outage
+                        else ReviewItemType.VERIFICATION_NEEDS_REVIEW
+                    ),
+                    priority=(
+                        ReviewPriority.HIGH
+                        if provider_outage or result.status == VerificationStatus.POTENTIAL_MATCH
+                        else ReviewPriority.MEDIUM
+                    ),
+                    source_key=f"verification:{result.verification_result_id}",
+                    reason_codes=[
+                        result.status.value,
+                        *([result.error_code] if result.error_code else []),
+                    ],
+                    evidence_refs=[
+                        ReviewEvidenceRef(
+                            verification_result_id=result.verification_result_id,
+                            reference=reference,
+                        )
+                        for reference in result.evidence_refs
+                    ],
+                    initiated_by_user_id=request_metadata.get("initiator_user_id"),
+                    now=result.checked_at,
+                )
+                await self._insert_review_queue_item(conn, review_item)
             return result
 
     async def get_verification_result_for_request(
@@ -1880,6 +1997,255 @@ class PostgresDecisionStore:
             )
             for row in rows
         ]
+
+    @staticmethod
+    async def _insert_review_queue_item(conn: Any, item: ReviewQueueItem) -> None:
+        await conn.execute(
+            """
+            INSERT INTO review_queue_items (
+                review_item_id, case_id, snapshot_id, item_type, priority, status,
+                reason_codes_json, evidence_refs_json, assigned_to_user_id, sla_due_at,
+                resolution_disposition, resolution_notes, resolved_by_user_id, resolved_at,
+                created_at, source_key, initiated_by_user_id
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10,
+                $11, $12, $13, $14, $15, $16, $17
+            )
+            ON CONFLICT (case_id, source_key) DO NOTHING
+            """,
+            item.review_item_id, item.case_id, item.snapshot_id, item.item_type.value,
+            item.priority.value, item.status.value, json.dumps(item.reason_codes),
+            json.dumps([reference.model_dump(mode="json") for reference in item.evidence_refs]),
+            item.assigned_to_user_id, item.sla_due_at,
+            item.resolution_disposition.value if item.resolution_disposition else None,
+            item.resolution_notes, item.resolved_by_user_id, item.resolved_at,
+            item.created_at, item.source_key, item.initiated_by_user_id,
+        )
+
+    @staticmethod
+    def _review_queue_select() -> str:
+        return (
+            "SELECT review_item_id, case_id, snapshot_id, item_type, priority, status, "
+            "reason_codes_json::text AS reason_codes_text, "
+            "evidence_refs_json::text AS evidence_refs_text, assigned_to_user_id, sla_due_at, "
+            "resolution_disposition, resolution_notes, resolved_by_user_id, resolved_at, "
+            "created_at, source_key, initiated_by_user_id FROM review_queue_items"
+        )
+
+    async def enqueue_review_queue_item(self, item: ReviewQueueItem) -> ReviewQueueItem:
+        if not item.source_key.strip():
+            raise ValueError("Review queue source keys cannot be blank.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            inserted = await conn.fetchval(
+                """
+                INSERT INTO review_queue_items (
+                    review_item_id, case_id, snapshot_id, item_type, priority, status,
+                    reason_codes_json, evidence_refs_json, assigned_to_user_id, sla_due_at,
+                    resolution_disposition, resolution_notes, resolved_by_user_id, resolved_at,
+                    created_at, source_key, initiated_by_user_id
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10,
+                    $11, $12, $13, $14, $15, $16, $17
+                )
+                ON CONFLICT (case_id, source_key) DO NOTHING
+                RETURNING review_item_id
+                """,
+                item.review_item_id, item.case_id, item.snapshot_id, item.item_type.value,
+                item.priority.value, item.status.value, json.dumps(item.reason_codes),
+                json.dumps([reference.model_dump(mode="json") for reference in item.evidence_refs]),
+                item.assigned_to_user_id, item.sla_due_at,
+                item.resolution_disposition.value if item.resolution_disposition else None,
+                item.resolution_notes, item.resolved_by_user_id, item.resolved_at,
+                item.created_at, item.source_key, item.initiated_by_user_id,
+            )
+            row = await conn.fetchrow(
+                f"{self._review_queue_select()} WHERE case_id = $1 AND source_key = $2",
+                item.case_id, item.source_key,
+            )
+            if row is None:
+                raise RuntimeError("Review queue enqueue did not persist an item.")
+            if inserted is None and row["item_type"] != item.item_type.value:
+                raise ReviewQueueConflictError("Review source key already belongs to another item type.")
+            return self._review_queue_item_from_row(row)
+
+    async def list_review_queue_items(
+        self,
+        user_id: str,
+        role: UserRole,
+        *,
+        status: ReviewQueueStatus | None = None,
+        priority: ReviewPriority | None = None,
+        assigned_to_me: bool = False,
+        limit: int = 100,
+    ) -> list[ReviewQueueItem]:
+        rows = await self.pool.fetch(
+            """
+            SELECT q.review_item_id, q.case_id, q.snapshot_id, q.item_type, q.priority,
+                   q.status, q.reason_codes_json::text AS reason_codes_text,
+                   q.evidence_refs_json::text AS evidence_refs_text, q.assigned_to_user_id,
+                   q.sla_due_at, q.resolution_disposition, q.resolution_notes,
+                   q.resolved_by_user_id, q.resolved_at, q.created_at, q.source_key,
+                   q.initiated_by_user_id
+            FROM review_queue_items q
+            JOIN application_cases c ON c.case_id = q.case_id
+            WHERE ($1::text IS NULL OR q.status = $1)
+              AND ($2::text IS NULL OR q.priority = $2)
+              AND (NOT $3 OR q.assigned_to_user_id = $4)
+              AND ($5::text <> 'UNDERWRITER'
+                   OR c.created_by = $4 OR q.assigned_to_user_id = $4)
+            ORDER BY CASE q.priority WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' THEN 1 ELSE 2 END,
+                     q.sla_due_at, q.created_at
+            LIMIT $6
+            """,
+            status.value if status else None, priority.value if priority else None,
+            assigned_to_me, user_id, role.value, limit,
+        )
+        return [self._review_queue_item_from_row(row) for row in rows]
+
+    async def claim_review_queue_item(
+        self,
+        review_item_id: str,
+        user_id: str,
+        role: UserRole,
+        event: SecurityAuditEvent,
+    ) -> ReviewQueueItem:
+        if role == UserRole.AUDITOR:
+            raise ReviewQueueForbiddenError("Auditors cannot claim review items.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """
+                SELECT q.review_item_id, q.case_id, q.snapshot_id, q.item_type, q.priority,
+                       q.status, q.reason_codes_json::text AS reason_codes_text,
+                       q.evidence_refs_json::text AS evidence_refs_text, q.assigned_to_user_id,
+                       q.sla_due_at, q.resolution_disposition, q.resolution_notes,
+                       q.resolved_by_user_id, q.resolved_at, q.created_at, q.source_key,
+                       q.initiated_by_user_id, c.created_by
+                FROM review_queue_items q
+                JOIN application_cases c ON c.case_id = q.case_id
+                WHERE q.review_item_id = $1
+                FOR UPDATE OF q
+                """,
+                review_item_id,
+            )
+            if row is None:
+                raise ReviewQueueItemNotFoundError(review_item_id)
+            if role == UserRole.UNDERWRITER and (
+                row["created_by"] != user_id and row["assigned_to_user_id"] != user_id
+            ):
+                raise ReviewQueueForbiddenError("Review item is outside the underwriter's case scope.")
+            claimable = row["status"] in {
+                ReviewQueueStatus.OPEN.value, ReviewQueueStatus.IN_REVIEW.value,
+            } or (
+                row["status"] == ReviewQueueStatus.ESCALATED.value
+                and role in {UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER}
+            )
+            if not claimable:
+                raise ReviewQueueConflictError(
+                    "Only open items or senior-accessible escalations can be claimed."
+                )
+            if row["assigned_to_user_id"] not in {None, user_id}:
+                raise ReviewQueueConflictError("Review item is already assigned to another reviewer.")
+            if row["status"] == ReviewQueueStatus.IN_REVIEW.value:
+                return self._review_queue_item_from_row(row)
+            await conn.execute(
+                "UPDATE review_queue_items SET status = 'IN_REVIEW', assigned_to_user_id = $2 "
+                "WHERE review_item_id = $1",
+                review_item_id, user_id,
+            )
+            await self._insert_audit_event(
+                conn,
+                event.model_copy(update={
+                    "case_id": row["case_id"], "target_id": review_item_id, "outcome": "CLAIMED",
+                }),
+            )
+            updated = await conn.fetchrow(
+                f"{self._review_queue_select()} WHERE review_item_id = $1", review_item_id
+            )
+            if updated is None:
+                raise RuntimeError("Claimed review queue item disappeared.")
+            return self._review_queue_item_from_row(updated)
+
+    async def resolve_review_queue_item(
+        self,
+        review_item_id: str,
+        user_id: str,
+        role: UserRole,
+        disposition: ReviewResolutionDisposition,
+        notes: str,
+        event: SecurityAuditEvent,
+    ) -> ReviewQueueItem:
+        if role not in {UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER, UserRole.CHECKER}:
+            raise ReviewQueueForbiddenError("The reviewer role cannot resolve queue items.")
+        if not event.mfa_verified:
+            raise ReviewQueueForbiddenError("Fresh MFA is required to resolve queue items.")
+        if not notes.strip():
+            raise ValueError("Review resolution notes cannot be blank.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """
+                SELECT q.review_item_id, q.case_id, q.snapshot_id, q.item_type, q.priority,
+                       q.status, q.reason_codes_json::text AS reason_codes_text,
+                       q.evidence_refs_json::text AS evidence_refs_text, q.assigned_to_user_id,
+                       q.sla_due_at, q.resolution_disposition, q.resolution_notes,
+                       q.resolved_by_user_id, q.resolved_at, q.created_at, q.source_key,
+                       q.initiated_by_user_id, c.created_by
+                FROM review_queue_items q
+                JOIN application_cases c ON c.case_id = q.case_id
+                WHERE q.review_item_id = $1
+                FOR UPDATE OF q, c
+                """,
+                review_item_id,
+            )
+            if row is None:
+                raise ReviewQueueItemNotFoundError(review_item_id)
+            if row["status"] != ReviewQueueStatus.IN_REVIEW.value:
+                raise ReviewQueueConflictError("Claim the review item before resolving it.")
+            if row["assigned_to_user_id"] != user_id:
+                raise ReviewQueueForbiddenError("Only the assigned reviewer can resolve this item.")
+            if not reviewer_satisfies_four_eyes(
+                ReviewItemType(row["item_type"]),
+                user_id,
+                row["created_by"],
+                row["initiated_by_user_id"],
+            ):
+                raise ReviewQueueForbiddenError(
+                    "The case creator or initiating reviewer cannot resolve this item."
+                )
+            resolved_at = event.created_at
+            new_status = (
+                ReviewQueueStatus.ESCALATED
+                if disposition == ReviewResolutionDisposition.ESCALATED_TO_SENIOR
+                else ReviewQueueStatus.RESOLVED
+            )
+            await conn.execute(
+                """
+                UPDATE review_queue_items
+                SET status = $2,
+                    assigned_to_user_id = CASE WHEN $2 = 'ESCALATED' THEN NULL ELSE assigned_to_user_id END,
+                    resolution_disposition = $3, resolution_notes = $4,
+                    resolved_by_user_id = $5, resolved_at = $6
+                WHERE review_item_id = $1
+                """,
+                review_item_id, new_status.value, disposition.value, notes.strip(),
+                user_id, resolved_at,
+            )
+            await self._insert_audit_event(
+                conn,
+                event.model_copy(update={
+                    "case_id": row["case_id"], "target_id": review_item_id,
+                    "outcome": new_status.value,
+                    "metadata": {
+                        "resolution_disposition": disposition.value,
+                        "reason_codes": json.loads(row["reason_codes_text"]),
+                    },
+                }),
+            )
+            updated = await conn.fetchrow(
+                f"{self._review_queue_select()} WHERE review_item_id = $1", review_item_id
+            )
+            if updated is None:
+                raise RuntimeError("Resolved review queue item disappeared.")
+            return self._review_queue_item_from_row(updated)
 
     @staticmethod
     def _maker_checker_select() -> str:
@@ -2151,6 +2517,20 @@ class PostgresDecisionStore:
                 created_at,
                 expires_at,
             )
+            item_type = (
+                ReviewItemType.POLICY_EXCEPTION
+                if action_type == MakerCheckerAction.POLICY_EXCEPTION_OVERRIDE
+                else ReviewItemType.MAKER_CHECKER_APPROVAL
+            )
+            await self._insert_review_queue_item(conn, build_review_queue_item(
+                case_id=case_id,
+                item_type=item_type,
+                priority=ReviewPriority.MEDIUM,
+                source_key=f"maker-checker:{record.request_id}",
+                reason_codes=[action_type.value],
+                initiated_by_user_id=maker_user_id,
+                now=created_at,
+            ))
             await self._insert_audit_event(
                 conn,
                 SecurityAuditEvent(
