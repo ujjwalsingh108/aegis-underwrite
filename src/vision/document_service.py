@@ -5,14 +5,16 @@ import hashlib
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from typing import Any, Literal, Protocol
 
 from PIL import Image, ImageOps
+from pydantic import BaseModel, Field
 
 from src.common.config import AppSettings, settings
-from src.common.identity_schemas import SecurityAuditEvent, UserRole
+from src.common.identity_schemas import AuditActorRole, SecurityAuditEvent, UserRole
 from src.common.logger import get_logger
 from src.common.schemas import (
     DocumentFinancialCandidates,
@@ -79,6 +81,21 @@ class DocumentObjectStorage(Protocol):
     def put_document(self, object_key: str, content_type: str, content: bytes) -> None: ...
     def get_document(self, object_key: str) -> bytes: ...
     def delete_document(self, object_key: str) -> None: ...
+    def list_objects(self, prefix: str) -> list["StorageObject"]: ...
+
+
+@dataclass(frozen=True)
+class StorageObject:
+    key: str
+    last_modified: datetime
+
+
+class RetentionReconciliationReport(BaseModel):
+    snapshots_deleted: int = 0
+    documents_deleted: int = 0
+    objects_deleted: int = 0
+    orphans_deleted: int = 0
+    failed_items: list[dict[str, str]] = Field(default_factory=list)
 
 
 class NeonDocumentStorage:
@@ -137,6 +154,19 @@ class NeonDocumentStorage:
         self._client.delete_object(  # type: ignore[attr-defined]
             Bucket=self._bucket, Key=object_key
         )
+
+    def list_objects(self, prefix: str) -> list[StorageObject]:
+        if prefix not in {"quarantine/", "verified/"}:
+            raise ValueError("Object reconciliation is restricted to document prefixes.")
+        paginator = self._client.get_paginator("list_objects_v2")  # type: ignore[attr-defined]
+        objects = []
+        for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
+            for item in page.get("Contents", []):
+                last_modified = item.get("LastModified")
+                key = item.get("Key")
+                if isinstance(key, str) and isinstance(last_modified, datetime):
+                    objects.append(StorageObject(key=key, last_modified=last_modified))
+        return objects
 
 
 def create_document_storage(cfg: AppSettings | None = None) -> NeonDocumentStorage | None:
@@ -282,6 +312,199 @@ class DocumentService:
         self.vision_extractor = vision_extractor or extract_document_candidates
         self.ocr_adapter = ocr_adapter or create_ocr_adapter()
         self.parser = parser or FinancialDocumentParser()
+
+    @staticmethod
+    async def cleanup_expired_artifacts(
+        store: DecisionRepository,
+        storage: DocumentObjectStorage | None,
+        *,
+        now: datetime | None = None,
+    ) -> RetentionReconciliationReport:
+        cutoff = now or datetime.now(timezone.utc)
+        if cutoff.utcoffset() is None:
+            raise ValueError("Retention cleanup time must include a timezone.")
+        report = RetentionReconciliationReport()
+        try:
+            snapshot_ids = await store.list_expired_case_snapshot_ids(cutoff)
+        except Exception as exc:
+            report.failed_items.append({
+                "item_type": "snapshot_batch",
+                "item_id": "expired_snapshots",
+                "error_code": type(exc).__name__,
+            })
+        else:
+            for snapshot_id in snapshot_ids:
+                try:
+                    if await store.delete_expired_case_snapshot(snapshot_id, cutoff):
+                        report.snapshots_deleted += 1
+                except Exception as exc:
+                    report.failed_items.append({
+                        "item_type": "snapshot",
+                        "item_id": snapshot_id,
+                        "error_code": type(exc).__name__,
+                    })
+
+        try:
+            expired = await store.list_expired_document_extractions(cutoff)
+        except Exception as exc:
+            report.failed_items.append({
+                "item_type": "document_batch",
+                "item_id": "expired_documents",
+                "error_code": type(exc).__name__,
+            })
+            return report
+
+        for record in expired:
+            object_failed = False
+            keys = {record.object_key}
+            if record.quarantine_object_key:
+                keys.add(record.quarantine_object_key)
+            for object_key in keys:
+                if storage is None:
+                    object_failed = True
+                    report.failed_items.append({
+                        "item_type": "document_object",
+                        "item_id": record.document_id,
+                        "error_code": "StorageNotConfigured",
+                    })
+                    continue
+                try:
+                    await asyncio.to_thread(storage.delete_document, object_key)
+                except Exception as exc:
+                    object_failed = True
+                    logger.error(
+                        "expired_document_object_delete_failed",
+                        extra={
+                            "document_id": record.document_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    report.failed_items.append({
+                        "item_type": "document_object",
+                        "item_id": record.document_id,
+                        "error_code": type(exc).__name__,
+                    })
+                else:
+                    report.objects_deleted += 1
+            if object_failed:
+                continue
+            try:
+                if await store.delete_expired_document_extraction(record.document_id, cutoff):
+                    report.documents_deleted += 1
+            except Exception as exc:
+                report.failed_items.append({
+                    "item_type": "document_metadata",
+                    "item_id": record.document_id,
+                    "error_code": type(exc).__name__,
+                })
+        return report
+
+    @staticmethod
+    async def reconcile_orphan_objects(
+        store: DecisionRepository,
+        storage: DocumentObjectStorage | None,
+        *,
+        grace_period_minutes: int = 60,
+        now: datetime | None = None,
+    ) -> RetentionReconciliationReport:
+        if grace_period_minutes < 0:
+            raise ValueError("Orphan object grace period cannot be negative.")
+        cutoff_time = now or datetime.now(timezone.utc)
+        if cutoff_time.utcoffset() is None:
+            raise ValueError("Orphan reconciliation time must include a timezone.")
+        cutoff = cutoff_time - timedelta(minutes=grace_period_minutes)
+        report = RetentionReconciliationReport()
+        try:
+            referenced_keys = await store.list_referenced_document_object_keys()
+        except Exception as exc:
+            report.failed_items.append({
+                "item_type": "reference_lookup",
+                "item_id": "document_objects",
+                "error_code": type(exc).__name__,
+            })
+            referenced_keys = None
+
+        if referenced_keys is not None:
+            for prefix in ("quarantine/", "verified/"):
+                if storage is None:
+                    report.failed_items.append({
+                        "item_type": "object_listing",
+                        "item_id": prefix.rstrip("/"),
+                        "error_code": "StorageNotConfigured",
+                    })
+                    continue
+                try:
+                    objects = await asyncio.to_thread(storage.list_objects, prefix)
+                except Exception as exc:
+                    report.failed_items.append({
+                        "item_type": "object_listing",
+                        "item_id": prefix.rstrip("/"),
+                        "error_code": type(exc).__name__,
+                    })
+                    continue
+                for stored_object in objects:
+                    if not stored_object.key.startswith(prefix):
+                        report.failed_items.append({
+                            "item_type": "object_listing",
+                            "item_id": prefix.rstrip("/"),
+                            "error_code": "UnexpectedObjectPrefix",
+                        })
+                        continue
+                    if stored_object.last_modified.utcoffset() is None:
+                        report.failed_items.append({
+                            "item_type": "orphan_object",
+                            "item_id": hashlib.sha256(
+                                stored_object.key.encode("utf-8")
+                            ).hexdigest()[:16],
+                            "error_code": "NaiveLastModified",
+                        })
+                        continue
+                    if (
+                        stored_object.key in referenced_keys
+                        or stored_object.last_modified > cutoff
+                    ):
+                        continue
+                    try:
+                        await asyncio.to_thread(storage.delete_document, stored_object.key)
+                    except Exception as exc:
+                        logger.error(
+                            "orphan_document_object_delete_failed",
+                            extra={"error_type": type(exc).__name__},
+                        )
+                        report.failed_items.append({
+                            "item_type": "orphan_object",
+                            "item_id": hashlib.sha256(
+                                stored_object.key.encode("utf-8")
+                            ).hexdigest()[:16],
+                            "error_code": type(exc).__name__,
+                        })
+                    else:
+                        report.objects_deleted += 1
+                        report.orphans_deleted += 1
+
+        try:
+            await store.append_security_audit_event(SecurityAuditEvent(
+                event_id=str(uuid.uuid4()),
+                event_type="STORAGE_ORPHANS_RECONCILED",
+                actor_user_id=None,
+                actor_role=AuditActorRole.SYSTEM,
+                target_id="document-storage",
+                outcome="COMPLETED" if not report.failed_items else "PARTIAL_FAILURE",
+                mfa_verified=False,
+                metadata={
+                    "objects_deleted": str(report.orphans_deleted),
+                    "failed_items": str(len(report.failed_items)),
+                    "grace_period_minutes": str(grace_period_minutes),
+                },
+                created_at=cutoff_time,
+            ))
+        except Exception as exc:
+            report.failed_items.append({
+                "item_type": "audit_event",
+                "item_id": "storage_orphan_reconciliation",
+                "error_code": type(exc).__name__,
+            })
+        return report
 
     async def process_upload(
         self,

@@ -67,8 +67,22 @@ label{display:block;font-weight:600;margin-top:8px}
 <button data-check="sanctions-pep">Run sanctions/PEP</button>
 <button data-check="fraud">Run fraud check</button>
 <button id="evaluate" class="danger">Evaluate (fail-closed)</button>
-<button id="finalize" class="danger">Finalize (fail-closed)</button>
 </div>
+<label for="evaluation-id">Evaluation ID</label>
+<input id="evaluation-id" readonly size="42">
+<label for="finalization-disposition">Final disposition</label>
+<select id="finalization-disposition">
+<option value="APPROVE">Approve</option>
+<option value="CONDITIONAL_APPROVAL">Conditional approval</option>
+<option value="REJECT">Reject</option>
+<option value="FRAUD_REJECT">Fraud reject</option>
+</select>
+<label for="reviewer-notes">Reviewer notes</label>
+<textarea id="reviewer-notes" rows="3" cols="80"></textarea>
+<label for="finalization-conditions">Conditions (one per line)</label>
+<textarea id="finalization-conditions" rows="3" cols="80"></textarea>
+<button id="finalize" class="danger">Finalize reviewed evaluation</button>
+<pre id="final-decision">No finalized decision.</pre>
 </section>
 <section><h2>Prioritized review queue</h2><div id="queue" class="items"></div></section>
 </div>
@@ -76,11 +90,13 @@ label{display:block;font-weight:600;margin-top:8px}
 <script nonce="__CSP_NONCE__">
 (() => {
   let csrf = "";
+  let finalizationKey = "";
   const $ = (id) => document.getElementById(id);
   const banner = (message) => { $("banner").textContent = message; };
   const caseId = () => $("case-id").value.trim();
-  const call = async (path, method="GET", body=null) => {
+  const call = async (path, method="GET", body=null, extraHeaders={}) => {
     const headers = {};
+    Object.assign(headers, extraHeaders);
     const options = {method, credentials:"same-origin", headers};
     if (method !== "GET") headers["X-CSRF-Token"] = csrf;
     if (body instanceof FormData) options.body = body;
@@ -118,7 +134,10 @@ label{display:block;font-weight:600;margin-top:8px}
   });
   $("create-case").onclick = () => action(async () => {
     const value = await call("/bff/api/cases", "POST", {applicant_id:$("applicant-id").value.trim()});
-    $("case-id").value = value.case_id; banner("Case created: " + value.case_id);
+    $("case-id").value = value.case_id; finalizationKey = "";
+    $("evaluation-id").value = "";
+    $("final-decision").textContent = "No finalized decision.";
+    banner("Case created: " + value.case_id);
   });
   $("upload-document").onclick = () => action(async () => {
     if (!caseId() || !$("upload").files.length) throw new Error("Select a case and document first.");
@@ -158,8 +177,36 @@ label{display:block;font-weight:600;margin-top:8px}
     const value = await call("/bff/api/cases/" + encodeURIComponent(caseId()) + "/verifications/" + suffix, "POST", {idempotency_key:crypto.randomUUID()});
     banner(type + " result: " + JSON.stringify(value)); await loadQueue();
   }));
-  $("evaluate").onclick = () => action(async () => { await call("/bff/api/cases/" + encodeURIComponent(caseId()) + "/evaluate", "POST", {}); });
-  $("finalize").onclick = () => action(async () => { await call("/bff/api/cases/" + encodeURIComponent(caseId()) + "/finalize", "POST", {}); });
+  $("evaluate").onclick = () => action(async () => {
+    const evaluation = await call("/bff/api/cases/" + encodeURIComponent(caseId()) + "/evaluate", "POST", {});
+    $("evaluation-id").value = evaluation.evaluation_id;
+    finalizationKey = "";
+    banner("Evaluation ready for human review: " + evaluation.evaluation_id);
+  });
+  ["finalization-disposition", "reviewer-notes", "finalization-conditions"].forEach((id) => {
+    $(id).addEventListener("input", () => { finalizationKey = ""; });
+    $(id).addEventListener("change", () => { finalizationKey = ""; });
+  });
+  $("finalize").onclick = () => action(async () => {
+    if (!caseId()) throw new Error("Select a case before finalizing.");
+    if (!$("evaluation-id").value) throw new Error("Evaluate the confirmed case first.");
+    if (!$("reviewer-notes").value.trim()) throw new Error("Reviewer notes are required.");
+    if (!finalizationKey) finalizationKey = crypto.randomUUID();
+    const body = {
+      evaluation_id:$("evaluation-id").value,
+      disposition:$("finalization-disposition").value,
+      reviewer_notes:$("reviewer-notes").value.trim(),
+      conditions:$("finalization-conditions").value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean)
+    };
+    const record = await call(
+      "/bff/api/cases/" + encodeURIComponent(caseId()) + "/finalize",
+      "POST",
+      body,
+      {"Idempotency-Key":finalizationKey}
+    );
+    $("final-decision").textContent = JSON.stringify(record, null, 2);
+    banner("Finalized decision " + record.decision_id + " · " + body.disposition);
+  });
   async function loadQueue() {
     const items = await call("/bff/api/review-queue?limit=100");
     const target = $("queue"); target.replaceChildren();

@@ -47,6 +47,13 @@ class UnderwritingDecision(str, Enum):
     REJECT_FRAUD = "REJECT_FRAUD"
 
 
+class FinalizationDisposition(str, Enum):
+    APPROVE = "APPROVE"
+    CONDITIONAL_APPROVAL = "CONDITIONAL_APPROVAL"
+    REJECT = "REJECT"
+    FRAUD_REJECT = "FRAUD_REJECT"
+
+
 # Ordering from most to least favourable. Used by guardrails to compare decisions.
 DECISION_SEVERITY: dict[UnderwritingDecision, int] = {
     UnderwritingDecision.APPROVE: 0,
@@ -492,6 +499,7 @@ class DocumentFinancialCandidates(BaseModel):
 class DocumentExtractionStatus(str, Enum):
     PENDING_CONFIRMATION = "PENDING_CONFIRMATION"
     CONFIRMED = "CONFIRMED"
+    FINALIZED = "FINALIZED"
 
 
 class DocumentScanStatus(str, Enum):
@@ -603,10 +611,22 @@ class ConfirmCaseRequest(BaseModel):
         return self
 
 
-class FinalizeCaseRequest(BaseModel):
-    decision: UnderwritingDecision | None = None
-    reason: str | None = Field(default=None, max_length=2000)
-    approved_loan_amount: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+class FinalizationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evaluation_id: str = Field(..., min_length=1, max_length=64)
+    disposition: FinalizationDisposition
+    reviewer_notes: str = Field(..., min_length=1, max_length=4000)
+    conditions: list[str] = Field(default_factory=list, max_length=20)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def require_nonblank_review_text(self) -> "FinalizationRequest":
+        if not self.reviewer_notes.strip():
+            raise ValueError("Reviewer notes are required.")
+        if any(not condition.strip() for condition in self.conditions):
+            raise ValueError("Finalization conditions cannot be blank.")
+        return self
 
 
 class CaseDocument(BaseModel):
@@ -666,6 +686,17 @@ class LLMAdvisory(BaseModel):
 class DecisionRecord(BaseModel):
     """A persisted, auditable underwriting decision (the API response envelope)."""
     decision_id: str
+    case_id: str | None = None
+    snapshot_id: str | None = None
+    evaluation_id: str | None = None
+    policy_version: str | None = Field(default=None, max_length=64)
+    rules_hash: str | None = Field(default=None, max_length=64)
+    verification_result_ids: dict[str, str] = Field(default_factory=dict)
+    finalized_by_user_id: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    finalization_disposition: FinalizationDisposition | None = None
+    reviewer_notes: str | None = None
+    conditions: list[str] = Field(default_factory=list)
     request_id: str | None = None
     decided_at: datetime
     decided_by: str

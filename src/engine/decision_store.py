@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from src.common.config import AppSettings, settings
 from src.common.identity_schemas import (
+    AuditActorRole,
     IdentityRecord,
     MakerCheckerAction,
     MakerCheckerRequest,
@@ -41,6 +42,7 @@ from src.common.schemas import (
     DocumentScanStatus,
     EvidenceReconciliation,
     ExtractedTableArtifact,
+    FinalizationDisposition,
     IncomeOverride,
     ReviewEvidenceRef,
     ReviewItemType,
@@ -68,7 +70,10 @@ from src.engine.income_policy import (
     IncomePolicyResult,
     SalaryIncomeEvidence,
 )
+from src.engine.outbox import OUTBOX_PAYLOAD_KEYS, OutboxEvent, OutboxStatus
+from src.engine.policy_registry import ACTIVE_POLICY
 from src.engine.review_queue import build_review_queue_item, reviewer_satisfies_four_eyes
+from src.engine.verification_policy import VerificationAssessmentStatus, VerificationPolicyService
 
 if TYPE_CHECKING:
     import asyncpg
@@ -110,6 +115,7 @@ class DecisionRepository(Protocol):
         self, now: datetime
     ) -> list[StoredDocumentExtraction]: ...
     async def delete_expired_document_extraction(self, document_id: str, now: datetime) -> bool: ...
+    async def list_referenced_document_object_keys(self) -> set[str]: ...
     async def create_application_case(self, case: ApplicationCase) -> None: ...
     async def get_application_case(self, case_id: str) -> ApplicationCase | None: ...
     async def update_case_kyc_metadata(
@@ -139,14 +145,40 @@ class DecisionRepository(Protocol):
     async def get_case_evaluation_by_idempotency_key(
         self, case_id: str, idempotency_key: str
     ) -> CaseEvaluation | None: ...
+    async def get_finalized_decision_by_idempotency_key(
+        self, case_id: str, idempotency_key: str
+    ) -> DecisionRecord | None: ...
     async def reopen_application_case(
         self, case_id: str, *, actor_user_id: str | None = None,
         actor_role: UserRole | None = None, mfa_verified: bool = False,
     ) -> None: ...
     async def finalize_application_case(
-        self, case_id: str, decision: DecisionRecord, *, expected_evaluation_id: str | None = None
-    ) -> None: ...
+        self,
+        case_id: str,
+        decision: DecisionRecord,
+        *,
+        expected_evaluation_id: str | None = None,
+        event: SecurityAuditEvent | None = None,
+    ) -> DecisionRecord: ...
     async def delete_expired_case_snapshots(self, now: datetime) -> int: ...
+    async def list_expired_case_snapshot_ids(self, now: datetime) -> list[str]: ...
+    async def delete_expired_case_snapshot(self, snapshot_id: str, now: datetime) -> bool: ...
+    async def list_outbox_events(
+        self, status: OutboxStatus | None = None, aggregate_id: str | None = None,
+        limit: int = 100,
+    ) -> list[OutboxEvent]: ...
+    async def claim_due_outbox_events(
+        self, now: datetime, limit: int, lease_seconds: int = 60
+    ) -> list[OutboxEvent]: ...
+    async def mark_outbox_event_delivered(
+        self, event_id: str, delivered_at: datetime
+    ) -> None: ...
+    async def record_outbox_event_failure(
+        self, event_id: str, error_code: str, failed_at: datetime
+    ) -> OutboxEvent: ...
+    async def replay_outbox_event(
+        self, event_id: str, event: SecurityAuditEvent
+    ) -> OutboxEvent: ...
     async def create_verification_request(
         self, request: VerificationRequest
     ) -> VerificationRequest: ...
@@ -277,6 +309,16 @@ class EvaluationIdempotencyConflictError(Exception):
     """An evaluation idempotency key was reused for a different snapshot or policy."""
 
 
+class FinalizationConflictError(Exception):
+    def __init__(self, error_code: str, message: str):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class FinalizationProviderUnavailableError(Exception):
+    """A required verification provider is no longer available at finalization."""
+
+
 class SanctionsMatchNonOverridableError(Exception):
     """A confirmed sanctions match cannot be cleared or overridden."""
 
@@ -323,6 +365,14 @@ class IdentityNotFoundError(Exception):
 
 class IdentityLastAdminError(Exception):
     """The last active administrator cannot be disabled or demoted."""
+
+
+class OutboxEventNotFoundError(Exception):
+    """The outbox event does not exist."""
+
+
+class OutboxEventReplayConflictError(Exception):
+    """The outbox event is not eligible for administrative replay."""
 
 
 def _validate_new_case(case: ApplicationCase) -> None:
@@ -488,6 +538,28 @@ class PostgresDecisionStore:
             source_trust_level=row["source_trust_level"],
         )
 
+    @classmethod
+    async def _latest_verification_results(
+        cls, conn: Any, case_id: str
+    ) -> list[VerificationResult]:
+        rows = await conn.fetch(
+            """
+            SELECT DISTINCT ON (verification_type)
+                   verification_result_id, case_id, verification_request_id,
+                   verification_type, provider_id, adapter_version, status,
+                   provider_correlation_id, evidence_refs::text AS evidence_refs_json,
+                   match_details::text AS match_details_json, checked_at, expires_at,
+                   review_status,
+                   normalization_metadata::text AS normalization_metadata_json,
+                   error_code, source_trust_level
+            FROM verification_results
+            WHERE case_id = $1
+            ORDER BY verification_type, checked_at DESC, result_sequence DESC
+            """,
+            case_id,
+        )
+        return [cls._verification_result_from_row(row) for row in rows]
+
     @staticmethod
     def _maker_checker_from_row(row: Any) -> MakerCheckerRequest:
         return MakerCheckerRequest(
@@ -553,7 +625,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0011_versioned_evaluation_engine":
+        if version != "0013_outbox_queue_reconciliation":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -893,6 +965,15 @@ class PostgresDecisionStore:
             now,
         )
         return [self._extraction_from_row(row) for row in rows]
+
+    async def list_referenced_document_object_keys(self) -> set[str]:
+        rows = await self.pool.fetch(
+            "SELECT object_key AS object_key FROM document_extractions "
+            "WHERE object_key IS NOT NULL "
+            "UNION SELECT quarantine_object_key AS object_key "
+            "FROM document_extractions WHERE quarantine_object_key IS NOT NULL"
+        )
+        return {row["object_key"] for row in rows}
 
     async def delete_expired_document_extraction(self, document_id: str, now: datetime) -> bool:
         async with self.pool.acquire() as conn, conn.transaction():
@@ -1434,10 +1515,40 @@ class PostgresDecisionStore:
                 evaluation.provenance.rules_hash if evaluation.provenance else "",
                 evaluation.idempotency_key,
             )
+            await self._enqueue_outbox_event(
+                conn,
+                aggregate_type="CASE",
+                aggregate_id=case_id,
+                event_type="CASE_EVALUATED",
+                idempotency_key=f"case-evaluated:{evaluation.evaluation_id}",
+                payload={
+                    "case_id": case_id,
+                    "snapshot_id": snapshot.snapshot_id,
+                    "evaluation_id": evaluation.evaluation_id,
+                    "status": evaluation.record.memo.decision.value,
+                    "policy_version": evaluation.provenance.policy_version,
+                    "occurred_at": now.isoformat(),
+                },
+                created_at=now,
+            )
             if evaluation.record.memo.decision == UnderwritingDecision.REJECT_FRAUD:
                 await conn.execute(
                     "INSERT INTO case_protected_rejections (case_id) VALUES ($1) "
                     "ON CONFLICT (case_id) DO NOTHING", case_id,
+                )
+                await self._enqueue_outbox_event(
+                    conn,
+                    aggregate_type="CASE",
+                    aggregate_id=case_id,
+                    event_type="FRAUD_LOCK_TRIGGERED",
+                    idempotency_key=f"fraud-lock:{case_id}:{evaluation.evaluation_id}",
+                    payload={
+                        "case_id": case_id,
+                        "evaluation_id": evaluation.evaluation_id,
+                        "status": "REJECT_FRAUD",
+                        "occurred_at": now.isoformat(),
+                    },
+                    created_at=now,
                 )
             if evaluation.record.memo.decision == UnderwritingDecision.MANUAL_REVIEW:
                 await self._insert_review_queue_item(conn, build_review_queue_item(
@@ -1465,10 +1576,21 @@ class PostgresDecisionStore:
             "SELECT e.evaluation::text FROM application_cases c "
             "JOIN case_input_snapshots s ON s.snapshot_id = c.active_snapshot_id "
             "JOIN case_evaluations e ON e.snapshot_id = s.snapshot_id "
-            "WHERE c.case_id = $1 AND c.state = $2 AND s.expires_at > $3",
-            case_id, ApplicationCaseState.EVALUATED.value, datetime.now(timezone.utc),
+            "WHERE c.case_id = $1 AND c.state IN ($2, $3) AND s.expires_at > $4",
+            case_id, ApplicationCaseState.EVALUATED.value, ApplicationCaseState.FINALIZED.value,
+            datetime.now(timezone.utc),
         )
         return CaseEvaluation.model_validate_json(raw) if raw else None
+
+    async def get_finalized_decision_by_idempotency_key(
+        self, case_id: str, idempotency_key: str
+    ) -> DecisionRecord | None:
+        raw = await self.pool.fetchval(
+            "SELECT record::text FROM decisions WHERE case_id = $1 AND idempotency_key = $2",
+            case_id,
+            idempotency_key,
+        )
+        return DecisionRecord.model_validate_json(raw) if raw else None
 
     async def get_case_evaluation_by_idempotency_key(
         self, case_id: str, idempotency_key: str
@@ -1526,39 +1648,388 @@ class PostgresDecisionStore:
                 )
 
     async def finalize_application_case(
-        self, case_id: str, decision: DecisionRecord, *, expected_evaluation_id: str | None = None
-    ) -> None:
+        self,
+        case_id: str,
+        decision: DecisionRecord,
+        *,
+        expected_evaluation_id: str | None = None,
+        event: SecurityAuditEvent | None = None,
+    ) -> DecisionRecord:
+        if (
+            event is None
+            or not event.mfa_verified
+            or event.event_type != "CASE_FINALIZED"
+            or event.case_id != case_id
+            or event.actor_user_id != decision.finalized_by_user_id
+            or event.actor_user_id != decision.decided_by
+            or event.actor_role.value != decision.decided_by_role
+            or event.target_id != decision.decision_id
+            or decision.finalization_disposition is None
+            or event.outcome != decision.finalization_disposition.value
+        ):
+            raise FinalizationConflictError(
+                "finalization_actor_required",
+                "A fresh-MFA reviewer audit event is required for finalization.",
+            )
+        if (
+            expected_evaluation_id is None
+            or decision.case_id != case_id
+            or decision.evaluation_id != expected_evaluation_id
+            or decision.snapshot_id is None
+            or decision.finalization_disposition is None
+            or decision.finalized_by_user_id is None
+            or decision.policy_version is None
+            or decision.rules_hash is None
+            or not decision.idempotency_key
+            or not decision.reviewer_notes
+            or not decision.reviewer_notes.strip()
+        ):
+            raise FinalizationConflictError(
+                "finalization_provenance_required",
+                "A bound evaluation and complete finalization provenance are required.",
+            )
+        if (
+            event.metadata.get("snapshot_id") != decision.snapshot_id
+            or event.metadata.get("evaluation_id") != expected_evaluation_id
+            or event.metadata.get("policy_version") != decision.policy_version
+            or event.metadata.get("rules_hash") != decision.rules_hash
+            or event.metadata.get("disposition") != decision.finalization_disposition.value
+            or event.metadata.get("idempotency_key") != decision.idempotency_key
+            or event.metadata.get("reviewer_notes") != decision.reviewer_notes
+            or event.metadata.get("conditions") != decision.conditions
+            or event.created_at != decision.decided_at
+            or event.request_id != decision.request_id
+        ):
+            raise FinalizationConflictError(
+                "finalization_audit_mismatch",
+                "The finalization audit event does not match the persisted decision.",
+            )
+
         async with self.pool.acquire() as conn, conn.transaction():
             case = await self._lock_case(conn, case_id)
-            if case.state != ApplicationCaseState.EVALUATED:
-                raise ApplicationCaseStateError("Only an evaluated case can be finalized.")
+            if decision.idempotency_key is not None:
+                existing_row = await conn.fetchrow(
+                    "SELECT record::text AS record FROM decisions "
+                    "WHERE case_id = $1 AND idempotency_key = $2 FOR UPDATE",
+                    case_id,
+                    decision.idempotency_key,
+                )
+                if existing_row is not None:
+                    existing = DecisionRecord.model_validate_json(existing_row["record"])
+                    if (
+                        existing.evaluation_id == expected_evaluation_id
+                        and existing.finalization_disposition == decision.finalization_disposition
+                    ):
+                        return existing
+                    raise FinalizationConflictError(
+                        "idempotency_key_conflict",
+                        "The idempotency key is already bound to another finalization.",
+                    )
+
+            if (
+                case.state != ApplicationCaseState.EVALUATED
+                or case.final_decision_id is not None
+                or case.active_snapshot_id != decision.snapshot_id
+            ):
+                raise FinalizationConflictError(
+                    "case_state_conflict",
+                    "Only the active evaluated snapshot can be finalized.",
+                )
             if decision.memo.application_id != case.applicant_id:
                 raise ApplicationCaseEvidenceError("Decision applicant does not match the case.")
+
             now = datetime.now(timezone.utc)
             snapshot = await self._current_snapshot(conn, case, now)
-            if expected_evaluation_id is not None and await conn.fetchval(
-                "SELECT evaluation_id FROM case_evaluations WHERE snapshot_id = $1",
+            if snapshot.snapshot_id != decision.snapshot_id:
+                raise FinalizationConflictError(
+                    "snapshot_conflict", "The active confirmed snapshot changed."
+                )
+            evaluation_raw = await conn.fetchval(
+                "SELECT evaluation::text FROM case_evaluations "
+                "WHERE case_id = $1 AND snapshot_id = $2 FOR SHARE",
+                case_id,
                 snapshot.snapshot_id,
-            ) != expected_evaluation_id:
-                raise ApplicationCaseEvidenceError("Case evaluation changed during finalization.")
+            )
+            if evaluation_raw is None:
+                raise ApplicationCaseEvidenceError("A persisted evaluation is required to finalize.")
+            evaluation = CaseEvaluation.model_validate_json(evaluation_raw)
+            provenance = evaluation.provenance
+            if (
+                evaluation.evaluation_id != expected_evaluation_id
+                or evaluation.snapshot_id != snapshot.snapshot_id
+                or provenance is None
+                or provenance.policy_version != decision.policy_version
+                or provenance.rules_hash != decision.rules_hash
+                or provenance.policy_version != ACTIVE_POLICY.policy_version
+                or provenance.rules_hash != ACTIVE_POLICY.rules_hash
+            ):
+                raise FinalizationConflictError(
+                    "evaluation_conflict",
+                    "The finalization is not bound to the active versioned evaluation.",
+                )
+
+            results = await self._latest_verification_results(conn, case_id)
+            required_types = ACTIVE_POLICY.required_verification_types(case, results)
+            required_names = {item.value for item in required_types}
+            if set(provenance.verification_results) != required_names:
+                raise FinalizationConflictError(
+                    "verification_provenance_conflict",
+                    "The evaluation does not contain every currently required verification result.",
+                )
+            expected_verification_ids = {
+                name: reference.verification_result_id
+                for name, reference in provenance.verification_results.items()
+            }
+            if decision.verification_result_ids != expected_verification_ids:
+                raise FinalizationConflictError(
+                    "verification_provenance_conflict",
+                    "Finalization verification provenance differs from the evaluation.",
+                )
+            assessment = VerificationPolicyService().assess(
+                case_id=case_id, results=results, required_checks=required_types, now=now
+            )
+            if assessment.status == VerificationAssessmentStatus.PROVIDER_UNAVAILABLE:
+                raise FinalizationProviderUnavailableError(
+                    "A required verification provider is unavailable."
+                )
+            if not assessment.eligible:
+                raise FinalizationConflictError(
+                    "verification_not_ready",
+                    "Required verification results are missing, stale, untrusted, or uncleared.",
+                )
+            latest_results = {
+                result.verification_type.value: result
+                for result in results if result.verification_type in required_types
+            }
+            for verification_type, reference in provenance.verification_results.items():
+                latest = latest_results.get(verification_type)
+                if (
+                    latest is None
+                    or latest.verification_result_id != reference.verification_result_id
+                    or latest.status.value != reference.status
+                    or latest.review_status.value != reference.review_status
+                    or latest.source_trust_level.value != reference.source_trust_level
+                    or latest.checked_at != reference.checked_at
+                    or latest.expires_at != reference.expires_at
+                ):
+                    raise FinalizationConflictError(
+                        "verification_results_changed",
+                        "Required verification results changed after evaluation.",
+                    )
+
+            disposition = decision.finalization_disposition
+            original = evaluation.record.memo.decision
+            if original in {
+                UnderwritingDecision.REJECT_CREDIT,
+                UnderwritingDecision.REJECT_FRAUD,
+            }:
+                expected_disposition = (
+                    FinalizationDisposition.FRAUD_REJECT
+                    if original == UnderwritingDecision.REJECT_FRAUD
+                    else FinalizationDisposition.REJECT
+                )
+                if disposition != expected_disposition:
+                    raise FinalizationConflictError(
+                        "cannot_override_deterministic_reject",
+                        "A deterministic rejection cannot be changed during finalization.",
+                    )
+            if (
+                original == UnderwritingDecision.CONDITIONAL_APPROVAL
+                and decision.finalization_disposition == FinalizationDisposition.APPROVE
+            ):
+                raise FinalizationConflictError(
+                    "cannot_upgrade_conditional_approval",
+                    "A conditional evaluation cannot be upgraded to unconditional approval.",
+                )
+            if (
+                disposition == FinalizationDisposition.APPROVE
+                and decision.memo.decision != UnderwritingDecision.APPROVE
+                or disposition == FinalizationDisposition.CONDITIONAL_APPROVAL
+                and decision.memo.decision != UnderwritingDecision.CONDITIONAL_APPROVAL
+                or disposition == FinalizationDisposition.REJECT
+                and decision.memo.decision != UnderwritingDecision.REJECT_CREDIT
+                or disposition == FinalizationDisposition.FRAUD_REJECT
+                and decision.memo.decision != UnderwritingDecision.REJECT_FRAUD
+            ):
+                raise FinalizationConflictError(
+                    "finalization_disposition_conflict",
+                    "The saved decision does not match the requested final disposition.",
+                )
+            if disposition == FinalizationDisposition.FRAUD_REJECT and (
+                original != UnderwritingDecision.REJECT_FRAUD
+            ):
+                raise FinalizationConflictError(
+                    "fraud_rejection_not_supported",
+                    "A fraud rejection must be supported by the deterministic evaluation.",
+                )
+
+            identity = await conn.fetchrow(
+                "SELECT role, is_active, mfa_enabled FROM users WHERE user_id = $1 FOR SHARE",
+                decision.finalized_by_user_id,
+            )
+            if (
+                identity is None
+                or not identity["is_active"]
+                or not identity["mfa_enabled"]
+                or identity["role"] not in {
+                    UserRole.UNDERWRITER.value,
+                    UserRole.SENIOR_UNDERWRITER.value,
+                    UserRole.ADMIN.value,
+                }
+                or identity["role"] != decision.decided_by_role
+            ):
+                raise FinalizationConflictError(
+                    "finalizer_identity_invalid",
+                    "An active MFA-enabled underwriting reviewer is required.",
+                )
+
+            if disposition in {
+                FinalizationDisposition.APPROVE,
+                FinalizationDisposition.CONDITIONAL_APPROVAL,
+            }:
+                if await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM case_protected_rejections WHERE case_id = $1)",
+                    case_id,
+                ):
+                    raise FinalizationConflictError(
+                        "protected_rejection_active",
+                        "An active fraud, sanctions, or PEP protection blocks approval.",
+                    )
+                if await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM review_queue_items "
+                    "WHERE case_id = $1 AND status IN ('OPEN', 'IN_REVIEW'))",
+                    case_id,
+                ):
+                    raise FinalizationConflictError(
+                        "open_review_items_pending",
+                        "Open or in-review items must be resolved before approval.",
+                    )
+                if original == UnderwritingDecision.MANUAL_REVIEW:
+                    if decision.decided_by_role not in {
+                        UserRole.SENIOR_UNDERWRITER.value, UserRole.ADMIN.value
+                    }:
+                        raise FinalizationConflictError(
+                            "senior_reviewer_required",
+                            "A senior underwriter or ADMIN must approve a manual-review case.",
+                        )
+                    if decision.finalized_by_user_id in {
+                        case.created_by, snapshot.confirmed_by
+                    }:
+                        raise FinalizationConflictError(
+                            "four_eyes_required",
+                            "The case creator and snapshot confirmer cannot approve their own case.",
+                        )
+
             if decision.source_document_id and decision.source_document_id not in snapshot.document_ids:
                 raise ApplicationCaseEvidenceError("Decision source document is not linked to the case.")
+            document_rows = await conn.fetch(
+                """
+                SELECT d.document_id, d.sha256_checksum, d.scan_status, d.expires_at, d.status
+                FROM case_documents c
+                JOIN document_extractions d ON d.document_id = c.document_id
+                WHERE c.case_id = $1
+                ORDER BY d.document_id
+                FOR SHARE OF d
+                """,
+                case_id,
+            )
+            current_checksums = {
+                row["document_id"]: row["sha256_checksum"] for row in document_rows
+            }
+            if (
+                current_checksums != provenance.document_checksums
+                or any(
+                    row["scan_status"] != DocumentScanStatus.CLEAN.value
+                    or row["expires_at"] <= now
+                    or row["status"] != DocumentExtractionStatus.CONFIRMED.value
+                    for row in document_rows
+                )
+                or any(
+                    checksum is None
+                    or len(checksum) != 64
+                    or any(character not in "0123456789abcdef" for character in checksum)
+                    for checksum in current_checksums.values()
+                )
+            ):
+                raise ApplicationCaseEvidenceError(
+                    "Linked document checksums changed after evaluation."
+                )
+
             await conn.execute(
-                "INSERT INTO decisions (decision_id, application_id, decision, decided_at, decided_by,"
-                " request_id, record) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)",
+                """
+                INSERT INTO decisions (
+                    decision_id, application_id, decision, decided_at, decided_by, request_id,
+                    record, case_id, snapshot_id, evaluation_id, policy_version, rules_hash,
+                    verification_result_ids_json, finalized_by_user_id, idempotency_key
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13::jsonb,$14,$15)
+                """,
                 decision.decision_id, decision.memo.application_id, decision.memo.decision.value,
                 decision.decided_at, decision.decided_by, decision.request_id, decision.model_dump_json(),
+                case_id, snapshot.snapshot_id, evaluation.evaluation_id,
+                decision.policy_version, decision.rules_hash,
+                json.dumps(decision.verification_result_ids), decision.finalized_by_user_id,
+                decision.idempotency_key,
             )
+            if disposition == FinalizationDisposition.FRAUD_REJECT:
+                await conn.execute(
+                    """
+                    INSERT INTO case_protected_rejections (case_id, protection_type, reason_code)
+                    VALUES ($1, 'FRAUD', 'HUMAN_FRAUD_REJECTION')
+                    ON CONFLICT (case_id) DO NOTHING
+                    """,
+                    case_id,
+                )
             await conn.execute(
                 "UPDATE document_extractions SET status = $2, decision_id = $3 "
                 "WHERE document_id = ANY($1::text[])",
-                snapshot.document_ids, DocumentExtractionStatus.CONFIRMED.value, decision.decision_id,
+                snapshot.document_ids, DocumentExtractionStatus.FINALIZED.value, decision.decision_id,
             )
-            await conn.execute(
+            updated_case = await conn.execute(
                 "UPDATE application_cases SET state = $2, final_decision_id = $3, updated_at = $4 "
-                "WHERE case_id = $1",
+                "WHERE case_id = $1 AND state = $5 AND final_decision_id IS NULL "
+                "AND active_snapshot_id = $6",
                 case_id, ApplicationCaseState.FINALIZED.value, decision.decision_id, now,
+                ApplicationCaseState.EVALUATED.value, snapshot.snapshot_id,
             )
+            if not updated_case.endswith(" 1"):
+                raise FinalizationConflictError(
+                    "case_state_conflict", "The case changed during finalization."
+                )
+            await self._enqueue_outbox_event(
+                conn,
+                aggregate_type="CASE",
+                aggregate_id=case_id,
+                event_type="CASE_FINALIZED",
+                idempotency_key=f"case-finalized:{decision.decision_id}",
+                payload={
+                    "case_id": case_id,
+                    "snapshot_id": snapshot.snapshot_id,
+                    "evaluation_id": evaluation.evaluation_id,
+                    "decision_id": decision.decision_id,
+                    "status": decision.memo.decision.value,
+                    "disposition": disposition.value,
+                    "policy_version": decision.policy_version,
+                    "occurred_at": now.isoformat(),
+                },
+                created_at=now,
+            )
+            if disposition == FinalizationDisposition.FRAUD_REJECT:
+                await self._enqueue_outbox_event(
+                    conn,
+                    aggregate_type="CASE",
+                    aggregate_id=case_id,
+                    event_type="FRAUD_LOCK_TRIGGERED",
+                    idempotency_key=f"fraud-lock:{case_id}:{evaluation.evaluation_id}",
+                    payload={
+                        "case_id": case_id,
+                        "evaluation_id": evaluation.evaluation_id,
+                        "status": "REJECT_FRAUD",
+                        "occurred_at": now.isoformat(),
+                    },
+                    created_at=now,
+                )
+            await self._insert_audit_event(conn, event)
+            return decision
 
     async def delete_expired_case_snapshots(self, now: datetime) -> int:
         now = _utc_time(now)
@@ -1570,6 +2041,247 @@ class PostgresDecisionStore:
             )
             result = await conn.execute("DELETE FROM case_input_snapshots WHERE expires_at <= $1", now)
             return int(result.split()[-1])
+
+    async def list_expired_case_snapshot_ids(self, now: datetime) -> list[str]:
+        rows = await self.pool.fetch(
+            "SELECT snapshot_id FROM case_input_snapshots WHERE expires_at <= $1 "
+            "ORDER BY expires_at, snapshot_id",
+            _utc_time(now),
+        )
+        return [row["snapshot_id"] for row in rows]
+
+    async def delete_expired_case_snapshot(self, snapshot_id: str, now: datetime) -> bool:
+        now = _utc_time(now)
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT case_id FROM case_input_snapshots "
+                "WHERE snapshot_id = $1 AND expires_at <= $2 FOR UPDATE",
+                snapshot_id,
+                now,
+            )
+            if row is None:
+                return False
+            await conn.execute(
+                "UPDATE application_cases SET active_snapshot_id = NULL "
+                "WHERE case_id = $1 AND active_snapshot_id = $2",
+                row["case_id"],
+                snapshot_id,
+            )
+            result = await conn.execute(
+                "DELETE FROM case_input_snapshots WHERE snapshot_id = $1 AND expires_at <= $2",
+                snapshot_id,
+                now,
+            )
+            return result.endswith(" 1")
+
+    async def list_outbox_events(
+        self,
+        status: OutboxStatus | None = None,
+        aggregate_id: str | None = None,
+        limit: int = 100,
+    ) -> list[OutboxEvent]:
+        if limit < 1 or limit > 500:
+            raise ValueError("Outbox inspection limit must be between 1 and 500.")
+        clauses = []
+        parameters: list[Any] = []
+        if status is not None:
+            parameters.append(status.value)
+            clauses.append(f"status = ${len(parameters)}")
+        if aggregate_id is not None:
+            parameters.append(aggregate_id)
+            clauses.append(f"aggregate_id = ${len(parameters)}")
+        parameters.append(limit)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = await self.pool.fetch(
+            f"""
+            SELECT event_id, aggregate_type, aggregate_id, event_type, idempotency_key,
+                   payload_json::text AS payload_json_text, status, attempt_count, max_attempts,
+                   next_attempt_at, last_error_code, created_at, delivered_at
+            FROM outbox_events {where}
+            ORDER BY created_at DESC, event_id
+            LIMIT ${len(parameters)}
+            """,
+            *parameters,
+        )
+        return [self._outbox_event_from_row(row) for row in rows]
+
+    async def claim_due_outbox_events(
+        self, now: datetime, limit: int, lease_seconds: int = 60
+    ) -> list[OutboxEvent]:
+        now = _utc_time(now)
+        if limit < 1 or limit > 1000 or lease_seconds < 1 or lease_seconds > 300:
+            raise ValueError("Outbox claim limits are outside the permitted range.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            exhausted = await conn.fetch(
+                """
+                UPDATE outbox_events
+                SET status = 'DEAD_LETTER', last_error_code = COALESCE(last_error_code, 'MAX_ATTEMPTS')
+                WHERE status IN ('PENDING', 'FAILED_RETRYABLE', 'PROCESSING')
+                  AND next_attempt_at <= $1 AND attempt_count >= max_attempts
+                RETURNING event_id, aggregate_id
+                """,
+                now,
+            )
+            for row in exhausted:
+                await self._insert_audit_event(
+                    conn,
+                    self._system_audit_event(
+                        "OUTBOX_EVENT_DEAD_LETTERED",
+                        row["event_id"],
+                        now,
+                        {"error_code": "MAX_ATTEMPTS"},
+                    ),
+                )
+            rows = await conn.fetch(
+                """
+                WITH due AS (
+                    SELECT event_id FROM outbox_events
+                    WHERE status IN ('PENDING', 'FAILED_RETRYABLE', 'PROCESSING')
+                      AND next_attempt_at <= $1 AND attempt_count < max_attempts
+                    ORDER BY next_attempt_at, created_at, event_id
+                    LIMIT $2
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE outbox_events AS event
+                SET status = 'PROCESSING',
+                    attempt_count = event.attempt_count + 1,
+                    next_attempt_at = $1 + ($3 * INTERVAL '1 second')
+                FROM due
+                WHERE event.event_id = due.event_id
+                RETURNING event.event_id, event.aggregate_type, event.aggregate_id,
+                          event.event_type, event.idempotency_key,
+                          event.payload_json::text AS payload_json_text, event.status,
+                          event.attempt_count, event.max_attempts, event.next_attempt_at,
+                          event.last_error_code, event.created_at, event.delivered_at
+                """,
+                now,
+                limit,
+                lease_seconds,
+            )
+            return [self._outbox_event_from_row(row) for row in rows]
+
+    async def mark_outbox_event_delivered(
+        self, event_id: str, delivered_at: datetime
+    ) -> None:
+        async with self.pool.acquire() as conn, conn.transaction():
+            result = await conn.execute(
+                "UPDATE outbox_events SET status = 'DELIVERED', delivered_at = $2 "
+                "WHERE event_id = $1 AND status = 'PROCESSING'",
+                event_id,
+                _utc_time(delivered_at),
+            )
+            if not result.endswith(" 1"):
+                status_value = await conn.fetchval(
+                    "SELECT status FROM outbox_events WHERE event_id = $1", event_id
+                )
+                if status_value is None:
+                    raise OutboxEventNotFoundError(event_id)
+                if status_value != OutboxStatus.DELIVERED.value:
+                    raise OutboxEventReplayConflictError(
+                        "Only a processing outbox event can be marked delivered."
+                    )
+
+    async def record_outbox_event_failure(
+        self, event_id: str, error_code: str, failed_at: datetime
+    ) -> OutboxEvent:
+        failed_at = _utc_time(failed_at)
+        safe_error_code = "".join(
+            character for character in error_code if character.isalnum() or character in "_-"
+        )[:128] or "SINK_ERROR"
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT * FROM outbox_events WHERE event_id = $1 FOR UPDATE", event_id
+            )
+            if row is None:
+                raise OutboxEventNotFoundError(event_id)
+            if row["status"] != OutboxStatus.PROCESSING.value:
+                raise OutboxEventReplayConflictError("Only a claimed outbox event can fail delivery.")
+            dead_letter = row["attempt_count"] >= row["max_attempts"]
+            status_value = (
+                OutboxStatus.DEAD_LETTER.value
+                if dead_letter
+                else OutboxStatus.FAILED_RETRYABLE.value
+            )
+            next_attempt_at = (
+                failed_at
+                if dead_letter
+                else failed_at + timedelta(seconds=min(3600, 2 ** row["attempt_count"] * 15))
+            )
+            await conn.execute(
+                "UPDATE outbox_events SET status = $2, last_error_code = $3, "
+                "next_attempt_at = $4 WHERE event_id = $1",
+                event_id,
+                status_value,
+                safe_error_code,
+                next_attempt_at,
+            )
+            if dead_letter:
+                await self._insert_audit_event(
+                    conn,
+                    self._system_audit_event(
+                        "OUTBOX_EVENT_DEAD_LETTERED",
+                        event_id,
+                        failed_at,
+                        {"error_code": safe_error_code},
+                    ),
+                )
+            updated = await conn.fetchrow(
+                """
+                SELECT event_id, aggregate_type, aggregate_id, event_type, idempotency_key,
+                       payload_json::text AS payload_json_text, status, attempt_count,
+                       max_attempts, next_attempt_at, last_error_code, created_at, delivered_at
+                FROM outbox_events WHERE event_id = $1
+                """,
+                event_id,
+            )
+            if updated is None:
+                raise RuntimeError("Failed outbox event disappeared.")
+            return self._outbox_event_from_row(updated)
+
+    async def replay_outbox_event(
+        self, event_id: str, event: SecurityAuditEvent
+    ) -> OutboxEvent:
+        if (
+            event.actor_role != UserRole.ADMIN
+            or event.actor_user_id is None
+            or not event.mfa_verified
+            or event.event_type != "OUTBOX_EVENT_REPLAYED"
+        ):
+            raise OutboxEventReplayConflictError(
+                "Fresh MFA-authenticated ADMIN authorization is required for replay."
+            )
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """
+                UPDATE outbox_events
+                SET status = 'PENDING', next_attempt_at = $2, attempt_count = 0,
+                    last_error_code = NULL
+                WHERE event_id = $1 AND status IN ('DEAD_LETTER', 'FAILED_RETRYABLE')
+                RETURNING event_id, aggregate_type, aggregate_id, event_type, idempotency_key,
+                          payload_json::text AS payload_json_text, status, attempt_count,
+                          max_attempts, next_attempt_at, last_error_code, created_at, delivered_at
+                """,
+                event_id,
+                event.created_at,
+            )
+            if row is None:
+                status_value = await conn.fetchval(
+                    "SELECT status FROM outbox_events WHERE event_id = $1", event_id
+                )
+                if status_value is None:
+                    raise OutboxEventNotFoundError(event_id)
+                raise OutboxEventReplayConflictError(
+                    "Only failed-retryable or dead-letter events can be replayed."
+                )
+            await self._insert_audit_event(
+                conn,
+                event.model_copy(update={
+                    "target_id": event_id,
+                    "outcome": "REPLAYED",
+                    "metadata": {"previous_status": "FAILED_OR_DEAD_LETTER"},
+                }),
+            )
+            return self._outbox_event_from_row(row)
 
     async def create_verification_request(
         self, request: VerificationRequest
@@ -1827,6 +2539,21 @@ class PostgresDecisionStore:
                     """,
                     result.case_id,
                 )
+                await self._enqueue_outbox_event(
+                    conn,
+                    aggregate_type="CASE",
+                    aggregate_id=result.case_id,
+                    event_type="SANCTIONS_LOCK_TRIGGERED",
+                    idempotency_key=f"sanctions-lock:{result.case_id}:{result.verification_result_id}",
+                    payload={
+                        "case_id": result.case_id,
+                        "result_id": result.verification_result_id,
+                        "verification_type": result.verification_type.value,
+                        "status": result.status.value,
+                        "occurred_at": result.checked_at.isoformat(),
+                    },
+                    created_at=result.checked_at,
+                )
             if (
                 result.verification_type == VerificationType.FRAUD
                 and result.status == VerificationStatus.FAILED
@@ -1836,6 +2563,21 @@ class PostgresDecisionStore:
                     "INSERT INTO case_protected_rejections (case_id, protection_type, reason_code) "
                     "VALUES ($1, 'FRAUD', 'CONFIRMED_FRAUD') ON CONFLICT (case_id) DO NOTHING",
                     result.case_id,
+                )
+                await self._enqueue_outbox_event(
+                    conn,
+                    aggregate_type="CASE",
+                    aggregate_id=result.case_id,
+                    event_type="FRAUD_LOCK_TRIGGERED",
+                    idempotency_key=f"fraud-lock:{result.case_id}:{result.verification_result_id}",
+                    payload={
+                        "case_id": result.case_id,
+                        "result_id": result.verification_result_id,
+                        "verification_type": result.verification_type.value,
+                        "status": result.status.value,
+                        "occurred_at": result.checked_at.isoformat(),
+                    },
+                    created_at=result.checked_at,
                 )
             reason_code = result.match_details.get("reason_code")
             if (
@@ -1851,6 +2593,21 @@ class PostgresDecisionStore:
                     SET protection_type = 'SANCTIONS_MATCH', reason_code = 'UBO_SANCTIONS_MATCH'
                     """,
                     result.case_id,
+                )
+                await self._enqueue_outbox_event(
+                    conn,
+                    aggregate_type="CASE",
+                    aggregate_id=result.case_id,
+                    event_type="SANCTIONS_LOCK_TRIGGERED",
+                    idempotency_key=f"sanctions-lock:{result.case_id}:{result.verification_result_id}",
+                    payload={
+                        "case_id": result.case_id,
+                        "result_id": result.verification_result_id,
+                        "verification_type": result.verification_type.value,
+                        "status": result.status.value,
+                        "occurred_at": result.checked_at.isoformat(),
+                    },
+                    created_at=result.checked_at,
                 )
             if result.status in {
                 VerificationStatus.NEEDS_REVIEW,
@@ -2047,11 +2804,41 @@ class PostgresDecisionStore:
                     SET protection_type = 'SANCTIONS_MATCH', reason_code = 'SANCTIONS_MATCH'
                     """, case_id,
                 )
+                await self._enqueue_outbox_event(
+                    conn,
+                    aggregate_type="CASE",
+                    aggregate_id=case_id,
+                    event_type="SANCTIONS_LOCK_TRIGGERED",
+                    idempotency_key=f"sanctions-lock:{case_id}:{result_id}",
+                    payload={
+                        "case_id": case_id,
+                        "result_id": result_id,
+                        "verification_type": result.verification_type.value,
+                        "status": new_status.value,
+                        "occurred_at": now.isoformat(),
+                    },
+                    created_at=now,
+                )
             if result.verification_type == VerificationType.FRAUD and new_status == VerificationStatus.FAILED:
                 await conn.execute(
                     "INSERT INTO case_protected_rejections (case_id, protection_type, reason_code) "
                     "VALUES ($1, 'FRAUD', 'CONFIRMED_FRAUD') ON CONFLICT (case_id) DO NOTHING",
                     case_id,
+                )
+                await self._enqueue_outbox_event(
+                    conn,
+                    aggregate_type="CASE",
+                    aggregate_id=case_id,
+                    event_type="FRAUD_LOCK_TRIGGERED",
+                    idempotency_key=f"fraud-lock:{case_id}:{result_id}",
+                    payload={
+                        "case_id": case_id,
+                        "result_id": result_id,
+                        "verification_type": result.verification_type.value,
+                        "status": new_status.value,
+                        "occurred_at": now.isoformat(),
+                    },
+                    created_at=now,
                 )
             await self._insert_audit_event(
                 conn, SecurityAuditEvent(
@@ -2088,23 +2875,8 @@ class PostgresDecisionStore:
     ) -> list[VerificationResult]:
         if await self.get_application_case(case_id) is None:
             raise ApplicationCaseNotFoundError(case_id)
-        rows = await self.pool.fetch(
-            """
-            SELECT DISTINCT ON (verification_type)
-                   verification_result_id, case_id, verification_request_id,
-                   verification_type, provider_id, adapter_version, status,
-                   provider_correlation_id, evidence_refs::text AS evidence_refs_json,
-                   match_details::text AS match_details_json, checked_at, expires_at,
-                   review_status,
-                   normalization_metadata::text AS normalization_metadata_json,
-                   error_code, source_trust_level
-            FROM verification_results
-            WHERE case_id = $1
-            ORDER BY verification_type, checked_at DESC, result_sequence DESC
-            """,
-            case_id,
-        )
-        return [self._verification_result_from_row(row) for row in rows]
+        async with self.pool.acquire() as conn:
+            return await self._latest_verification_results(conn, case_id)
 
     async def list_verification_history(
         self, case_id: str
@@ -2391,6 +3163,79 @@ class PostgresDecisionStore:
             "SELECT request_id, case_id, action_type, payload_json::text AS payload_json_text, "
             "status, maker_user_id, maker_reason, checker_user_id, checker_reason, created_at, "
             "decided_at, expires_at FROM maker_checker_requests"
+        )
+
+    @staticmethod
+    async def _enqueue_outbox_event(
+        conn: Any,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        event_type: str,
+        idempotency_key: str,
+        payload: dict[str, str],
+        created_at: datetime,
+    ) -> None:
+        if set(payload) - OUTBOX_PAYLOAD_KEYS:
+            raise ValueError("Outbox payload contains a field outside the PII-safe allowlist.")
+        if not all(isinstance(value, str) for value in payload.values()):
+            raise ValueError("Outbox payload values must be string correlation data.")
+        event = OutboxEvent(
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            event_type=event_type,
+            idempotency_key=idempotency_key,
+            payload_json=payload,
+            next_attempt_at=created_at,
+            created_at=created_at,
+        )
+        await conn.execute(
+            """
+            INSERT INTO outbox_events (
+                event_id, aggregate_type, aggregate_id, event_type, idempotency_key,
+                payload_json, status, attempt_count, max_attempts, next_attempt_at,
+                last_error_code, created_at, delivered_at
+            ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            """,
+            event.event_id,
+            event.aggregate_type,
+            event.aggregate_id,
+            event.event_type,
+            event.idempotency_key,
+            json.dumps(event.payload_json),
+            event.status.value,
+            event.attempt_count,
+            event.max_attempts,
+            event.next_attempt_at,
+            event.last_error_code,
+            event.created_at,
+            event.delivered_at,
+        )
+
+    @staticmethod
+    def _outbox_event_from_row(row: Any) -> OutboxEvent:
+        values = dict(row)
+        values["payload_json"] = json.loads(values.pop("payload_json_text"))
+        return OutboxEvent(**values)
+
+    @staticmethod
+    def _system_audit_event(
+        event_type: str,
+        target_id: str,
+        created_at: datetime,
+        metadata: dict[str, Any],
+    ) -> SecurityAuditEvent:
+        return SecurityAuditEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=event_type,
+            actor_user_id=None,
+            actor_role=AuditActorRole.SYSTEM,
+            target_id=target_id,
+            outcome="DEAD_LETTERED",
+            mfa_verified=False,
+            metadata=metadata,
+            created_at=created_at,
         )
 
     @staticmethod

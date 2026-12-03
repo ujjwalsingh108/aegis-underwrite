@@ -200,6 +200,9 @@ async def proxy_case_api(
     content_type = request.headers.get("content-type")
     if content_type:
         headers["Content-Type"] = content_type
+    idempotency_key = request.headers.get("Idempotency-Key")
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     target = f"/{upstream_path}"
     if request.url.query:
         target = f"{target}?{request.url.query}"

@@ -109,12 +109,17 @@ Migration `0001` adopts the existing seven-table ledger without dropping tables 
 Migration `0002` creates verification persistence; migration `0003` adds individual identities,
 revoked-token IDs, maker-checker requests, and append-only security audit events. Do not run
 downgrades against production without an approved recovery plan.
+Migration `0013_outbox_queue_reconciliation` adds transactional event delivery and system-attributed
+audit entries. Deployments may set `OUTBOX_WEBHOOK_URL` to an HTTPS consumer; without it, the
+dispatcher logs minimized events. On Modal, provide the optional value through the
+`aegis-outbox-webhook` secret. The outbox dispatcher runs every minute, and administrators can
+inspect/replay eligible failures through `/admin/outbox`.
 
 | Where | How |
 |---|---|
 | Modal | `modal secret create aegis-database DATABASE_URL='postgresql://USER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require'`, then redeploy. |
 | Local API | Put the same kind of Neon URL in `.env` (ideally a separate Neon database or branch for development). |
-| Tests | Set `TEST_DATABASE_URL` to a disposable PostgreSQL database, or use the configured `.env` `DATABASE_URL` only when explicitly authorized. Fixtures truncate ledger, identity, and audit tables; tests without a DSN skip PostgreSQL coverage. |
+| Tests | Set `TEST_DATABASE_URL` to a disposable PostgreSQL database. Fixtures truncate ledger, identity, audit, and outbox tables; they never fall back to `.env` `DATABASE_URL`, and tests without `TEST_DATABASE_URL` skip PostgreSQL coverage. |
 
 Each gateway container opens up to `DB_POOL_MAX_SIZE` (default 5) connections. Use Neon's pooled
 (`-pooler`) host on Modal; the store disables prepared-statement caching so it works behind it.
@@ -135,13 +140,13 @@ keys `NEON_STORAGE_BUCKET`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`,
 control. The gateway and Qwen2-VL worker use the credentials server-side only.
 
 The original file and extraction candidates expire after `DOCUMENT_RETENTION_DAYS` (90 by
-default and maximum; shorter periods are allowed). Deploying the Modal app also deploys a daily
-02:00 UTC cleanup job. It removes the private object and its candidate metadata from PostgreSQL
-and deletes expired case-input snapshots; the final decision record remains in the decision
-ledger. Case evaluations are deleted with their expiring snapshots. Cleanup requires the deployed job to run successfully; deletion may occur after the
-expiry time. If object storage is not configured, the job still removes expired snapshots but
-fails visibly rather than reporting successful document cleanup. The synthetic vision smoke test checks GPU/model/schema readiness and does not
-upload real applicant data.
+default and maximum; shorter periods are allowed). The Modal app schedules daily 02:00 UTC
+retention cleanup and reconciliation of old unreferenced `quarantine/` and `verified/` objects.
+Per-item database/storage failures are returned in the job report; failed document metadata is
+retained for retry, while expired case-input snapshots are handled independently. The final
+decision record remains in the ledger. Case evaluations are deleted with their expiring snapshots.
+Successful deployed execution is not yet verified. The synthetic vision smoke test checks
+GPU/model/schema readiness and does not upload real applicant data.
 
 The API provides a multi-document case lifecycle: a draft can link multiple unexpired documents,
 then be confirmed with an INR-only input snapshot, evaluated, and finalized by a reviewer.
@@ -160,8 +165,9 @@ unexpired documents with checksum-verified bytes, no protected rejection, and cu
 cleared KYC, sanctions, PEP, fraud, and conditionally UBO results. Missing/stale/failed/matched/
 untrusted/unreviewed results return structured HTTP 409; provider `UNAVAILABLE`/`ERROR` returns
 503. No live independent verification provider has been validated, so cases cannot be assumed
-eligible. Finalization remains HTTP 503 until Phase 11. `/ready` reports database connectivity,
-not overall workflow readiness.
+eligible. Finalization requires fresh reviewer MFA, an exact evaluation ID, required current
+verification results, and clean checksum-intact evidence; conflicts return 409 and provider
+outages return 503. `/ready` reports database connectivity, not overall workflow readiness.
 
 1. `POST /cases` with `{"applicant_id":"APP-111"}`. Upload documents individually with
    `POST /cases/{id}/documents`, or use `/documents/extract` and link each returned ID through
@@ -186,9 +192,18 @@ not overall workflow readiness.
    recommendation. Replays return the saved evaluation; conflicting key reuse returns 409.
    Failed/invalid advisory output routes a positive deterministic result to `MANUAL_REVIEW`;
    deterministic rejections are preserved.
-5. Finalization remains blocked by the Phase 11 guard. Resolving a review-queue item does not
-   alter verification results or enable finalization. Protected fraud/sanctions outcomes cannot
-   be overridden.
+5. Finalize with the evaluation ID, an `Idempotency-Key`, a reviewer disposition, and written
+   notes. Deterministic rejections cannot be overridden; conditional recommendations cannot be
+   upgraded to unconditional approval. Manual-review approvals require a senior reviewer or ADMIN
+   and four-eyes separation. Finalization, its audit event, document status, and case transition
+   are atomic; exact retries return the saved record.
+
+Resolving a review-queue item does not alter verification results or bypass finalization checks.
+Migration `0012_atomic_finalization_ledger` adds finalization provenance and append-only decision
+protection; `0013_outbox_queue_reconciliation` atomically persists minimized lifecycle events and
+adds durable retry/dead-letter handling. The configured production PostgreSQL host currently
+fails DNS resolution, so neither the forward migration nor database-backed outbox validation has
+been verified.
 
 Bearer JWTs identify individual users; roles and MFA enrollment are resolved from the PostgreSQL
 `users` directory, and ownership checks are per person. `X-API-Key` is not accepted on human
@@ -230,7 +245,7 @@ integration remain to be verified in the target environment.
 | POST | `/cases/{id}/evaluate` | MFA-authenticated case owner, ADMIN | Evaluate confirmed inputs after evidence and verification gates; optional `Idempotency-Key`; missing checks 409, provider unavailable 503 |
 | GET | `/cases/{id}/evaluation` | case owner, ADMIN, AUDITOR | Read current evaluation |
 | POST | `/cases/{id}/reopen` | MFA-authenticated case owner, ADMIN | Reopen a confirmed or evaluated case |
-| POST | `/cases/{id}/finalize` | MFA-authenticated case owner, ADMIN | Phase 11 finalization guard returns HTTP 503 |
+| POST | `/cases/{id}/finalize` | MFA-authenticated case owner, ADMIN | Requires evaluation ID and idempotency key; finalizes atomically after policy, verification, disposition, and evidence checks (409 conflict, 503 provider outage) |
 | POST | `/documents/extract` | ADMIN, UNDERWRITER, SENIOR_UNDERWRITER | Upload PDF/PNG/JPEG and receive unverified candidates; no decision is made |
 | GET | `/documents/{document_id}` | uploader, ADMIN, AUDITOR | Read extraction candidates and evidence |
 | POST | `/underwrite`, `/underwrite/pdf`, `/underwrite/document`, `/underwrite/document/confirm` | ADMIN, UNDERWRITER | Disabled (HTTP 410); use the case workflow |
@@ -260,5 +275,6 @@ in production).
    `Idempotency-Key` replays the saved evaluation without repeating rules or model calls.
 
 No live independent verification providers have been validated; missing or invalid required
-results block evaluation with HTTP 409, provider `UNAVAILABLE`/`ERROR` returns 503, and all
-finalization remains blocked with HTTP 503 until Phase 11 is implemented.
+results block evaluation/finalization with HTTP 409, provider `UNAVAILABLE`/`ERROR` returns 503.
+Source-level finalization is implemented, but PostgreSQL migration and persistence validation
+remain blocked by DNS resolution.

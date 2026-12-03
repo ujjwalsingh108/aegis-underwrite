@@ -3,14 +3,9 @@ import os
 import sys
 from unittest.mock import MagicMock
 
-from dotenv import dotenv_values
-
-configured_database_url = (
-    os.environ.get("TEST_DATABASE_URL")
-    or os.environ.get("DATABASE_URL")
-    or dotenv_values(".env").get("DATABASE_URL")
-    or ""
-).strip()
+# PostgreSQL integration fixtures truncate tables and are never allowed to use the application
+# DATABASE_URL (which may be production). Configure a dedicated TEST_DATABASE_URL to opt in.
+configured_database_url = (os.environ.get("TEST_DATABASE_URL") or "").strip()
 
 # --- Deterministic test configuration (env vars take precedence over a local .env) ---
 os.environ.update(
@@ -19,8 +14,7 @@ os.environ.update(
         "AUTH_JWT_ISSUER": "https://test.identity.local/",
         "AUTH_JWT_AUDIENCE": "aegis-underwrite-test",
         "AUTH_JWT_SECRET": "test-only-signing-key-not-for-deployment-000000000000",
-        # PostgreSQL tests truncate ledger/identity tables. A dedicated TEST_DATABASE_URL takes
-        # precedence; the configured .env database is used only when explicitly available.
+        # PostgreSQL tests use only an explicitly configured disposable test database.
         "DATABASE_URL": configured_database_url,
         "LLM_REVIEW_ENABLED": "false",
         "RATE_LIMIT_PER_MINUTE": "1000",
@@ -44,6 +38,7 @@ from src.common.schemas import ApplicantProfile, EntityType  # noqa: E402
 PG_URL = os.environ["DATABASE_URL"]
 LEDGER_TABLES = (
     "security_audit_events, maker_checker_requests, revoked_tokens, users, "
+    "outbox_events, "
     "review_queue_items, "
     "document_field_corrections, document_extracted_tables, "
     "case_beneficial_owners, verification_triage_records, verification_history, verification_results, verification_requests, "
@@ -52,7 +47,7 @@ LEDGER_TABLES = (
 )
 requires_db = pytest.mark.skipif(
     not PG_URL,
-    reason="needs PostgreSQL: configure TEST_DATABASE_URL or DATABASE_URL in .env",
+    reason="needs a disposable PostgreSQL database configured in TEST_DATABASE_URL",
 )
 
 

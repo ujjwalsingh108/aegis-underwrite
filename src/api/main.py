@@ -64,7 +64,7 @@ from src.common.schemas import (
     DocumentFieldCorrectionRequest,
     DocumentScanStatus,
     EvidenceReconciliation,
-    FinalizeCaseRequest,
+    FinalizationRequest,
     IncomeOverride,
     ReviewEvidenceRef,
     ReviewItemType,
@@ -95,6 +95,8 @@ from src.engine.decision_store import (
     DocumentExtractionNotFoundError,
     DocumentNotCleanError,
     EvaluationIdempotencyConflictError,
+    FinalizationConflictError,
+    FinalizationProviderUnavailableError,
     FraudMatchNonOverridableError,
     IdentityConflictError,
     IdentityLastAdminError,
@@ -102,6 +104,8 @@ from src.engine.decision_store import (
     MakerCheckerNotFoundError,
     MakerCheckerSeparationError,
     MakerCheckerStateError,
+    OutboxEventNotFoundError,
+    OutboxEventReplayConflictError,
     ReviewQueueConflictError,
     ReviewQueueForbiddenError,
     ReviewQueueItemNotFoundError,
@@ -118,13 +122,13 @@ from src.engine.kyc_local import (
 )
 from src.engine.orchestrator import (
     CaseAuthorizationError,
-    FinalizationUnavailableError,
     PipelineOrchestrator,
     VerificationIncompleteError,
     VerificationProviderUnavailableError,
     income_evidence_claim_values,
     income_evidence_references,
 )
+from src.engine.outbox import OutboxEvent, OutboxStatus
 from src.engine.review_queue import build_review_queue_item
 from src.engine.sanctions_pep import screening_adapter
 from src.engine.ubo_verification import screen_resolved_owners, ubo_adapter
@@ -212,7 +216,9 @@ app.add_middleware(
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-CSRF-Token"],
+    allow_headers=[
+        "Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID", "X-CSRF-Token"
+    ],
     expose_headers=["X-Request-ID"],
 )
 
@@ -226,6 +232,7 @@ allow_reviewing = RoleChecker(
 )
 allow_compliance_triage = RoleChecker([UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER])
 allow_admin = RoleChecker([UserRole.ADMIN])
+allow_outbox_read = RoleChecker([UserRole.ADMIN, UserRole.AUDITOR])
 allow_audit_read = RoleChecker(
     [UserRole.ADMIN, UserRole.UNDERWRITER, UserRole.SENIOR_UNDERWRITER, UserRole.AUDITOR]
 )
@@ -379,15 +386,25 @@ async def case_forbidden_handler(request: Request, exc: Exception) -> JSONRespon
     return JSONResponse(status_code=403, content={"detail": "Not authorized for this operation."})
 
 
-@app.exception_handler(FinalizationUnavailableError)
-async def finalization_unavailable_handler(
-    request: Request, exc: FinalizationUnavailableError
+@app.exception_handler(FinalizationConflictError)
+async def finalization_conflict_handler(
+    request: Request, exc: FinalizationConflictError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": {"code": exc.error_code, "message": str(exc)}},
+    )
+
+
+@app.exception_handler(FinalizationProviderUnavailableError)
+async def finalization_provider_unavailable_handler(
+    request: Request, exc: FinalizationProviderUnavailableError
 ) -> JSONResponse:
     return JSONResponse(
         status_code=503,
         content={
             "detail": {
-                "code": "phase_11_finalization_unavailable",
+                "code": "finalization_provider_unavailable",
                 "message": str(exc),
             }
         },
@@ -739,6 +756,55 @@ async def update_user_identity(
         datetime.now(timezone.utc),
         request.reason,
     )
+
+
+@app.get(
+    "/admin/outbox",
+    response_model=list[OutboxEvent],
+    tags=["outbox administration"],
+)
+async def list_outbox_events(
+    status_filter: OutboxStatus | None = Query(default=None, alias="status"),
+    aggregate_id: str | None = Query(default=None, min_length=1, max_length=128),
+    limit: int = Query(default=100, ge=1, le=500),
+    _: AuthenticatedUser = Depends(allow_outbox_read),
+    store: DecisionRepository = Depends(get_store),
+) -> list[OutboxEvent]:
+    return await store.list_outbox_events(status_filter, aggregate_id, limit)
+
+
+@app.post(
+    "/admin/outbox/{event_id}/replay",
+    response_model=OutboxEvent,
+    tags=["outbox administration"],
+    dependencies=[Depends(require_mfa)],
+)
+async def replay_outbox_event(
+    event_id: str,
+    actor: AuthenticatedUser = Depends(allow_admin),
+    store: DecisionRepository = Depends(get_store),
+) -> OutboxEvent:
+    now = datetime.now(timezone.utc)
+    audit_event = SecurityAuditEvent(
+        event_id=str(uuid.uuid4()),
+        event_type="OUTBOX_EVENT_REPLAYED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        target_id=event_id,
+        outcome="REPLAYED",
+        mfa_verified=actor.mfa_verified,
+        request_id=request_id_ctx.get(),
+        created_at=now,
+    )
+    try:
+        return await store.replay_outbox_event(event_id, audit_event)
+    except OutboxEventNotFoundError:
+        raise HTTPException(status_code=404, detail="Outbox event not found.") from None
+    except OutboxEventReplayConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "outbox_replay_conflict", "message": str(exc)},
+        ) from None
 
 
 # --- Underwriting ---
@@ -2034,34 +2100,43 @@ async def get_case_evaluation(
 
 @app.post("/cases/{case_id}/finalize", response_model=DecisionRecord, tags=["cases"])
 async def finalize_case(
-    http_request: Request,
-    case_id: str, request: FinalizeCaseRequest,
+    case_id: str,
+    request: FinalizationRequest,
+    idempotency_key: str | None = Header(
+        default=None, alias="Idempotency-Key", min_length=1, max_length=128
+    ),
     user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
     orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
     _mfa_user: AuthenticatedUser = Depends(require_mfa),
 ) -> DecisionRecord:
     await _authorized_case(case_id, user, store)
-    try:
-        return await orchestrator.finalize_case(
-            case_id, request, reviewed_by=user.user_id, role=user.role.value
+    if (
+        idempotency_key is not None
+        and request.idempotency_key is not None
+        and idempotency_key != request.idempotency_key
+    ):
+        raise FinalizationConflictError(
+            "idempotency_key_conflict",
+            "The idempotency key header and request body do not match.",
         )
-    except FinalizationUnavailableError:
-        await store.append_security_audit_event(
-            SecurityAuditEvent(
-                event_id=str(uuid.uuid4()),
-                event_type="CASE_FINALIZATION_BLOCKED",
-                actor_user_id=user.user_id,
-                actor_role=user.role,
-                case_id=case_id,
-                target_id=case_id,
-                outcome="BLOCKED_PHASE_11_NOT_IMPLEMENTED",
-                mfa_verified=user.mfa_verified,
-                request_id=http_request.headers.get("X-Request-ID"),
-                created_at=datetime.now(timezone.utc),
-            )
-        )
-        raise
+    request = request.model_copy(update={
+        "idempotency_key": idempotency_key or request.idempotency_key
+    })
+
+    async def verify_document_integrity(document: StoredDocumentExtraction) -> None:
+        await _read_clean_document(document, storage, store, user, case_id=case_id)
+
+    return await orchestrator.finalize_case(
+        case_id,
+        request,
+        reviewed_by=user.user_id,
+        role=user.role.value,
+        mfa_verified=_mfa_user.mfa_verified,
+        mfa_auth_time=_mfa_user.auth_time,
+        document_integrity_validator=verify_document_integrity,
+    )
 
 
 @app.post("/cases/{case_id}/reopen", response_model=ApplicationCase, tags=["cases"])

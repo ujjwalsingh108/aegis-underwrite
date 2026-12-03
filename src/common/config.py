@@ -107,6 +107,11 @@ class AppSettings(BaseSettings):
     )
     aws_region: str | None = Field(default=None, description="Neon Object Storage region")
 
+    # Transactional outbox delivery
+    outbox_webhook_url: SecretStr | None = Field(
+        default=None, description="Optional HTTPS endpoint for transactional outbox events"
+    )
+
     # Decision persistence (audit ledger)
     database_url: SecretStr | None = Field(
         default=None,
@@ -209,6 +214,13 @@ class AppSettings(BaseSettings):
             return None
         return value
 
+    @field_validator("outbox_webhook_url", mode="before")
+    @classmethod
+    def _blank_outbox_webhook_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @model_validator(mode="after")
     def _validate_database(self) -> "AppSettings":
         if self.database_url is not None:
@@ -260,6 +272,19 @@ class AppSettings(BaseSettings):
                 or url.query or url.fragment
             ):
                 raise ValueError("UBO_PROVIDER_BASE_URL must be an HTTPS URL without credentials or query.")
+        if self.outbox_webhook_url is not None:
+            webhook = urlsplit(self.outbox_webhook_url.get_secret_value())
+            if (
+                webhook.scheme != "https"
+                or not webhook.hostname
+                or webhook.username
+                or webhook.password
+                or webhook.query
+                or webhook.fragment
+            ):
+                raise ValueError(
+                    "OUTBOX_WEBHOOK_URL must be an HTTPS URL without credentials or query."
+                )
         if self.opensanctions_base_url and not self.opensanctions_base_url.startswith("https://"):
             raise ValueError("OPENSANCTIONS_BASE_URL must use HTTPS.")
         jwt_configured = any(

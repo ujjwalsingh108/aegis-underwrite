@@ -324,6 +324,21 @@ async def test_bff_cookie_csrf_proxy_and_no_token_leak(in_process_app):
             json={},
         )
         assert evaluation.status_code == 409
+        mismatched_finalization = await client.post(
+            f"/bff/api/cases/{case_id}/finalize",
+            headers={
+                "X-CSRF-Token": csrf,
+                "Idempotency-Key": "header-finalization-key",
+            },
+            json={
+                "evaluation_id": "evaluation-1",
+                "disposition": "APPROVE",
+                "reviewer_notes": "Test idempotency header forwarding.",
+                "idempotency_key": "body-finalization-key",
+            },
+        )
+        assert mismatched_finalization.status_code == 409
+        assert mismatched_finalization.json()["detail"]["code"] == "idempotency_key_conflict"
 
         logout = await client.post(
             "/bff/session/logout", headers={"X-CSRF-Token": csrf}, json={}

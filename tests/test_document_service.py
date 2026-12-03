@@ -278,19 +278,25 @@ async def test_retention_cleanup_removes_object_and_extraction_record(pg_store):
     assert await store.get_document_extraction(record.document_id) is None
 
 
-def test_scheduled_cleanup_purges_snapshots_even_if_storage_is_unconfigured(monkeypatch):
+def test_scheduled_cleanup_isolates_expired_work_when_storage_is_unconfigured(monkeypatch):
     from src.serving.modal_app import cleanup_expired_documents
 
     store = MagicMock()
     store.aopen = AsyncMock()
     store.aclose = AsyncMock()
-    store.delete_expired_case_snapshots = AsyncMock(return_value=1)
+    store.list_expired_case_snapshot_ids = AsyncMock(return_value=["snapshot-1"])
+    store.delete_expired_case_snapshot = AsyncMock(return_value=True)
+    store.list_expired_document_extractions = AsyncMock(return_value=[])
+    store.list_referenced_document_object_keys = AsyncMock(return_value=set())
+    store.append_security_audit_event = AsyncMock()
     monkeypatch.setattr("src.engine.decision_store.create_decision_store", lambda: store)
     monkeypatch.setattr("src.vision.document_service.create_document_storage", lambda: None)
 
-    with pytest.raises(RuntimeError, match="Object Storage is not configured"):
-        cleanup_expired_documents.local()
-    store.delete_expired_case_snapshots.assert_awaited_once()
+    cleanup_expired_documents.local()
+    store.delete_expired_case_snapshot.assert_awaited_once_with(
+        "snapshot-1", store.list_expired_case_snapshot_ids.await_args.args[0]
+    )
+    store.append_security_audit_event.assert_awaited_once()
     store.aclose.assert_awaited_once()
 
 

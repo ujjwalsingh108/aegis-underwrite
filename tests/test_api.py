@@ -45,6 +45,7 @@ from src.common.verification_schemas import (
 )
 from src.engine.income_policy import IncomePolicyResult
 from src.engine.orchestrator import PipelineOrchestrator
+from src.engine.outbox import OutboxEvent, OutboxStatus
 from src.vision.scanner import UnavailableMalwareScanner
 from tests.conftest import LEDGER_TABLES, PG_URL, requires_db
 
@@ -142,19 +143,27 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
             assert ready.json()["independent_verification"] == "unavailable"
             for role in (UNDERWRITER, ADMIN):
                 evaluated = await client.post("/cases/case-1/evaluate", headers=role)
-                finalized = await client.post("/cases/case-1/finalize", json={}, headers=role)
+                finalized = await client.post(
+                    "/cases/case-1/finalize",
+                    json={
+                        "evaluation_id": "evaluation-1",
+                        "disposition": "APPROVE",
+                        "reviewer_notes": "Review attempted.",
+                    },
+                    headers={**role, "Idempotency-Key": "finalize-unverified"},
+                )
                 assert evaluated.status_code == 409
-                assert finalized.status_code == 503
+                assert finalized.status_code == 409
             override = await client.post(
                 "/cases/case-1/finalize",
                 json={
-                    "decision": "CONDITIONAL_APPROVAL",
-                    "approved_loan_amount": 1000,
-                    "reason": "reviewed",
+                    "evaluation_id": "evaluation-1",
+                    "disposition": "CONDITIONAL_APPROVAL",
+                    "reviewer_notes": "Reviewed.",
                 },
-                headers=ADMIN,
+                headers={**ADMIN, "Idempotency-Key": "finalize-unverified"},
             )
-            assert override.status_code == 503
+            assert override.status_code == 409
     finally:
         app.dependency_overrides.pop(get_store, None)
         app.dependency_overrides.pop(get_orchestrator, None)
@@ -329,6 +338,97 @@ def test_bearer_token_is_not_written_to_request_logs(client, caplog):
     response = client.get("/auth/me", headers=UNDERWRITER)
     assert response.status_code == 200
     assert token not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_outbox_admin_routes_enforce_read_roles_mfa_and_audit_replay():
+    now = datetime.now(timezone.utc)
+    event = OutboxEvent(
+        aggregate_type="CASE",
+        aggregate_id="case-1",
+        event_type="CASE_FINALIZED",
+        idempotency_key="case-finalized:decision-1",
+        payload_json={"case_id": "case-1", "status": "APPROVE"},
+        status=OutboxStatus.DEAD_LETTER,
+        next_attempt_at=now,
+        created_at=now,
+    )
+    store = MagicMock()
+    store.list_outbox_events = AsyncMock(return_value=[event])
+    store.replay_outbox_event = AsyncMock(return_value=event.model_copy(update={
+        "status": OutboxStatus.PENDING,
+        "attempt_count": 0,
+    }))
+    timestamp = int(now.timestamp())
+    users = {
+        ADMIN["Authorization"]: AuthenticatedUser(
+            user_id="admin-1", role=UserRole.ADMIN, email="admin@example.test",
+            display_name="Test Admin", mfa_enabled=True, mfa_verified=True,
+            mfa_claim_present=True, auth_time=timestamp, jti="admin",
+            token_expires_at=now + timedelta(hours=1),
+        ),
+        ADMIN_NO_MFA["Authorization"]: AuthenticatedUser(
+            user_id="admin-1", role=UserRole.ADMIN, email="admin@example.test",
+            display_name="Test Admin", mfa_enabled=True, mfa_verified=False,
+            mfa_claim_present=False, auth_time=None, jti="admin-no-mfa",
+            token_expires_at=now + timedelta(hours=1),
+        ),
+        AUDITOR["Authorization"]: AuthenticatedUser(
+            user_id="auditor-1", role=UserRole.AUDITOR, email="auditor@example.test",
+            display_name="Test Auditor", mfa_enabled=True, mfa_verified=True,
+            mfa_claim_present=True, auth_time=timestamp, jti="auditor",
+            token_expires_at=now + timedelta(hours=1),
+        ),
+        UNDERWRITER["Authorization"]: AuthenticatedUser(
+            user_id="underwriter-a", role=UserRole.UNDERWRITER,
+            email="underwriter-a@example.test", display_name="Underwriter A",
+            mfa_enabled=True, mfa_verified=True, mfa_claim_present=True,
+            auth_time=timestamp, jti="underwriter",
+            token_expires_at=now + timedelta(hours=1),
+        ),
+    }
+
+    async def current_user(request: Request):
+        return users[request.headers["authorization"]]
+
+    previous_overrides = app.dependency_overrides.copy()
+    app.dependency_overrides[get_store] = lambda: store
+    app.dependency_overrides[get_current_user] = current_user
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for identity in (ADMIN, AUDITOR):
+                response = await client.get(
+                    "/admin/outbox?status=DEAD_LETTER&aggregate_id=case-1",
+                    headers=identity,
+                )
+                assert response.status_code == 200
+                assert response.json()[0]["event_id"] == event.event_id
+            denied_reader = await client.get("/admin/outbox", headers=UNDERWRITER)
+            assert denied_reader.status_code == 403
+            assert (
+                await client.post(
+                    f"/admin/outbox/{event.event_id}/replay", headers=AUDITOR
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    f"/admin/outbox/{event.event_id}/replay", headers=ADMIN_NO_MFA
+                )
+            ).status_code == 403
+            replay = await client.post(
+                f"/admin/outbox/{event.event_id}/replay", headers=ADMIN
+            )
+            assert replay.status_code == 200
+            assert replay.json()["status"] == OutboxStatus.PENDING.value
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+    store.replay_outbox_event.assert_awaited_once()
+    replay_audit = store.replay_outbox_event.await_args.args[1]
+    assert replay_audit.event_type == "OUTBOX_EVENT_REPLAYED"
+    assert replay_audit.actor_user_id == "admin-1"
 
 
 def test_user_role_administration_requires_mfa_and_is_audited(client):
@@ -816,7 +916,15 @@ def test_fraud_screening_locks_triage_and_idempotency(client, monkeypatch):
     assert executions == ["fraud-first"]
     assert client.post(url, json=payload, headers=UNDERWRITER_B).status_code == 403
     assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 409
-    assert client.post(f"/cases/{case}/finalize", json={}, headers=UNDERWRITER).status_code == 503
+    assert client.post(
+        f"/cases/{case}/finalize",
+        json={
+            "evaluation_id": "evaluation-1",
+            "disposition": "REJECT",
+            "reviewer_notes": "Verification is incomplete.",
+        },
+        headers={**UNDERWRITER, "Idempotency-Key": "finalize-incomplete-fraud"},
+    ).status_code == 409
     for table in ("verification_requests", "verification_results", "verification_history"):
         assert client.portal.call(
             app.state.store.pool.fetchval,
@@ -1527,7 +1635,15 @@ def test_case_confirmation_uses_reviewed_income_and_evaluation_remains_blocked(
     assert evaluated.json()["detail"]["code"] == "verification_incomplete"
     assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
     assert client.get(f"/cases/{case_id}/evaluation", headers=AUDITOR).status_code == 404
-    assert client.post(f"/cases/{case_id}/finalize", json={}, headers=UNDERWRITER).status_code == 503
+    assert client.post(
+        f"/cases/{case_id}/finalize",
+        json={
+            "evaluation_id": "evaluation-1",
+            "disposition": "REJECT",
+            "reviewer_notes": "Verification is incomplete.",
+        },
+        headers={**UNDERWRITER, "Idempotency-Key": "finalize-incomplete-confirm"},
+    ).status_code == 409
     assert client.get(f"/cases/{case_id}", headers=UNDERWRITER).json()["state"] == "CONFIRMED"
     assert all(
         client.get(f"/documents/{doc}", headers=UNDERWRITER).json()["status"] == "PENDING_CONFIRMATION"
@@ -1683,7 +1799,15 @@ def test_case_reopen_requires_new_confirmation_and_evaluation(client, monkeypatc
     assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 409
     assert client.post(f"/cases/{case}/reopen", headers=UNDERWRITER).status_code == 200
     assert client.get(f"/cases/{case}/evaluation", headers=UNDERWRITER).status_code == 404
-    assert client.post(f"/cases/{case}/finalize", json={}, headers=ADMIN).status_code == 503
+    assert client.post(
+        f"/cases/{case}/finalize",
+        json={
+            "evaluation_id": "evaluation-1",
+            "disposition": "REJECT",
+            "reviewer_notes": "No evaluation exists.",
+        },
+        headers={**ADMIN, "Idempotency-Key": "finalize-after-reopen"},
+    ).status_code == 409
     assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
     assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 409
 
@@ -1726,7 +1850,15 @@ def test_sensitive_routes_reject_missing_or_stale_mfa(client, monkeypatch, under
     evidence = _salary_evidence(*docs)
     assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
     for headers in (NO_MFA, STALE_MFA):
-        response = client.post(f"/cases/{case}/finalize", json={}, headers=headers)
+        response = client.post(
+            f"/cases/{case}/finalize",
+            json={
+                "evaluation_id": "evaluation-1",
+                "disposition": "REJECT",
+                "reviewer_notes": "MFA policy check.",
+            },
+            headers=headers,
+        )
         assert response.status_code == 403
         assert response.json()["detail"]["code"] in {"mfa_required", "mfa_step_up_required"}
         assert client.post(f"/cases/{case}/reopen", headers=headers).status_code == 403
@@ -1827,12 +1959,22 @@ def test_link_existing_document_and_case_ownership(client, monkeypatch):
     assert client.get(f"/cases/{admin_case}", headers=AUDITOR).status_code == 200
 
 
-def test_admin_cannot_finalize_before_phase_11_controls(client, monkeypatch, underwrite_payload):
+def test_case_cannot_finalize_before_successful_evaluation(client, monkeypatch, underwrite_payload):
     case, docs = _case_with_documents(client, monkeypatch)
     application = {**underwrite_payload, "total_monthly_debt": 6000, "liquid_reserves": 1000}
     assert _confirm(client, case, application, _salary_evidence(*docs)).status_code == 200
     evaluated = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER)
     assert evaluated.status_code == 409
-    review = {"decision": "CONDITIONAL_APPROVAL", "approved_loan_amount": 50000, "reason": "Mitigants"}
-    assert client.post(f"/cases/{case}/finalize", json=review, headers=UNDERWRITER).status_code == 503
-    assert client.post(f"/cases/{case}/finalize", json=review, headers=ADMIN).status_code == 503
+    review = {
+        "evaluation_id": "evaluation-1",
+        "disposition": "CONDITIONAL_APPROVAL",
+        "reviewer_notes": "Mitigants reviewed.",
+    }
+    assert client.post(
+        f"/cases/{case}/finalize", json=review,
+        headers={**UNDERWRITER, "Idempotency-Key": "finalize-before-evaluation"},
+    ).status_code == 409
+    assert client.post(
+        f"/cases/{case}/finalize", json=review,
+        headers={**ADMIN, "Idempotency-Key": "finalize-before-evaluation-admin"},
+    ).status_code == 409

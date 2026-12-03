@@ -11,7 +11,6 @@ from src.common.schemas import (
     ApplicationCase,
     ApplicationCaseState,
     ConfirmedInputSnapshot,
-    FinalizeCaseRequest,
     IncomeOverride,
     IncomePolicyResult,
     UnderwriteRequest,
@@ -25,7 +24,6 @@ from src.common.verification_schemas import (
 )
 from src.engine.decision_store import EvaluationIdempotencyConflictError
 from src.engine.orchestrator import (
-    FinalizationUnavailableError,
     PipelineOrchestrator,
     VerificationIncompleteError,
     VerificationProviderUnavailableError,
@@ -250,12 +248,6 @@ async def test_reused_idempotency_key_for_new_snapshot_conflicts_and_finalizatio
             idempotency_key="evaluate-1",
         )
 
-    with pytest.raises(FinalizationUnavailableError):
-        await orchestrator.finalize_case(
-            "case-1", FinalizeCaseRequest(), reviewed_by="reviewer-1", role="UNDERWRITER"
-        )
-
-
 @pytest.mark.asyncio
 async def test_document_integrity_callback_is_mandatory_for_linked_snapshot_documents():
     store = _EvaluationStore()
@@ -333,13 +325,6 @@ async def test_evaluate_api_requires_mfa_gates_checks_and_replays_idempotently()
             assert first.status_code == replay.status_code == 200
             assert first.json() == replay.json()
             assert len(store.audit_events) == 2
-            blocked = await client.post(
-                "/cases/case-1/finalize",
-                json={},
-                headers={"Authorization": "Bearer synthetic"},
-            )
-            assert blocked.status_code == 503
-            assert blocked.json()["detail"]["code"] == "phase_11_finalization_unavailable"
     finally:
         app.dependency_overrides.pop(get_store, None)
         app.dependency_overrides.pop(get_orchestrator, None)

@@ -81,7 +81,7 @@ def _document_storage_secrets() -> list[modal.Secret]:
     """Attach `aegis-document-storage` when it exists.
 
     Without it the gateway still serves cases and decisions; document uploads return 503 and the
-    cleanup job purges expired snapshots but fails until document storage is configured. Create it once with:
+    cleanup job removes snapshots while reporting document cleanup failures.
       modal secret create aegis-document-storage NEON_STORAGE_BUCKET=... AWS_ENDPOINT_URL_S3=... \
         AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=...
     then redeploy.
@@ -107,6 +107,23 @@ def _document_storage_secrets() -> list[modal.Secret]:
 
 
 document_storage_secrets = _document_storage_secrets()
+
+
+def _outbox_webhook_secrets() -> list[modal.Secret]:
+    secret = modal.Secret.from_name(
+        "aegis-outbox-webhook",
+        required_keys=["OUTBOX_WEBHOOK_URL"],
+    )
+    if modal.is_local():
+        try:
+            secret.hydrate()
+        except modal.exception.NotFoundError:
+            return []
+    return [secret]
+
+
+outbox_webhook_secrets = _outbox_webhook_secrets()
+
 
 @app.function(
     image=gateway_image,
@@ -146,31 +163,74 @@ def web_endpoint():
     memory=1024,
 )
 def cleanup_expired_documents():
-    """Delete expired snapshots and private source documents after their retention period."""
+    """Reconcile expired metadata and private source objects after their retention period."""
     import asyncio
     from datetime import datetime, timezone
 
     from src.engine.decision_store import create_decision_store
-    from src.vision.document_service import create_document_storage, purge_expired_documents
+    from src.vision.document_service import DocumentService, create_document_storage
 
-    async def run_cleanup() -> tuple[int, int]:
+    async def run_cleanup() -> dict:
         store = create_decision_store()
         await store.aopen()
         try:
-            deleted_snapshots = await store.delete_expired_case_snapshots(datetime.now(timezone.utc))
             storage = create_document_storage()
-            if storage is None:
-                raise RuntimeError("Neon Object Storage is not configured.")
-            return await purge_expired_documents(store, storage), deleted_snapshots
+            cutoff = datetime.now(timezone.utc)
+            retention = await DocumentService.cleanup_expired_artifacts(
+                store, storage, now=cutoff
+            )
+            orphans = await DocumentService.reconcile_orphan_objects(
+                store, storage, grace_period_minutes=60, now=cutoff
+            )
+            return {
+                "snapshots_deleted": retention.snapshots_deleted,
+                "documents_deleted": retention.documents_deleted,
+                "objects_deleted": retention.objects_deleted + orphans.objects_deleted,
+                "orphans_deleted": orphans.orphans_deleted,
+                "failed_items": retention.failed_items + orphans.failed_items,
+            }
         finally:
             await store.aclose()
 
-    deleted, deleted_snapshots = asyncio.run(run_cleanup())
+    report = asyncio.run(run_cleanup())
     print(
         {
             "event": "document_retention_cleanup_complete",
-            "deleted_documents": deleted,
-            "deleted_snapshots": deleted_snapshots,
+            **report,
             "ran_at": datetime.now(timezone.utc).isoformat(),
         }
     )
+
+
+@app.function(
+    image=gateway_image,
+    schedule=modal.Cron("*/1 * * * *"),
+    secrets=[
+        app_config_secret,
+        modal.Secret.from_name("aegis-rbac-keys"),
+        modal.Secret.from_name("aegis-database", required_keys=["DATABASE_URL"]),
+        *outbox_webhook_secrets,
+    ],
+    timeout=300,
+    memory=512,
+)
+def dispatch_outbox_events():
+    """Deliver committed outbox records; the database claim commits before sink I/O."""
+    import asyncio
+    from datetime import datetime, timezone
+
+    from src.engine.decision_store import create_decision_store
+    from src.engine.outbox import OutboxDispatcher, create_outbox_sink
+
+    async def dispatch() -> dict[str, int]:
+        store = create_decision_store()
+        await store.aopen()
+        try:
+            return await OutboxDispatcher(store, create_outbox_sink()).dispatch_due(
+                now=datetime.now(timezone.utc)
+            )
+        finally:
+            await store.aclose()
+
+    result = asyncio.run(dispatch())
+    print({"event": "outbox_dispatch_complete", **result})
