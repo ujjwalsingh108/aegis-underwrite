@@ -28,6 +28,7 @@ from src.common.identity_schemas import (
     SecurityAuditEvent,
     UserRole,
 )
+from src.common.logger import correlation_id_ctx, request_id_ctx
 from src.common.schemas import (
     CASE_RETENTION_DAYS,
     ApplicationCase,
@@ -55,6 +56,7 @@ from src.common.schemas import (
     UnderwriteRequest,
     UnderwritingDecision,
 )
+from src.common.telemetry import metrics_registry
 from src.common.verification_schemas import (
     VerificationHistoryEntry,
     VerificationRequest,
@@ -167,6 +169,7 @@ class DecisionRepository(Protocol):
         self, status: OutboxStatus | None = None, aggregate_id: str | None = None,
         limit: int = 100,
     ) -> list[OutboxEvent]: ...
+    async def outbox_backlog_counts(self) -> dict[str, int]: ...
     async def claim_due_outbox_events(
         self, now: datetime, limit: int, lease_seconds: int = 60
     ) -> list[OutboxEvent]: ...
@@ -2105,6 +2108,24 @@ class PostgresDecisionStore:
         )
         return [self._outbox_event_from_row(row) for row in rows]
 
+    async def outbox_backlog_counts(self) -> dict[str, int]:
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE status IN ('PENDING', 'PROCESSING', 'FAILED_RETRYABLE')
+                ) AS pending_count,
+                COUNT(*) FILTER (WHERE status = 'DEAD_LETTER') AS dead_letter_count
+            FROM outbox_events
+            """
+        )
+        if row is None:
+            raise RuntimeError("Outbox backlog query returned no result.")
+        return {
+            "pending_count": int(row["pending_count"]),
+            "dead_letter_count": int(row["dead_letter_count"]),
+        }
+
     async def claim_due_outbox_events(
         self, now: datetime, limit: int, lease_seconds: int = 60
     ) -> list[OutboxEvent]:
@@ -2118,7 +2139,7 @@ class PostgresDecisionStore:
                 SET status = 'DEAD_LETTER', last_error_code = COALESCE(last_error_code, 'MAX_ATTEMPTS')
                 WHERE status IN ('PENDING', 'FAILED_RETRYABLE', 'PROCESSING')
                   AND next_attempt_at <= $1 AND attempt_count >= max_attempts
-                RETURNING event_id, aggregate_id
+                RETURNING event_id, event_type
                 """,
                 now,
             )
@@ -2131,6 +2152,21 @@ class PostgresDecisionStore:
                         now,
                         {"error_code": "MAX_ATTEMPTS"},
                     ),
+                )
+                event_type = (
+                    row["event_type"]
+                    if row["event_type"] in {
+                        "CASE_EVALUATED", "CASE_FINALIZED", "FRAUD_LOCK_TRIGGERED",
+                        "SANCTIONS_LOCK_TRIGGERED",
+                    }
+                    else "other"
+                )
+                metrics_registry.inc_counter(
+                    "aegis_outbox_events_total",
+                    {"event_type": event_type, "status": OutboxStatus.DEAD_LETTER.value},
+                )
+                metrics_registry.inc_counter(
+                    "aegis_outbox_dead_letter_total", {"event_type": event_type}
                 )
             rows = await conn.fetch(
                 """
@@ -3176,20 +3212,27 @@ class PostgresDecisionStore:
         payload: dict[str, str],
         created_at: datetime,
     ) -> None:
-        if set(payload) - OUTBOX_PAYLOAD_KEYS:
+        safe_payload = dict(payload)
+        request_id = request_id_ctx.get()
+        correlation_id = correlation_id_ctx.get()
+        if request_id:
+            safe_payload.setdefault("request_id", request_id)
+        if correlation_id:
+            safe_payload.setdefault("correlation_id", correlation_id)
+        if set(safe_payload) - OUTBOX_PAYLOAD_KEYS:
             raise ValueError("Outbox payload contains a field outside the PII-safe allowlist.")
-        if not all(isinstance(value, str) for value in payload.values()):
+        if not all(isinstance(value, str) for value in safe_payload.values()):
             raise ValueError("Outbox payload values must be string correlation data.")
         event = OutboxEvent(
             aggregate_type=aggregate_type,
             aggregate_id=aggregate_id,
             event_type=event_type,
             idempotency_key=idempotency_key,
-            payload_json=payload,
+            payload_json=safe_payload,
             next_attempt_at=created_at,
             created_at=created_at,
         )
-        await conn.execute(
+        result = await conn.execute(
             """
             INSERT INTO outbox_events (
                 event_id, aggregate_type, aggregate_id, event_type, idempotency_key,
@@ -3212,6 +3255,19 @@ class PostgresDecisionStore:
             event.created_at,
             event.delivered_at,
         )
+        if isinstance(result, str) and result.endswith(" 1"):
+            metric_event_type = (
+                event_type
+                if event_type in {
+                    "CASE_EVALUATED", "CASE_FINALIZED", "FRAUD_LOCK_TRIGGERED",
+                    "SANCTIONS_LOCK_TRIGGERED",
+                }
+                else "other"
+            )
+            metrics_registry.inc_counter(
+                "aegis_outbox_events_total",
+                {"event_type": metric_event_type, "status": event.status.value},
+            )
 
     @staticmethod
     def _outbox_event_from_row(row: Any) -> OutboxEvent:

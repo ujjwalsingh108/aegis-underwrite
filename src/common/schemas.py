@@ -747,6 +747,33 @@ class DecisionPage(BaseModel):
     offset: int
 
 
+class ComponentHealth(BaseModel):
+    status: str = Field(..., min_length=1, max_length=64)
+    latency_ms: float | None = Field(default=None, ge=0)
+
+
+class OutboxReadiness(BaseModel):
+    status: str = Field(..., min_length=1, max_length=64)
+    pending_count: int | None = Field(default=None, ge=0)
+    dead_letter_count: int | None = Field(default=None, ge=0)
+
+
+class WorkflowCapabilities(BaseModel):
+    can_upload_documents: bool
+    can_evaluate_cases: bool
+    can_finalize_cases: bool
+
+
+class ReadinessReport(BaseModel):
+    status: Literal["ready", "degraded", "not_ready"]
+    database: ComponentHealth
+    object_storage: ComponentHealth
+    malware_scanner: ComponentHealth
+    verification_providers: dict[str, ComponentHealth]
+    outbox: OutboxReadiness
+    workflow_capabilities: WorkflowCapabilities
+
+
 # --------------------------------------------------------------------------------------
 # Training contracts
 # --------------------------------------------------------------------------------------

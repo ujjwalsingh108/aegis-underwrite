@@ -16,6 +16,7 @@ from typing import Any
 from src.common.config import settings
 
 request_id_ctx: ContextVar[str | None] = ContextVar("request_id", default=None)
+correlation_id_ctx: ContextVar[str | None] = ContextVar("correlation_id", default=None)
 
 _RESERVED = set(vars(logging.makeLogRecord({})).keys()) | {"message", "asctime"}
 _SENSITIVE_KEYS = {
@@ -76,6 +77,9 @@ class JsonFormatter(logging.Formatter):
         request_id = request_id_ctx.get()
         if request_id:
             payload["request_id"] = request_id
+        correlation_id = correlation_id_ctx.get()
+        if correlation_id:
+            payload["correlation_id"] = correlation_id
         for key, value in record.__dict__.items():
             if key not in _RESERVED and not key.startswith("_"):
                 payload[key] = value

@@ -8,8 +8,9 @@ current local configuration presence (values withheld), and read-only Modal app 
 > **Verdict: not production-ready and not end-to-end usable for underwriting.** Case evaluation
 > now requires fresh, trusted, cleared verification results and blocks incomplete cases with
 > HTTP 409 or unavailable providers with HTTP 503. No live independent verification providers
-> have been validated. Phase 12 outbox, replay, and retention-reconciliation code and migration
-> are implemented in source, but PostgreSQL migration/runtime validation is blocked by DNS. The
+> have been validated. Phase 12 outbox, replay, and retention-reconciliation code and migration,
+> plus Phase 13 dependency-aware readiness, PII-safe telemetry, runbooks and alerts, are
+> implemented in source; PostgreSQL migration/runtime validation is blocked by DNS. The
 > user interface includes a server-rendered reviewer console and same-origin BFF, but deployed
 > browser usability has not been validated. A deployed Modal app is listed, but that does not
 > verify its code version, required secrets, health, storage, GPU workers, retention job, or
@@ -240,6 +241,17 @@ because no disposable `TEST_DATABASE_URL` was configured. Ruff passed, mypy foun
 source files, and `python -m alembic heads` reports `0013_outbox_queue_reconciliation` as the sole
 source head. Production database migration status and row counts remain unverified.
 
+### Phase 13 implementation update
+
+Implemented dependency-aware `/ready` reporting for PostgreSQL, bounded object-storage and
+ClamAV checks, verification-provider configuration, outbox backlog, and explicit upload/evaluation/
+finalization capabilities. Public `/health` is liveness-only. ADMIN/AUDITOR-protected `/metrics`
+uses a bounded in-process Prometheus registry; `/admin/ops/summary` combines readiness and metrics.
+Metrics labels are allowlisted and bounded; request/correlation IDs are validated, logged, returned
+as headers, and attached to transactional outbox payloads. PII and token-shaped trace IDs are
+rejected. Added operational runbooks and Prometheus alert rules; no migration or schema revision
+was added.
+
 ## 1. Executive Summary
 
 ### What exists
@@ -339,6 +351,11 @@ source head. Production database migration status and row counts remain unverifi
 | Phase 12: `python -m mypy src` | **Success: no issues found in 46 source files** | Mypy notes that untyped function bodies are not checked by default. |
 | Phase 12 local Alembic graph: `python -m alembic heads` | **`0013_outbox_queue_reconciliation` is the sole head** | Source migration graph only; it does not confirm the production database is migrated. |
 | Phase 12 production Alembic upgrade and DB migration lifecycle | **Not verified** | The configured production PostgreSQL hostname failed DNS resolution before connection; no migration was applied and row counts are unknown. |
+| Phase 13 targeted: readiness, API, outbox reconciliation and review workflow | **18 passed, 61 skipped** | `python -m pytest tests/test_observability_readiness.py tests/test_api.py tests/test_outbox_reconciliation.py tests/test_review_workflow.py -q`; PostgreSQL-dependent tests were skipped. |
+| Phase 13: `python -m pytest -q` | **213 passed, 103 skipped, 2 failed** (9.90 s) | Single full-suite run. It exposed a mock `execute()` result assumption and a FastAPI `{path:path}` metric-route validation failure; both were fixed and the focused regressions pass, but the full suite was not rerun under the one-run constraint. PostgreSQL-dependent tests were skipped. |
+| Phase 13: `python -m ruff check src tests` | **All checks passed** | Final repository lint after regression fixes. |
+| Phase 13: `python -m mypy src` | **Success: no issues found in 47 source files** | Mypy notes that untyped function bodies are not checked by default. |
+| Phase 13 local Alembic graph: `python -m alembic heads` | **`0013_outbox_queue_reconciliation` is the sole head** | No Phase 13 migration was added; production DB migration state remains unverified. |
 | Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
 | Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
 | Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
@@ -511,7 +528,8 @@ flowchart TB
 | Configuration | `src/common/config.py`, `.env.example` | Pydantic settings for database, storage, model, JWT, CORS, upload, retention, policy, and optional ClamAV host/port/timeout. Production requests fail closed if ClamAV is unconfigured or unavailable. |
 | Authentication | `src/api/auth.py` | Validates required JWT signature/claims, OIDC JWKS or local/test HS256, user active status, email binding, MFA claims/freshness, and JTI revocation. External IdP/JWKS configuration is not installed here. |
 | Authorization | `src/api/main.py` | Roles come from the individual `users` record; underwriters/senior underwriters are case-owner scoped, auditors are read-only, and ADMIN access is individually attributed. |
-| Request hardening | `src/api/middleware.py` | Request IDs, token-free JSON request logs, security headers, and in-process sliding-window rate limiting keyed by individual `user_id`. The limiter is per container, not a global cap. |
+| Request hardening | `src/api/middleware.py` | Validated request/correlation IDs, route-template-only access logs, bounded HTTP counters/latency summaries, security headers, and in-process sliding-window rate limiting keyed by individual `user_id`. The limiter is per container, not a global cap. |
+| Readiness and metrics | `src/api/main.py`, `src/common/telemetry.py`, `src/common/schemas.py` | Dependency-aware readiness, explicit workflow capability booleans, authenticated Prometheus exposition and ADMIN/AUDITOR operational summary. Metrics use bounded series and strict label contracts. |
 | Case workflow | `src/api/main.py`, `src/engine/orchestrator.py` | Draft, evidence upload/link, confirmation, gated versioned evaluation, MFA/evidence/verification-gated finalization and reopen routes. Finalization writes atomically with repository rechecks and idempotency. |
 | Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; confirmation now reconciles cited table/correction values where available, while mismatches remain uncorroborated. |
 | Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py`, `src/engine/verification.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall receive confirmed snapshot values plus persisted, gate-cleared verification results; caller-provided verification flags are not consumed. |
@@ -525,7 +543,8 @@ flowchart TB
 | Malware scanning | `src/vision/scanner.py`, `src/vision/document_service.py` | Built-in heuristic scanning in development/test; ClamAV TCP INSTREAM when configured. Uploads remain quarantined and are not parsed on infected, error, or unavailable outcomes. No production ClamAV host is configured or verified. |
 | Object storage | `src/vision/document_service.py` | Private S3-compatible storage, `quarantine/` then `verified/`, AES256 SSE request, path-safe keys, checksum-gated reads, and cleanup of either prefix. No deployed connectivity or access-policy test was run. |
 | Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup expects Alembic head `0013_outbox_queue_reconciliation`; source migrations `0011`-`0013` add evaluation/finalization provenance, atomic outbox records and retry state. The configured production DB revision remains unverified because its host failed DNS resolution. |
-| Logging | `src/common/logger.py`, `src/serving/vllm_engine.py` | Structured redaction of sensitive fields, Bearer/S3 query credentials, Indian PAN/Aadhaar-like identifiers; vLLM schema failures log metadata only, not generated output. |
+| Logging and correlation | `src/common/logger.py`, `src/api/middleware.py`, `src/serving/vllm_engine.py` | Structured redaction of sensitive fields, Bearer/S3 query credentials, Indian PAN/Aadhaar-like identifiers; request/correlation IDs are validated and included in structured logs. vLLM schema failures log metadata only. |
+| Operational procedures | `docs/OPERATIONAL_RUNBOOKS.md`, `ops/alerts.yml` | Runbooks cover DB, scanner/storage, providers/locks, outbox and retention; Prometheus rules cover readiness, 5xx, dead letters, scanning and cleanup. External alert delivery is not verified. |
 | Final decision ledger and security audit | `decisions`, `security_audit_events` | Finalization records evaluation/policy/verification provenance and idempotency metadata; the transaction appends an MFA audit event and a database trigger rejects decision updates/deletes. System-generated outbox/reconciliation audit events use a null human actor and constrained `SYSTEM` role. Final records are not included in the 90-day snapshot cleanup. |
 | Transactional outbox | `src/engine/outbox.py`, `outbox_events` | PII-minimized lifecycle events are inserted atomically with evaluation/finalization/lock transitions; scheduled delivery supports idempotent HTTPS webhook, bounded retries, dead-letter audit and MFA ADMIN replay. Database application and live delivery are unverified. |
 | Frontend and BFF | `src/ui/dashboard.py`, `src/ui/bff.py` | Server-rendered authenticated reviewer console and same-origin BFF support case, evidence, correction, confirmation, verification and queue workflows. Sessions are process-local; no deployed/browser end-to-end validation has been run. |
@@ -762,8 +781,10 @@ decision.
 
 | Method and path | Purpose and current behavior |
 |---|---|
-| `GET /health` | Public liveness response; does not check dependencies. |
-| `GET /ready` | Pings PostgreSQL. On success returns HTTP 200 with `status: ready`, LLM enabled flag, and `independent_verification: unavailable`. It is database readiness, not workflow readiness. |
+| `GET /health` | Public fast liveness response `{"status":"alive"}`; does not check dependencies. |
+| `GET /ready` | Secret-free component report for PostgreSQL, object storage, malware scanner, verification providers, outbox backlog and workflow capabilities. Returns 503 for database loss or unavailable required staging/production storage/scanner dependencies; otherwise 200 with `ready` or `degraded`. |
+| `GET /metrics` | ADMIN/AUDITOR-only Prometheus exposition with bounded labels and no applicant identifiers. |
+| `GET /admin/ops/summary` | ADMIN/AUDITOR-only readiness report plus an in-process metrics snapshot. |
 | `GET /auth/me` | Returns individual identity and server-resolved role from a signed Bearer JWT. |
 | `/admin/users` | MFA-authenticated ADMIN can provision identities and update role, active, or MFA-enrollment state; actions are audited. |
 | `GET /admin/outbox` | ADMIN and read-only AUDITOR can inspect outbox events by status and aggregate ID. |
@@ -958,7 +979,7 @@ verification freshness/trust/clearance and reviewer authority before writing a f
 
 | Observation | Confirmed evidence and root cause | Impact / security implication | Remediation, dependencies, acceptance and tests |
 |---|---|---|---|
-| Ledger connectivity reported available | `GET /ready` invokes `store.aping()` and returns 200 only on successful database ping. Local `DATABASE_URL` presence was checked but no DB ping was made. | A readiness response proves only the API process can query its configured DB at that instant. | Add live monitoring and deployment check. Verify `SELECT 1`, pool recovery, and alert behavior against the intended environment; never use production for destructive tests. |
+| Readiness is dependency-aware but deployment reachability is unverified | `GET /ready` reports database latency, object storage, scanner, provider configuration, outbox backlog and workflow capabilities; required DB/storage/scanner failures return 503 in staging/production. Local implementation tests do not establish live service reachability. | A ready response is time-bound and does not prove external providers, production configuration or deployment health. | Monitor readiness and capability metrics; verify each dependency and alert behavior in staging, without exposing secrets or using production for destructive tests. |
 | KYC is deterministic, not registry-verified | Local PAN/entity and clean-document consistency adapter persists trusted normalized results, but no NSDL/CKYC or equivalent live source is configured. Caller schemas reject verification scores/flags. | Structural checks do not prove identity against an authoritative registry. | Configure and validate an approved registry adapter; the policy requires fresh trusted KYC and verified entity classification before omitting UBO. |
 | Sanctions / PEP provider unverified | OpenSanctions adapter and local synthetic-only mode persist results; live source and list freshness are not verified. | Synthetic fixtures cannot establish compliance clearance. | Configure an authoritative production provider and validate list freshness, match review, ambiguity, outage, and non-overridable sanctions locks. |
 | Fraud provider unverified | Local forensics and a REST adapter persist results; no live bureau configured. | Heuristic signals are not a calibrated fraud bureau result. | Validate provider, false-positive policy, score semantics, result freshness and protected-lock behavior before production. |
@@ -973,11 +994,11 @@ verification freshness/trust/clearance and reviewer authority before writing a f
 | Manual review is required | Candidate extraction never confirms evidence; `confirm_case()` receives human structured values. | Reviewer workload and human transcription error remain material. | Provide a real case UI, side-by-side source/document review, provenance highlighting, corrections, reviewer audit, and queue. Usability and authorization tests required. |
 | Audio transcription absent | Only an optional synthetic-voice probability schema field exists. No upload/transcription path. | Oral statements cannot be ingested or reconciled with structured claims. | Treat as a separate optional feature; create an audio consent/privacy decision, secure upload, speech-to-text adapter, confidence/provenance, reviewer confirmation and tests. |
 | PDF/OCR and table persistence | Structured page/table/cell provenance and append-only correction records are implemented in source; migration `0009` and PostgreSQL persistence remain unverified due DNS. | Extracted values remain unverified; OCR/table quality and DB state are not proven. | Validate multi-page extraction, checksum/page gates, corrections and migration lifecycle against reachable PostgreSQL. |
-| Readiness is not end-to-end | `/ready` reports database ping and `independent_verification: unavailable`; it still returns 200 when the DB is reachable. No checks for storage, vision, provider readiness or LLM. | A load balancer may route users to a system unable to complete cases. | Expose component statuses and separate liveness from workflow readiness. Define deployment policy: either fail readiness for unavailable required services or accurately advertise limited capabilities. Test status transitions. |
+| Production readiness still depends on external service state | `/ready` now checks database, bounded object-storage/ClamAV health, provider configuration, outbox backlog and explicit workflow capabilities. | A successful process or DB probe alone does not establish that production underwriting is usable; provider checks are configuration status, not live verification calls. | Deploy probes and ADMIN/AUDITOR telemetry, configure alert scraping, and validate provider/storage/scanner states in staging without exposing configuration values. |
 | Reviewer console deployment unverified | Server-rendered console and same-origin BFF are in source with process-local sessions and in-process tests; no deployed browser E2E was run. | Multi-worker session sharing and actual user experience are unverified; PostgreSQL finalization was not exercised. | Validate deployment session strategy, browser workflow and errors in isolated staging. |
 | Local `.env` and Modal deployment differ in verification evidence | Local settings indicate development mode and configured DB/storage plus enabled LLM. Modal app inventory reports a deployed app, but secret contents, app config, DB and storage connectivity and deployed code version were not checked. | Local configuration does not establish production deployment readiness or secret parity. | Reconcile environment through a redacted checklist/secret metadata, verify health/readiness and each integration in staging, record deployed commit/image and test results. Never print secret values. |
 | Phase 11-12 migrations not applied or tested against production | Source revision `0013_outbox_queue_reconciliation` chains to `0012`; startup expects `0013`. Production upgrade failed at DNS resolution. | Configured production database head and row counts remain unknown. | Apply forward `0013` after approval; test `0012` -> `0013` -> `0012` -> `0013` only in a disposable isolated DB, including append-only/audit constraints and zero-row cleanup. |
-| Operations and observability incomplete | JSON logs/request IDs exist; no metrics, distributed tracing, provider queue metrics, DLQ or alert configuration is tracked. | Failures/cold starts and cleanup backlog may go undetected; no SLO evidence. | Define service metrics/traces/alerts, avoid sensitive log fields, synthetic monitors, retention-job alerting and runbooks; test telemetry and alert thresholds. |
+| Operational telemetry implemented in source; deployment integration unverified | PII-safe in-process counters/gauges/summaries, authenticated metrics/ops routes, correlation propagation, alert rules and runbooks are tracked. | In-process metrics reset on restart and do not aggregate across Modal replicas; alerts require an external Prometheus/blackbox scrape configuration. No distributed tracing or live alert delivery is verified. | Configure scrape targets, blackbox readiness probe, alert routing, retention and on-call ownership; validate thresholds and multi-replica aggregation in staging. |
 
 ## 11. Current Production Readiness Matrix
 
@@ -986,6 +1007,8 @@ Statuses below use only the categories requested by the architecture-discovery p
 | Feature | Current status | Evidence | Business impact | Target architecture | Priority | Dependencies | Acceptance criteria |
 |---|---|---|---|---|---|---|---|
 | PostgreSQL repository/schema | Phases 1–12 migrations implemented in source; production DB status unverified | `decision_store.py`, Alembic `0001`-`0013`; local graph is at `0013`, live upgrade failed DNS | Cannot confirm production schema head, migration state, or row cleanup. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Apply forward `0013` to the approved production DB; run round-trip only in disposable isolated PostgreSQL; verify test-schema cleanup and backups. |
+| Dependency-aware readiness | Implemented in source; production integrations unverified | `/health` is liveness; `/ready` reports DB, storage, scanner, provider configuration, outbox and explicit workflow capabilities with required staging/production dependencies returning 503 | A ready process is not necessarily ready to upload, evaluate or finalize; actual external reachability and production provider readiness still need deployment validation. | Separate liveness/readiness with secret-free component health and capability flags. | P0 | Reachable production DB, private object storage, ClamAV and approved verification providers | Exercise healthy, unavailable and unconfigured component states in staging; confirm response bodies contain no secrets or PII and status codes follow policy. |
+| PII-safe telemetry and operations | Implemented in source; monitoring integration unverified | Admin/Auditor `/metrics` and `/admin/ops/summary`, bounded counters/gauges/summaries, correlation propagation, runbooks and Prometheus alerts | Per-process metrics do not aggregate across replicas or survive restarts; alert delivery is not established. | Scraped telemetry, routed alerts, operational response ownership and synthetic drills. | P1 | Prometheus/blackbox scrape targets, alert manager, on-call owner | Validate exposition/RBAC, zero PII labels, readiness/5xx/DLQ/scanner/retention alerts and runbook response in staging. |
 | Durable final decision ledger | Atomic finalization and outbox enqueue implemented; PostgreSQL validation blocked | Transactional `finalize_application_case()`, indexed decision provenance/idempotency, append-only decision trigger, audit and `CASE_FINALIZED` outbox event | Source is fail-closed, but database persistence, concurrency and migration state are unverified. | Immutable decision record and append-only audit trail with durable post-commit delivery. | P0 | Reachable PostgreSQL, identity, provider and policy validation | Prove repository rechecks, outbox commit/rollback, exact idempotency replay, disposition guardrails and no role/queue bypass. |
 | Transactional outbox and DLQ | Implemented in source; PostgreSQL and downstream delivery unverified | Migration `0013`, allowlisted payload writer, `SKIP LOCKED` dispatcher, retries, dead-letter audit, ADMIN/AUDITOR inspection and MFA ADMIN replay | Notifications are not proven delivered; current DB migration is not applied. | Idempotent event delivery, bounded retry, operator replay and monitored DLQ. | P1 | Reachable PostgreSQL, optional approved webhook, scheduled Modal job | Isolated rollback/commit, retry/backoff/DLQ audit, replay RBAC/MFA and HTTPS sink tests pass; no PII in payload. |
 | Local deterministic KYC | Implemented; external registry verification not implemented | `DeterministicIndianKYCAdapter`, owned-case API trigger, persisted `VerificationResult`, history/audit and migration `0005`; PAN structure/entity and clean-document checks | Does not establish identity against NSDL/CKYC or another authoritative registry. | Retain structural checks and add an approved independent registry provider. | P0 | Provider/legal selection, data agreements | Local checks and idempotency pass; registry match/ambiguity/outage tests remain required before enabling decisions. |
@@ -1006,7 +1029,7 @@ Statuses below use only the categories requested by the architecture-discovery p
 | Frontend case workflow | Implemented in source; deployment/E2E unverified | Same-origin BFF and server-rendered reviewer console; in-process cookie, CSRF, proxy and fail-closed tests | Multi-worker session sharing and deployed usability are not established. | Secure BFF and case-management/review console. | P0 | Deployment session strategy and browser validation | Browser E2E covers create-to-review; API keys never reach browser. |
 | Audio ingestion/transcription | Not implemented | No audio route or transcription worker | Oral application details cannot be ingested as evidence. | Optional consented async transcription and reviewer confirmation. | P2 | Product/privacy decision, provider | Explicit user consent, transcript provenance/confidence and correction tests. |
 | Text LLM advisory | Implemented but unverified | Modal worker source and historical smoke-test note; no current live check | Cold starts/model availability and INR behavior unproven for deployed code. | Versioned advisory, deterministic controls and monitored timeouts. | P1 | Modal GPU, model/version and validation corpus | Current deployed smoke and evaluation corpus pass; LLM cannot relax binding result. |
-| Readiness/observability | Partially implemented | `/health`, DB-only `/ready`, JSON logs, request IDs | Workflow capability and operational failure may be misreported. | Dependency-aware readiness, metrics/traces/alerts/SLOs. | P1 | Infra monitoring and service contracts | Component health states/alerts tested; 503/limited capability accurately surfaced. |
+| Readiness/observability | Implemented in source; deployment integration unverified | `/health`, dependency-aware `/ready`, protected Prometheus metrics/ops summary, bounded labels, request/correlation propagation and runbooks | Per-process metrics do not aggregate or persist across restarts; production scrape/alert delivery is unverified. | Dependency-aware probes, scraped metrics, routed alerts, tracing/SLOs and on-call response. | P1 | Prometheus/blackbox deployment, alert manager and service owner | Component states, RBAC, PII exclusion, correlation, alert thresholds and incident procedures validated in isolated staging. |
 | Log redaction | Implemented; deployed sinks unverified | Redaction filter and vLLM schema-failure metadata-only logging; synthetic sensitive-string tests | Deployed sink configuration/access/retention are not established. | Structured, minimized, access-controlled logs with retention and alert policy. | P1 | Modal log sink and privacy policy | Deployed synthetic-secret test shows no tokens, signed URLs, identifiers or raw generated text. |
 | Backups/disaster recovery | Not implemented | No backup/restore runbook or evidence in repository | Permanent decision ledger loss/corruption risk. | Managed backups/PITR, tested restoration and documented RPO/RTO. | P0 | Database plan and compliance | Restore exercise meets owner-approved RPO/RTO. |
 | Scheduled cleanup deployment | Implemented but unverified | Modal cron function defined in source | Expiry obligations are unmet if deployment/schedule fails. | Monitored job with retry and failure reporting. | P0 | Modal secret, DB and storage | Successful synthetic retention run in staging; alert on failure and verify object plus row deletion. |
@@ -1328,15 +1351,22 @@ host could not be resolved.
 
 ### Existing operational mechanisms
 
-- `/health` is liveness only.
-- `/ready` checks PostgreSQL only and returns `independent_verification: unavailable` while
-  otherwise reporting `status: ready`.
-- JSON logs include request IDs; request middleware logs method, path, status, and duration.
+- `/health` is a fast public liveness probe; `/ready` reports component states and workflow
+  capability booleans. Database loss and required staging/production storage/scanner failures
+  return HTTP 503; other partial capability gaps are reported as `degraded`.
+- ADMIN/AUDITOR-only `/metrics` exposes bounded Prometheus metrics; `/admin/ops/summary` combines
+  the secret-free readiness report with an in-process metrics snapshot.
+- JSON logs include validated request/correlation IDs; middleware records route-template-only
+  request counts and latency, without logging raw path identifiers.
+- Alert definitions and procedures are tracked in `ops/alerts.yml` and
+  `docs/OPERATIONAL_RUNBOOKS.md`; Prometheus scrape and alert routing remain deployment tasks.
 - Modal gateway timeout is configured above the vision/LLM call timeouts; worker timeouts and
   scheduled cleanup and outbox dispatch are declared in `modal_app.py`.
 - Retention and orphan reconciliation are scheduled daily at 02:00 UTC; outbox dispatch runs each
   minute in source. Actual scheduled execution, webhook delivery and successful deletion have not
   been verified.
+- `docs/OPERATIONAL_RUNBOOKS.md` and `ops/alerts.yml` document incident procedures and Prometheus
+  alert conditions. No production scrape target, alert routing, or on-call response has been tested.
 
 ### Deployment architecture: existing and proposed
 
@@ -1390,8 +1420,8 @@ flowchart TB
 
 | Area | Current gap | Required evidence before go-live |
 |---|---|---|
-| Monitoring | No tracked metrics, tracing, dashboard or alert definitions. | Request/error/cold-start/provider/queue/DB/storage/cleanup metrics, trace correlation and tested alerts. |
-| Readiness | DB-only check does not represent a usable underwriting workflow. | Separate liveness, API readiness, and capability statuses; report verification blocked and storage/GPU dependencies accurately. |
+| Monitoring | Bounded in-process metrics, Prometheus alert definitions and runbooks are implemented; no distributed tracing, production scrape target, dashboard, alert routing or delivery is verified. | Configure scrape/blackbox targets, multi-replica aggregation, request/error/provider/queue/DB/storage/cleanup metrics and tested alert delivery. |
+| Readiness | Dependency-aware liveness/readiness and workflow capability reporting are implemented; external reachability and deployed response behavior are unverified. | Exercise healthy, unavailable and unconfigured states in staging; confirm fail-closed status codes and accurate upload/evaluation/finalization capability flags. |
 | Retries | Transactional outbox with capped retries, idempotency, DLQ and audited replay is implemented; no deployed webhook or dispatcher evidence. | Configure an approved HTTPS consumer if needed; test sink outage, retry, DLQ, MFA replay and alerting. |
 | Database | Alembic `0001`-`0013` migrations are implemented in source; forward upgrade and managed backup/restore evidence are absent. | Apply forward migration on production only after operational approval; run migration round-trip only in an isolated disposable test database; verify empty test tables, managed backup/PITR and approved RPO/RTO. |
 | Retention | Item-isolated cleanup and orphan sweep are implemented; deployed cron and storage operations are unverified. | Staging expiry/orphan tests, cleanup success/failure alert and retry verification; align DB backup/object version expiry with policy. |
@@ -1639,15 +1669,26 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 
 ### 18.8 Observability and operations
 
-**Instrument service and background jobs**
+**PII-safe telemetry and dependency-aware readiness implemented; deployment integration remains**
 
-- Existing: `src/api/middleware.py`, `src/common/logger.py`, `src/serving/modal_app.py`.
-- New: metrics/tracing instrumentation, alert configuration, cleanup backlog visibility,
-  provider/worker queue instrumentation and runbooks.
-- Dependencies: monitoring platform, security-approved log retention and on-call owner.
-- API/database: health/status output includes individual capabilities without secrets/PII.
-- Acceptance/tests: synthetic alerts, DB/storage/provider outage drills, correlation from client
-  request ID through async job to final decision, and log-redaction tests.
+- Implemented: fast public `/health`; structured `/ready` probes DB latency, bounded object-storage
+  and ClamAV checks, configured verification providers, outbox backlog, and upload/evaluation/
+  finalization capability flags. It returns 503 for DB loss or required staging/production
+  storage/scanner failures, otherwise 200 with `ready` or `degraded`.
+- Implemented: thread-safe bounded Prometheus counters, gauges and summaries with strict metric
+  and label allowlists; ADMIN/AUDITOR-only `/metrics` and `/admin/ops/summary`.
+- Implemented: HTTP request/latency metrics, document scan, verification, evaluation, finalization,
+  outbox, and retention metrics. Validated request/correlation identifiers are propagated through
+  response headers and structured logs, and into transactional outbox payloads.
+- Implemented: `docs/OPERATIONAL_RUNBOOKS.md` and `ops/alerts.yml` for readiness, 5xx, malware,
+  dead-letter and retention alerts. No database schema change was required; Alembic head remains
+  `0013_outbox_queue_reconciliation`.
+- Still needed: external Prometheus/blackbox scrape configuration, alert routing, multi-replica
+  aggregation, distributed tracing, on-call ownership, and production outage drills.
+- Security: ops responses and metrics labels exclude credentials, connection strings, bucket names,
+  internal error details and applicant identifiers.
+- Acceptance/tests: verify readiness transitions, RBAC, exposition, label rejection, correlation
+  propagation, scrape/alert delivery and synthetic incident response in isolated staging.
 
 ### 18.9 End-to-end testing
 
@@ -1740,7 +1781,10 @@ cannot guarantee these anchors remain current after code changes.
 - Generic sanitized error boundary and middleware: `src/api/main.py:110`,
   `src/api/middleware.py:35`.
 - API role guard dependencies: `src/api/main.py:136`.
-- Liveness/readiness: `src/api/main.py:216`, `src/api/main.py:222`.
+- Liveness, dependency-aware readiness, Prometheus and operational summary:
+  `src/api/main.py:701`, `src/api/main.py:706`, `src/api/main.py:894`,
+  `src/api/main.py:907`, `src/api/main.py:915`.
+- Readiness response contracts: `src/common/schemas.py:750`, `src/common/schemas.py:767`.
 - Verification failure handler: `src/api/main.py:159`.
 - Disabled legacy routes: `src/api/main.py:245`.
 - Document extraction: `src/api/main.py:255`; document reads: `src/api/main.py:340`.
@@ -1758,8 +1802,9 @@ cannot guarantee these anchors remain current after code changes.
 - JWT identity, OIDC key resolution, MFA dependencies, and role checks: `src/api/auth.py`.
 - Identity/maker-checker contracts and persistence: `src/common/identity_schemas.py`,
   `src/engine/decision_store.py`, `alembic/versions/0003_identity_rbac_maker_checker.py`.
-- Request IDs, response headers, and local rate limiter: `src/api/middleware.py:35`,
-  `src/api/middleware.py:64`.
+- Request/correlation IDs, response headers, route-safe HTTP metrics and local rate limiter:
+  `src/api/middleware.py:35`, `src/api/middleware.py:43`, `src/common/logger.py:18`.
+- Thread-safe bounded Prometheus registry and label allowlists: `src/common/telemetry.py:104`.
 - Settings, database/security validation and storage-configured property:
   `src/common/config.py:21`, `src/common/config.py:179`, `src/common/config.py:210`,
   `src/common/config.py:244`.
@@ -1813,13 +1858,21 @@ cannot guarantee these anchors remain current after code changes.
 - Transactional outbox schema/domain/dispatcher:
   `alembic/versions/0013_outbox_queue_reconciliation.py:9`, `src/engine/outbox.py:31`,
   `src/engine/outbox.py:122`, `src/engine/decision_store.py:2077`.
+- Outbox backlog probe and correlation payload: `src/engine/decision_store.py:2111`,
+  `src/engine/decision_store.py:3200`.
 - Outbox payload, retry, retention, API and isolated migration tests:
   `tests/test_outbox_reconciliation.py`.
 - Object storage, rendering, candidate calls, expiry cleanup and orphan reconciliation:
   `src/vision/document_service.py:39`, `src/vision/document_service.py:70`,
-  `src/vision/document_service.py:103`, `src/vision/document_service.py:317`,
+  `src/vision/document_service.py:103`, `src/vision/document_service.py:122`,
+  `src/vision/document_service.py:317`,
   `src/vision/document_service.py:403`.
-- Malware scanner protocol, built-in heuristic and ClamAV adapter: `src/vision/scanner.py`.
+- Malware scanner protocol, built-in heuristic, ClamAV adapter and bounded health probe:
+  `src/vision/scanner.py:98`, `src/vision/scanner.py:107`.
+- Operational telemetry and readiness tests: `tests/test_observability_readiness.py`,
+  `tests/test_api.py`.
+- Operations runbooks and Prometheus alert rules: `docs/OPERATIONAL_RUNBOOKS.md`,
+  `ops/alerts.yml`.
 - Document scan/checksum metadata migration: `alembic/versions/0004_document_security_quarantine.py`.
 - KYC entity metadata migration and trust constraint: `alembic/versions/0005_kyc_entity_metadata.py`.
 - Sanctions/PEP adapters and triage migration: `src/engine/sanctions_pep.py`,

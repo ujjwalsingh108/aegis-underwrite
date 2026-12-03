@@ -47,6 +47,7 @@ from src.common.schemas import (
     UnderwritingMemo,
     VerificationResultProvenance,
 )
+from src.common.telemetry import metrics_registry
 from src.engine.decision_store import (
     ApplicationCaseEvidenceError,
     ApplicationCaseNotFoundError,
@@ -560,7 +561,15 @@ class PipelineOrchestrator:
             },
             created_at=now,
         )
-        return await self.store.save_case_evaluation(case_id, evaluation, event)
+        saved = await self.store.save_case_evaluation(case_id, evaluation, event)
+        metrics_registry.inc_counter(
+            "aegis_evaluations_total",
+            {
+                "policy_version": self.policy_registry.policy_version,
+                "recommendation": memo.decision.value,
+            },
+        )
+        return saved
 
     async def finalize_case(
         self,
@@ -845,6 +854,9 @@ class PipelineOrchestrator:
             record,
             expected_evaluation_id=evaluation.evaluation_id,
             event=event,
+        )
+        metrics_registry.inc_counter(
+            "aegis_finalizations_total", {"disposition": disposition.value}
         )
         audit_logger.info("case_finalized", extra={
             "case_id": case_id, "decision_id": record.decision_id,

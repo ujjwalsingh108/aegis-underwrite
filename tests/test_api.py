@@ -19,7 +19,13 @@ from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
 from src.api.auth import AuthenticatedUser, get_current_user
-from src.api.main import app, get_document_storage, get_orchestrator, get_store
+from src.api.main import (
+    app,
+    get_document_storage,
+    get_malware_scanner,
+    get_orchestrator,
+    get_store,
+)
 from src.api.middleware import underwriting_limiter
 from src.common.config import settings
 from src.common.identity_schemas import UserRole
@@ -103,6 +109,11 @@ STALE_MFA = _token_header(
 )
 
 
+class _ReadyScanner:
+    def health_check(self) -> bool:
+        return True
+
+
 @pytest.mark.asyncio
 async def test_unverified_case_cannot_be_evaluated_or_finalized():
     store = MagicMock()
@@ -117,6 +128,7 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
     app.dependency_overrides[get_store] = lambda: store
     app.dependency_overrides[get_orchestrator] = lambda: PipelineOrchestrator(store, llm_enabled=False)
     app.dependency_overrides[get_document_storage] = lambda: None
+    app.dependency_overrides[get_malware_scanner] = _ReadyScanner
     users = {
         ADMIN["Authorization"]: AuthenticatedUser(
             user_id="admin-1", role="ADMIN", email="admin@example.test",
@@ -140,7 +152,7 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             ready = await client.get("/ready")
-            assert ready.json()["independent_verification"] == "unavailable"
+            assert ready.json()["database"]["status"] == "HEALTHY"
             for role in (UNDERWRITER, ADMIN):
                 evaluated = await client.post("/cases/case-1/evaluate", headers=role)
                 finalized = await client.post(
@@ -168,6 +180,7 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
         app.dependency_overrides.pop(get_store, None)
         app.dependency_overrides.pop(get_orchestrator, None)
         app.dependency_overrides.pop(get_document_storage, None)
+        app.dependency_overrides.pop(get_malware_scanner, None)
         app.dependency_overrides.pop(get_current_user, None)
     store.save_case_evaluation.assert_not_awaited()
     store.finalize_application_case.assert_not_awaited()
@@ -215,6 +228,9 @@ def client():
 class _FakeDocumentStorage:
     def __init__(self):
         self.objects: dict[str, bytes] = {}
+
+    def head_bucket(self) -> None:
+        return None
 
     def document_object_key(self, document_id: str, filename: str) -> str:
         return f"verified/{document_id}/{filename}"
@@ -309,16 +325,40 @@ async def test_review_queue_scope_and_auditor_claim_rejection():
 
 
 def test_health_and_ready_are_public(client):
-    assert client.get("/health").json()["status"] == "ok"
-    ready = client.get("/ready")
-    assert ready.status_code == 200 and ready.json()["status"] == "ready"
-    assert "X-Request-ID" in ready.headers
-    assert ready.headers["X-Content-Type-Options"] == "nosniff"
+    previous_storage = app.dependency_overrides.get(get_document_storage)
+    previous_scanner = app.dependency_overrides.get(get_malware_scanner)
+    app.dependency_overrides[get_document_storage] = _FakeDocumentStorage
+
+    app.dependency_overrides[get_malware_scanner] = _ReadyScanner
+    try:
+        assert client.get("/health").json() == {"status": "alive"}
+        ready = client.get("/ready")
+        assert ready.status_code == 200
+        assert ready.json()["database"]["status"] == "HEALTHY"
+        assert "workflow_capabilities" in ready.json()
+        assert "X-Request-ID" in ready.headers
+        assert ready.headers["X-Content-Type-Options"] == "nosniff"
+    finally:
+        if previous_storage is None:
+            app.dependency_overrides.pop(get_document_storage, None)
+        else:
+            app.dependency_overrides[get_document_storage] = previous_storage
+        if previous_scanner is None:
+            app.dependency_overrides.pop(get_malware_scanner, None)
+        else:
+            app.dependency_overrides[get_malware_scanner] = previous_scanner
 
 
 def test_request_id_is_propagated(client):
-    response = client.get("/health", headers={"X-Request-ID": "trace-abc-123"})
+    response = client.get(
+        "/health",
+        headers={
+            "X-Request-ID": "trace-abc-123",
+            "X-Correlation-ID": "correlation-abc-123",
+        },
+    )
     assert response.headers["X-Request-ID"] == "trace-abc-123"
+    assert response.headers["X-Correlation-ID"] == "correlation-abc-123"
 
 
 def test_underwrite_requires_valid_key(client, underwrite_payload):

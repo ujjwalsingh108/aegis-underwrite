@@ -32,7 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.base import RequestResponseEndpoint
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
 from src.api.auth import AuthenticatedUser, RoleChecker, UserRole, require_mfa
 from src.api.middleware import RequestContextMiddleware, enforce_rate_limit
@@ -54,6 +54,7 @@ from src.common.schemas import (
     ApplicationCase,
     ApplicationCaseState,
     CaseEvaluation,
+    ComponentHealth,
     ConfirmCaseRequest,
     ConfirmedInputSnapshot,
     CreateCaseRequest,
@@ -66,6 +67,8 @@ from src.common.schemas import (
     EvidenceReconciliation,
     FinalizationRequest,
     IncomeOverride,
+    OutboxReadiness,
+    ReadinessReport,
     ReviewEvidenceRef,
     ReviewItemType,
     ReviewPriority,
@@ -74,7 +77,9 @@ from src.common.schemas import (
     ReviewQueueStatus,
     StoredDocumentExtraction,
     UnderwritingDecision,
+    WorkflowCapabilities,
 )
+from src.common.telemetry import metrics_registry
 from src.common.ubo_schemas import UBOVerificationTrigger
 from src.common.verification_schemas import (
     KYCVerificationTrigger,
@@ -202,7 +207,7 @@ async def sanitize_unhandled_errors(request: Request, call_next: RequestResponse
     try:
         return await call_next(request)
     except Exception:
-        logger.exception("unhandled_error", extra={"path": request.url.path})
+        logger.exception("unhandled_error")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"detail": "Internal server error", "request_id": request_id_ctx.get()},
@@ -217,9 +222,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=[
-        "Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID", "X-CSRF-Token"
+        "Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID",
+        "X-Correlation-ID", "X-CSRF-Token",
     ],
-    expose_headers=["X-Request-ID"],
+    expose_headers=["X-Request-ID", "X-Correlation-ID"],
 )
 
 
@@ -249,6 +255,32 @@ allow_review_queue_read = RoleChecker(
 allow_review_queue_resolution = RoleChecker(
     [UserRole.ADMIN, UserRole.SENIOR_UNDERWRITER, UserRole.CHECKER]
 )
+
+_SAFE_PROVIDER_METRIC_IDS = {
+    "local-indian-kyc-v1": "local_kyc",
+    "opensanctions-yente": "opensanctions",
+    "local-watchlist-screener-v1": "local_watchlist",
+    "external-fraud-rest-v1": "external_fraud",
+    "local-fraud-forensics-v1": "local_fraud",
+    "corporate-registry-ubo-rest-v1": "external_ubo",
+    "local-ubo-graph-v1": "local_ubo",
+}
+
+
+def _record_verification_metric(result: VerificationResult) -> None:
+    check_type = (
+        "sanctions_pep"
+        if result.verification_type in {VerificationType.SANCTIONS, VerificationType.PEP}
+        else result.verification_type.value.lower()
+    )
+    metrics_registry.inc_counter(
+        "aegis_verification_checks_total",
+        {
+            "check_type": check_type,
+            "provider_id": _SAFE_PROVIDER_METRIC_IDS.get(result.provider_id, "other"),
+            "status": result.status.value,
+        },
+    )
 
 
 @app.exception_handler(ApplicationCaseNotFoundError)
@@ -668,21 +700,229 @@ async def _read_clean_document(
 @app.get("/health", tags=["ops"])
 async def health_check() -> dict:
     """Public liveness probe for Modal and uptime monitors."""
-    return {"status": "ok", "environment": settings.environment}
+    return {"status": "alive"}
 
 
-@app.get("/ready", tags=["ops"])
-async def readiness_check(store: DecisionRepository = Depends(get_store)) -> JSONResponse:
-    """Readiness: the decision ledger is reachable. Does not wake the GPU worker."""
+async def _build_readiness_report(
+    store: DecisionRepository,
+    storage: DocumentObjectStorage | None,
+    scanner: MalwareScanner,
+) -> ReadinessReport:
+    is_dev = settings.environment in {"development", "test"}
+    started = asyncio.get_running_loop().time()
     try:
-        await store.aping()
-    except Exception:
-        logger.exception("readiness_failed")
-        return JSONResponse(status_code=503, content={"status": "unavailable"})
-    return JSONResponse(content={
-        "status": "ready", "llm_review": settings.llm_review_enabled,
-        "independent_verification": "unavailable",
-    })
+        database_healthy = bool(await store.aping())
+    except Exception as exc:
+        database_healthy = False
+        logger.warning(
+            "readiness_component_unavailable",
+            extra={"component": "database", "error_type": type(exc).__name__},
+        )
+    database = ComponentHealth(
+        status="HEALTHY" if database_healthy else "UNAVAILABLE",
+        latency_ms=round((asyncio.get_running_loop().time() - started) * 1000, 1),
+    )
+
+    if not settings.document_storage_configured:
+        object_storage = ComponentHealth(status="NOT_CONFIGURED")
+    elif storage is None:
+        object_storage = ComponentHealth(status="UNAVAILABLE")
+    else:
+        head_bucket = getattr(storage, "head_bucket", None)
+        if not callable(head_bucket):
+            object_storage = ComponentHealth(status="UNAVAILABLE")
+        else:
+            storage_started = asyncio.get_running_loop().time()
+            try:
+                await asyncio.wait_for(asyncio.to_thread(head_bucket), timeout=2.5)
+            except Exception as exc:
+                object_storage = ComponentHealth(
+                    status="UNAVAILABLE",
+                    latency_ms=round(
+                        (asyncio.get_running_loop().time() - storage_started) * 1000, 1
+                    ),
+                )
+                logger.warning(
+                    "readiness_component_unavailable",
+                    extra={"component": "object_storage", "error_type": type(exc).__name__},
+                )
+            else:
+                object_storage = ComponentHealth(
+                    status="HEALTHY",
+                    latency_ms=round(
+                        (asyncio.get_running_loop().time() - storage_started) * 1000, 1
+                    ),
+                )
+
+    if settings.clamav_host is None:
+        scanner_health = ComponentHealth(
+            status="LOCAL_HEURISTIC_DEV_ONLY" if is_dev else "UNAVAILABLE"
+        )
+    else:
+        health_check = getattr(scanner, "health_check", None)
+        scanner_started = asyncio.get_running_loop().time()
+        try:
+            scanner_reachable = bool(
+                callable(health_check)
+                and await asyncio.wait_for(asyncio.to_thread(health_check), timeout=2.5)
+            )
+        except Exception as exc:
+            scanner_reachable = False
+            logger.warning(
+                "readiness_component_unavailable",
+                extra={"component": "malware_scanner", "error_type": type(exc).__name__},
+            )
+        scanner_health = ComponentHealth(
+            status="CLAMAV_CONFIGURED" if scanner_reachable else "UNAVAILABLE",
+            latency_ms=round(
+                (asyncio.get_running_loop().time() - scanner_started) * 1000, 1
+            ),
+        )
+
+    if settings.sanctions_provider_mode == "opensanctions" and (
+        settings.opensanctions_base_url and settings.opensanctions_api_key
+    ):
+        sanctions_status = "LIVE_CONFIGURED"
+    elif is_dev and settings.sanctions_provider_mode == "local_watchlist":
+        sanctions_status = "LOCAL_DETERMINISTIC_DEV_ONLY"
+    else:
+        sanctions_status = "UNCONFIGURED"
+
+    if settings.fraud_provider_mode == "rest" and (
+        settings.fraud_provider_base_url and settings.fraud_provider_api_key
+    ):
+        fraud_status = "LIVE_CONFIGURED"
+    elif is_dev and settings.fraud_provider_mode == "local_forensics":
+        fraud_status = "LOCAL_DETERMINISTIC_DEV_ONLY"
+    else:
+        fraud_status = "UNCONFIGURED"
+
+    if settings.ubo_provider_mode == "rest" and (
+        settings.ubo_provider_base_url and settings.ubo_provider_api_key
+    ):
+        ubo_status = "LIVE_CONFIGURED"
+    elif is_dev and settings.ubo_provider_mode == "local_graph":
+        ubo_status = "LOCAL_DETERMINISTIC_DEV_ONLY"
+    else:
+        ubo_status = "UNCONFIGURED"
+
+    verification_providers = {
+        "kyc": ComponentHealth(
+            status="LOCAL_DETERMINISTIC_DEV_ONLY" if is_dev else "UNCONFIGURED"
+        ),
+        "sanctions_pep": ComponentHealth(status=sanctions_status),
+        "fraud": ComponentHealth(status=fraud_status),
+        "ubo": ComponentHealth(status=ubo_status),
+    }
+
+    if database_healthy:
+        try:
+            backlog = await store.outbox_backlog_counts()
+            outbox = OutboxReadiness(status="HEALTHY", **backlog)
+            metrics_registry.set_gauge(
+                "aegis_outbox_pending_events", float(backlog["pending_count"])
+            )
+            metrics_registry.set_gauge(
+                "aegis_outbox_dead_letter_backlog",
+                float(backlog["dead_letter_count"]),
+            )
+        except Exception as exc:
+            outbox = OutboxReadiness(status="UNAVAILABLE")
+            logger.warning(
+                "readiness_component_unavailable",
+                extra={"component": "outbox", "error_type": type(exc).__name__},
+            )
+    else:
+        outbox = OutboxReadiness(status="UNAVAILABLE")
+
+    storage_available = object_storage.status == "HEALTHY"
+    scanner_available = scanner_health.status in {
+        "CLAMAV_CONFIGURED", "LOCAL_HEURISTIC_DEV_ONLY"
+    }
+    providers_available = all(
+        component.status == "LIVE_CONFIGURED"
+        or (is_dev and component.status == "LOCAL_DETERMINISTIC_DEV_ONLY")
+        for component in verification_providers.values()
+    )
+    can_evaluate = (
+        database_healthy
+        and storage_available
+        and scanner_available
+        and providers_available
+        and outbox.status == "HEALTHY"
+    )
+    capabilities = WorkflowCapabilities(
+        can_upload_documents=database_healthy and storage_available and scanner_available,
+        can_evaluate_cases=can_evaluate,
+        can_finalize_cases=can_evaluate,
+    )
+    required_dependencies_unavailable = (
+        not database_healthy
+        or (
+            not is_dev
+            and (
+                object_storage.status != "HEALTHY"
+                or scanner_health.status != "CLAMAV_CONFIGURED"
+            )
+        )
+    )
+    status_value: Literal["ready", "degraded", "not_ready"] = (
+        "not_ready"
+        if required_dependencies_unavailable
+        else (
+            "ready"
+            if all((
+                capabilities.can_upload_documents,
+                capabilities.can_evaluate_cases,
+                capabilities.can_finalize_cases,
+            ))
+            else "degraded"
+        )
+    )
+    return ReadinessReport(
+        status=status_value,
+        database=database,
+        object_storage=object_storage,
+        malware_scanner=scanner_health,
+        verification_providers=verification_providers,
+        outbox=outbox,
+        workflow_capabilities=capabilities,
+    )
+
+
+@app.get("/ready", response_model=ReadinessReport, tags=["ops"])
+async def readiness_check(
+    store: DecisionRepository = Depends(get_store),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    scanner: MalwareScanner = Depends(get_malware_scanner),
+) -> JSONResponse:
+    report = await _build_readiness_report(store, storage, scanner)
+    return JSONResponse(
+        status_code=503 if report.status == "not_ready" else 200,
+        content=report.model_dump(mode="json"),
+    )
+
+
+@app.get("/metrics", tags=["ops"], dependencies=[Depends(allow_outbox_read)])
+async def metrics_endpoint() -> PlainTextResponse:
+    return PlainTextResponse(
+        metrics_registry.prometheus_text(),
+        media_type="text/plain; version=0.0.4",
+    )
+
+
+@app.get("/admin/ops/summary", tags=["ops"])
+async def operations_summary(
+    _: AuthenticatedUser = Depends(allow_outbox_read),
+    store: DecisionRepository = Depends(get_store),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    scanner: MalwareScanner = Depends(get_malware_scanner),
+) -> dict:
+    report = await _build_readiness_report(store, storage, scanner)
+    return {
+        "readiness": report.model_dump(mode="json"),
+        "metrics": metrics_registry.snapshot(),
+    }
 
 
 @app.get("/auth/me", response_model=AuthenticatedUser, tags=["auth"])
@@ -1040,6 +1280,7 @@ async def verify_case_kyc(
     execution_request = persisted_request.model_copy(update={"requested_attributes": attributes})
     result = await DeterministicIndianKYCAdapter().verify(execution_request)
     result = await store.append_verification_result(result)
+    _record_verification_metric(result)
     decoded_entity_type = result.match_details.get("decoded_entity_type")
     if not isinstance(decoded_entity_type, str):
         decoded_entity_type = None
@@ -1130,6 +1371,7 @@ async def verify_case_sanctions_pep(
                 execution_request = persisted.model_copy(update={"requested_attributes": attrs})
                 result = await screening_adapter(screening_type, settings).verify(execution_request)
                 result = await store.append_verification_result(result)
+                _record_verification_metric(result)
                 await store.append_security_audit_event(SecurityAuditEvent(
                     event_id=str(uuid.uuid4()), event_type="SCREENING_COMPLETED",
                     actor_user_id=user.user_id, actor_role=user.role, case_id=case_id,
@@ -1209,6 +1451,7 @@ async def verify_case_fraud(
             )
             result = await fraud_adapter(settings, documents, history).verify(persisted)
             result = await store.append_verification_result(result)
+            _record_verification_metric(result)
             await store.append_security_audit_event(SecurityAuditEvent(
                 event_id=str(uuid.uuid4()), event_type="FRAUD_ASSESSMENT_COMPLETED",
                 actor_user_id=user.user_id, actor_role=user.role, case_id=case_id,
@@ -1373,6 +1616,7 @@ async def verify_case_ubo(
             if evidence_ids:
                 result = result.model_copy(update={"evidence_refs": sorted(evidence_ids)})
             result = await store.append_verification_result(result)
+            _record_verification_metric(result)
             if owner_records:
                 persistent_owners = []
                 for owner in owner_records:

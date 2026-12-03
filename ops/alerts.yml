@@ -1,0 +1,57 @@
+groups:
+  - name: aegis-operational-alerts
+    rules:
+      - alert: AegisReadinessUnavailable
+        expr: probe_http_status_code{job="aegis-ready"} == 503
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Aegis readiness is not ready
+          description: The /ready probe returned HTTP 503 (status=not_ready).
+          runbook: docs/OPERATIONAL_RUNBOOKS.md#postgresql-connectivity-pool-saturation-and-migrations
+
+      - alert: AegisElevatedHttp5xx
+        expr: |
+          sum(rate(aegis_http_requests_total{status_class="5xx"}[5m]))
+          /
+          clamp_min(sum(rate(aegis_http_requests_total[5m])), 1)
+          > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aegis HTTP 5xx rate is elevated
+          description: More than 5% of observed requests returned 5xx over five minutes.
+          runbook: docs/OPERATIONAL_RUNBOOKS.md
+
+      - alert: AegisOutboxDeadLettered
+        expr: increase(aegis_outbox_dead_letter_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aegis outbox event entered dead letter
+          description: At least one outbox event was dead-lettered in the last five minutes.
+          runbook: docs/OPERATIONAL_RUNBOOKS.md#outbox-dead-letter-backlog
+
+      - alert: AegisMalwareScannerErrors
+        expr: |
+          increase(aegis_document_scans_total{outcome=~"SCAN_ERROR|UNAVAILABLE"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Aegis document malware scanning failed
+          description: Scanner errors keep document uploads fail-closed.
+          runbook: docs/OPERATIONAL_RUNBOOKS.md#clamav-outage-and-document-storage-reconciliation
+
+      - alert: AegisRetentionCleanupFailed
+        expr: increase(aegis_retention_runs_total{outcome=~"partial|failure"}[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aegis retention reconciliation reported failures
+          description: Review the cleanup job's structured failed_items and SYSTEM audit event.
+          runbook: docs/OPERATIONAL_RUNBOOKS.md#daily-retention-job-failure

@@ -23,6 +23,7 @@ from src.common.schemas import (
     ExtractionProvenance,
     StoredDocumentExtraction,
 )
+from src.common.telemetry import metrics_registry
 from src.engine.decision_store import DecisionRepository
 from src.vision.parser import (
     PARSER_VERSION,
@@ -98,12 +99,28 @@ class RetentionReconciliationReport(BaseModel):
     failed_items: list[dict[str, str]] = Field(default_factory=list)
 
 
+def _record_retention_metrics(report: RetentionReconciliationReport) -> None:
+    deleted = report.snapshots_deleted + report.documents_deleted + report.objects_deleted
+    outcome = "failure" if report.failed_items and not deleted else (
+        "partial" if report.failed_items else "success"
+    )
+    metrics_registry.inc_counter("aegis_retention_runs_total", {"outcome": outcome})
+    if report.orphans_deleted:
+        metrics_registry.inc_counter(
+            "aegis_retention_orphans_deleted_total", amount=report.orphans_deleted
+        )
+
+
 class NeonDocumentStorage:
     """S3-compatible client for a private Neon Object Storage bucket."""
 
-    def __init__(self, client: Any, bucket: str):
+    def __init__(self, client: Any, bucket: str, health_client: Any | None = None):
         self._client = client
         self._bucket = bucket
+        self._health_client = health_client or client
+
+    def head_bucket(self) -> None:
+        self._health_client.head_bucket(Bucket=self._bucket)
 
     @staticmethod
     def document_object_key(document_id: str, filename: str) -> str:
@@ -193,7 +210,20 @@ def create_document_storage(cfg: AppSettings | None = None) -> NeonDocumentStora
         aws_secret_access_key=cfg.aws_secret_access_key.get_secret_value(),
         config=Config(s3={"addressing_style": "path"}),
     )
-    return NeonDocumentStorage(client, cfg.neon_storage_bucket)
+    health_client = boto3.client(
+        "s3",
+        region_name=cfg.aws_region,
+        endpoint_url=cfg.aws_endpoint_url_s3,
+        aws_access_key_id=cfg.aws_access_key_id.get_secret_value(),
+        aws_secret_access_key=cfg.aws_secret_access_key.get_secret_value(),
+        config=Config(
+            connect_timeout=2,
+            read_timeout=2,
+            retries={"max_attempts": 1},
+            s3={"addressing_style": "path"},
+        ),
+    )
+    return NeonDocumentStorage(client, cfg.neon_storage_bucket, health_client)
 
 
 def _encode_jpeg(image: Image.Image) -> bytes:
@@ -352,6 +382,7 @@ class DocumentService:
                 "item_id": "expired_documents",
                 "error_code": type(exc).__name__,
             })
+            _record_retention_metrics(report)
             return report
 
         for record in expired:
@@ -397,6 +428,7 @@ class DocumentService:
                     "item_id": record.document_id,
                     "error_code": type(exc).__name__,
                 })
+        _record_retention_metrics(report)
         return report
 
     @staticmethod
@@ -504,6 +536,7 @@ class DocumentService:
                 "item_id": "storage_orphan_reconciliation",
                 "error_code": type(exc).__name__,
             })
+        _record_retention_metrics(report)
         return report
 
     async def process_upload(
@@ -594,6 +627,17 @@ class DocumentService:
                     "threat_name": None,
                 }
             )
+        scanner_metric_id = (
+            scan_result.scanner_id
+            if scan_result.scanner_id in {
+                "clamav", "builtin-heuristic", "unconfigured", "scanner-error"
+            }
+            else "other"
+        )
+        metrics_registry.inc_counter(
+            "aegis_document_scans_total",
+            {"scanner_id": scanner_metric_id, "outcome": scan_result.status.value},
+        )
 
         if scan_result.status == MalwareScanStatus.INFECTED:
             record = record.model_copy(update={

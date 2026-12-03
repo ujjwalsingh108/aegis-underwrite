@@ -104,6 +104,16 @@ class ClamAVScanner:
         self._port = port
         self._timeout_seconds = timeout_seconds
 
+    def health_check(self) -> bool:
+        timeout = min(self._timeout_seconds, 2.0)
+        try:
+            with socket.create_connection((self._host, self._port), timeout=timeout) as connection:
+                connection.settimeout(timeout)
+                connection.sendall(b"PING\n")
+                return connection.recv(16).strip() == b"PONG"
+        except (OSError, TimeoutError):
+            return False
+
     def scan(
         self, content: bytes, *, filename: str, content_type: str
     ) -> MalwareScanResult:

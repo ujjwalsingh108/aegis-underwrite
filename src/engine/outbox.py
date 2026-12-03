@@ -11,13 +11,22 @@ import httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from src.common.config import AppSettings, settings
+from src.common.telemetry import metrics_registry
 
 logger = logging.getLogger(__name__)
 
 OUTBOX_PAYLOAD_KEYS = frozenset({
     "case_id", "snapshot_id", "evaluation_id", "decision_id", "result_id",
     "status", "disposition", "policy_version", "verification_type", "occurred_at",
+    "request_id", "correlation_id",
 })
+_METRIC_EVENT_TYPES = {
+    "CASE_EVALUATED", "CASE_FINALIZED", "FRAUD_LOCK_TRIGGERED", "SANCTIONS_LOCK_TRIGGERED",
+}
+
+
+def _metric_event_type(event_type: str) -> str:
+    return event_type if event_type in _METRIC_EVENT_TYPES else "other"
 
 
 class OutboxStatus(str, Enum):
@@ -137,6 +146,11 @@ class OutboxDispatcher:
         )
         counts = {"claimed": len(events), "delivered": 0, "retryable": 0, "dead_lettered": 0}
         for event in events:
+            event_type = _metric_event_type(event.event_type)
+            metrics_registry.inc_counter(
+                "aegis_outbox_events_total",
+                {"event_type": event_type, "status": OutboxStatus.PROCESSING.value},
+            )
             try:
                 await self._sink.deliver(event)
             except Exception as exc:
@@ -148,15 +162,27 @@ class OutboxDispatcher:
                 updated = await self._repository.record_outbox_event_failure(
                     event.event_id, error_code, current_time
                 )
+                metrics_registry.inc_counter(
+                    "aegis_outbox_events_total",
+                    {"event_type": event_type, "status": updated.status.value},
+                )
                 key = (
                     "dead_lettered"
                     if updated.status == OutboxStatus.DEAD_LETTER
                     else "retryable"
                 )
                 counts[key] += 1
+                if updated.status == OutboxStatus.DEAD_LETTER:
+                    metrics_registry.inc_counter(
+                        "aegis_outbox_dead_letter_total", {"event_type": event_type}
+                    )
             else:
                 await self._repository.mark_outbox_event_delivered(
                     event.event_id, current_time
+                )
+                metrics_registry.inc_counter(
+                    "aegis_outbox_events_total",
+                    {"event_type": event_type, "status": OutboxStatus.DELIVERED.value},
                 )
                 counts["delivered"] += 1
         return counts
