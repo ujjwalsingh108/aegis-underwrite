@@ -14,6 +14,8 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Literal
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -48,7 +50,10 @@ from src.common.schemas import (
     DecisionPage,
     DecisionRecord,
     DocumentExtractionResponse,
+    DocumentFieldCorrection,
+    DocumentFieldCorrectionRequest,
     DocumentScanStatus,
+    EvidenceReconciliation,
     FinalizeCaseRequest,
     IncomeOverride,
     StoredDocumentExtraction,
@@ -95,6 +100,7 @@ from src.engine.orchestrator import (
     CaseAuthorizationError,
     IndependentVerificationUnavailableError,
     PipelineOrchestrator,
+    income_evidence_claim_values,
     income_evidence_references,
 )
 from src.engine.sanctions_pep import screening_adapter
@@ -1165,6 +1171,118 @@ async def get_case_document_content(
     raise DocumentExtractionNotFoundError(document_id)
 
 
+@app.get(
+    "/cases/{case_id}/documents/{document_id}/evidence",
+    tags=["cases"],
+)
+async def get_case_document_evidence(
+    case_id: str,
+    document_id: str,
+    user: AuthenticatedUser = Depends(allow_audit_read),
+    store: DecisionRepository = Depends(get_store),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+) -> dict:
+    await _authorized_case(case_id, user, store, write=False)
+    linked = next(
+        (
+            item.document for item in await store.list_case_documents(case_id)
+            if item.document.document_id == document_id
+        ),
+        None,
+    )
+    if linked is None:
+        raise DocumentExtractionNotFoundError(document_id)
+    await _read_clean_document(linked, storage, store, user, case_id=case_id)
+    tables = await store.list_document_extracted_tables(document_id)
+    corrections = await store.list_document_field_corrections(case_id, document_id)
+    return {
+        "document_id": document_id,
+        "document_sha256": linked.sha256_checksum,
+        "extracted_text_pages": linked.extracted_text_pages,
+        "extraction_version": linked.extraction_version,
+        "tables": tables,
+        "candidates": linked.candidates,
+        "corrections": corrections,
+    }
+
+
+@app.post(
+    "/cases/{case_id}/documents/{document_id}/corrections",
+    response_model=DocumentFieldCorrection,
+    tags=["cases"],
+    dependencies=[Depends(enforce_rate_limit)],
+)
+async def create_case_document_correction(
+    case_id: str,
+    document_id: str,
+    request: DocumentFieldCorrectionRequest,
+    user: AuthenticatedUser = Depends(allow_underwriting),
+    store: DecisionRepository = Depends(get_store),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
+) -> DocumentFieldCorrection:
+    await _authorized_case(case_id, user, store)
+    linked = next(
+        (
+            item.document for item in await store.list_case_documents(case_id)
+            if item.document.document_id == document_id
+        ),
+        None,
+    )
+    if linked is None:
+        raise DocumentExtractionNotFoundError(document_id)
+    content = await _read_clean_document(linked, storage, store, user, case_id=case_id)
+    try:
+        _, pages = await asyncio.to_thread(
+            render_document_pages, content, max_pages=settings.max_document_pages
+        )
+    except InvalidDocumentError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "document_page_count_unavailable", "message": str(exc)},
+        ) from exc
+    if request.target_page_number > len(pages):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "correction_page_out_of_range", "message": "Correction page does not exist."},
+        )
+    now = datetime.now(timezone.utc)
+    correction = DocumentFieldCorrection(
+        correction_id=str(uuid.uuid4()),
+        case_id=case_id,
+        document_id=document_id,
+        field_path=request.field_path,
+        target_page_number=request.target_page_number,
+        target_cell_ref=request.target_cell_ref,
+        bbox=request.bbox,
+        original_value=request.original_value,
+        corrected_value=request.corrected_value,
+        correction_reason=request.correction_reason,
+        reviewer_user_id=user.user_id,
+        created_at=now,
+    )
+    event = SecurityAuditEvent(
+        event_id=str(uuid.uuid4()),
+        event_type="DOCUMENT_EVIDENCE_CORRECTED",
+        actor_user_id=user.user_id,
+        actor_role=user.role,
+        case_id=case_id,
+        target_id=correction.correction_id,
+        outcome="APPENDED",
+        mfa_verified=user.mfa_verified,
+        request_id=request_id_ctx.get(),
+        metadata={
+            "document_id": document_id,
+            "field_path": request.field_path,
+            "target_page_number": request.target_page_number,
+            "target_cell_ref": request.target_cell_ref,
+        },
+        created_at=now,
+    )
+    await store.create_document_field_correction(correction, event)
+    return correction
+
+
 @app.post("/cases/{case_id}/documents/link", response_model=ApplicationCase, tags=["cases"])
 async def link_case_document(
     case_id: str, request: LinkCaseDocumentRequest,
@@ -1209,14 +1327,27 @@ async def upload_case_document(
     return extraction
 
 
+def _value_matches_claim(value: object, claim: Decimal) -> bool:
+    if isinstance(value, bool):
+        return False
+    raw = re.sub(r"(?i)\bINR\b|Rs\.?|[₹,\s]", "", str(value))
+    try:
+        return Decimal(raw) == claim
+    except InvalidOperation:
+        return False
+
+
 async def _reference_errors(
     request: ConfirmCaseRequest, documents: list[StoredDocumentExtraction],
     storage: DocumentObjectStorage | None,
     store: DecisionRepository,
     actor: AuthenticatedUser,
     case_id: str,
-) -> list[str]:
+) -> tuple[list[str], list[EvidenceReconciliation]]:
     references = income_evidence_references(request.income_evidence)
+    claim_values = income_evidence_claim_values(request.income_evidence)
+    if len(claim_values) != len(references):
+        claim_values = [None] * len(references)
     by_id = {document.document_id: document for document in documents}
     contents: dict[str, bytes] = {}
     for document in documents:
@@ -1225,7 +1356,9 @@ async def _reference_errors(
         )
     errors = []
     counts: dict[str, int] = {}
-    for reference in references:
+    reconciliations: list[EvidenceReconciliation] = []
+    for reference_index, reference in enumerate(references):
+        claim_value = claim_values[reference_index]
         referenced_document = by_id.get(reference.document_id)
         if referenced_document is None:
             errors.append(f"Income source {reference.document_id} is not linked to this case.")
@@ -1246,7 +1379,91 @@ async def _reference_errors(
             counts[reference.document_id] = len(pages)
         if reference.page_number > counts[reference.document_id]:
             errors.append(f"Income source {reference.document_id} page {reference.page_number} does not exist.")
-    return list(dict.fromkeys(errors))
+            continue
+
+        table_record = None
+        table_cell = None
+        normalized_cell_ref = reference.cell_ref
+        if reference.table_index is not None or reference.cell_ref is not None:
+            tables = await store.list_document_extracted_tables(reference.document_id)
+            table_record = next(
+                (
+                    table for table in tables
+                    if table.table_index == reference.table_index
+                    and table.page_number == reference.page_number
+                ),
+                None,
+            )
+            if table_record is None:
+                errors.append(
+                    f"Income source {reference.document_id} table {reference.table_index} "
+                    f"does not exist on page {reference.page_number}."
+                )
+                continue
+        if reference.cell_ref is not None:
+            if table_record is None:
+                errors.append("A cell reference requires a table reference.")
+                continue
+            match = re.fullmatch(
+                r"(?:row\[(\d+)\]\.col\[(\d+)\]|r(\d+)c(\d+)|(\d+)\s*[,;:]\s*(\d+))",
+                reference.cell_ref.strip(),
+            )
+            if match is None:
+                errors.append(f"Income source cell reference {reference.cell_ref} is invalid.")
+                continue
+            row_index, column_index = next(
+                (int(match.group(index)), int(match.group(index + 1)))
+                for index in (1, 3, 5)
+                if match.group(index) is not None
+            )
+            if f"{row_index},{column_index}" not in table_record.cell_provenance:
+                errors.append(f"Income source cell {reference.cell_ref} does not exist.")
+                continue
+            normalized_cell_ref = f"{row_index},{column_index}"
+            table_cell = table_record.cell_provenance[normalized_cell_ref]
+
+        reconciliation_status: Literal[
+            "MATCHED_EXTRACTION", "MATCHED_CORRECTION", "UNCORROBORATED_MANUAL_ENTRY"
+        ] = "UNCORROBORATED_MANUAL_ENTRY"
+        if reference.correction_id is not None:
+            corrections = await store.list_document_field_corrections(
+                case_id, reference.document_id
+            )
+            matching_correction = next(
+                (
+                    correction for correction in corrections
+                    if correction.correction_id == reference.correction_id
+                    and correction.target_page_number == reference.page_number
+                ),
+                None,
+            )
+            if matching_correction is None:
+                errors.append(
+                    f"Income correction {reference.correction_id} does not exist on this document page."
+                )
+                continue
+            if claim_value is None or _value_matches_claim(
+                matching_correction.corrected_value, claim_value
+            ):
+                reconciliation_status = "MATCHED_CORRECTION"
+        elif table_record is not None and (
+            table_cell is None
+            or claim_value is None
+            or (
+                table_cell.parsed_amount is not None
+                and _value_matches_claim(table_cell.parsed_amount, claim_value)
+            )
+        ):
+            reconciliation_status = "MATCHED_EXTRACTION"
+        reconciliations.append(EvidenceReconciliation(
+            document_id=reference.document_id,
+            page_number=reference.page_number,
+            table_index=reference.table_index,
+            cell_ref=normalized_cell_ref,
+            correction_id=reference.correction_id,
+            reconciliation_status=reconciliation_status,
+        ))
+    return list(dict.fromkeys(errors)), reconciliations
 
 
 @app.post("/cases/{case_id}/confirm", response_model=ConfirmedInputSnapshot, tags=["cases"],
@@ -1280,10 +1497,18 @@ async def confirm_case(
             reason=approved.maker_reason,
         )
     documents = [item.document for item in await store.list_case_documents(case_id)]
-    errors = await _reference_errors(request, documents, storage, store, user, case_id)
+    errors, reconciliations = await _reference_errors(
+        request, documents, storage, store, user, case_id
+    )
+    if errors:
+        raise HTTPException(
+            status_code=409,
+            detail="; ".join(errors),
+        )
     return await orchestrator.confirm_case(
         case_id, request, confirmed_by=user.user_id, role=user.role.value,
         document_ids=[document.document_id for document in documents], reference_errors=errors,
+        evidence_reconciliation=reconciliations,
         income_override=income_override,
         approved_override_request_id=request.approved_override_request_id,
     )

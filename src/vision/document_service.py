@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from PIL import Image, ImageOps
 
@@ -17,9 +17,17 @@ from src.common.logger import get_logger
 from src.common.schemas import (
     DocumentFinancialCandidates,
     DocumentScanStatus,
+    ExtractedTextPage,
+    ExtractionProvenance,
     StoredDocumentExtraction,
 )
 from src.engine.decision_store import DecisionRepository
+from src.vision.parser import (
+    PARSER_VERSION,
+    FinancialDocumentParser,
+    OCRAdapter,
+    create_ocr_adapter,
+)
 from src.vision.scanner import (
     MalwareScanner,
     MalwareScanResult,
@@ -33,6 +41,8 @@ MAX_IMAGE_DIMENSION = 2000
 PDF_CONTENT_TYPE = "application/pdf"
 PNG_CONTENT_TYPE = "image/png"
 JPEG_CONTENT_TYPE = "image/jpeg"
+VISION_EXTRACTOR_VERSION = "qwen2-vl-candidate-schema-v1"
+PDF_TEXT_MINIMUM_CHARS = 40
 
 
 class InvalidDocumentError(ValueError):
@@ -261,6 +271,8 @@ class DocumentService:
         max_pages: int,
         retention_days: int,
         vision_extractor: Callable[[list[bytes]], Awaitable[DocumentFinancialCandidates]] | None = None,
+        ocr_adapter: OCRAdapter | None = None,
+        parser: FinancialDocumentParser | None = None,
     ):
         self.storage = storage
         self.scanner = scanner
@@ -268,6 +280,8 @@ class DocumentService:
         self.max_pages = max_pages
         self.retention_days = retention_days
         self.vision_extractor = vision_extractor or extract_document_candidates
+        self.ocr_adapter = ocr_adapter or create_ocr_adapter()
+        self.parser = parser or FinancialDocumentParser()
 
     async def process_upload(
         self,
@@ -435,17 +449,85 @@ class DocumentService:
         await store.update_document_extraction(record)
 
         try:
-            _, page_images = await asyncio.to_thread(
+            rendered_content_type, page_images = await asyncio.to_thread(
                 render_document_pages, content, max_pages=self.max_pages
             )
+            if rendered_content_type == PDF_CONTENT_TYPE:
+                page_text = await asyncio.to_thread(self.parser.extract_page_text, content)
+                tables = await asyncio.to_thread(
+                    self.parser.extract_structured_tables,
+                    content,
+                    document_id=document_id,
+                    document_sha256=record.sha256_checksum or "",
+                )
+            else:
+                page_text = [(1, "")]
+                tables = []
+            text_pages: list[ExtractedTextPage] = []
+            for index, (page_number, embedded_text) in enumerate(page_text):
+                method: Literal["PDF_TEXT", "OCR"]
+                if (
+                    rendered_content_type == PDF_CONTENT_TYPE
+                    and len(embedded_text.strip()) >= PDF_TEXT_MINIMUM_CHARS
+                ):
+                    text, method, version = embedded_text, "PDF_TEXT", PARSER_VERSION
+                else:
+                    text = await asyncio.to_thread(
+                        self.ocr_adapter.extract_text, page_images[index]
+                    )
+                    method, version = "OCR", self.ocr_adapter.extractor_version
+                text_pages.append(ExtractedTextPage(
+                    document_id=document_id,
+                    document_sha256=record.sha256_checksum or "",
+                    page_number=page_number,
+                    text=text,
+                    char_count=len(text),
+                    extraction_method=method,
+                    extractor_type=method,
+                    extractor_version=version,
+                ))
             try:
                 candidates = await self.vision_extractor(page_images)
             except asyncio.TimeoutError:
                 raise
             except Exception:
                 raise DocumentVisionError from None
-            record = record.model_copy(update={"candidates": candidates})
+            candidate_provenance = ExtractionProvenance(
+                document_id=document_id,
+                document_sha256=record.sha256_checksum or "",
+                page_number=None,
+                extractor_type="VISION",
+                extractor_version=VISION_EXTRACTOR_VERSION,
+            )
+            identity = candidates.identity.model_copy(update={
+                "provenance": candidate_provenance,
+            })
+            candidate_updates: dict[str, Any] = {
+                "identity": identity,
+                "provenance": candidate_provenance,
+            }
+            for field_name in (
+                "monthly_income", "monthly_liabilities", "liquid_reserves",
+                "collateral_value", "annual_operating_income", "annual_debt_service",
+            ):
+                figure = getattr(candidates, field_name)
+                page_number = figure.page_number
+                figure_provenance = candidate_provenance.model_copy(update={
+                    "page_number": page_number,
+                })
+                candidate_updates[field_name] = figure.model_copy(update={
+                    "provenance": figure_provenance,
+                })
+            record = record.model_copy(update={
+                "candidates": candidates.model_copy(update=candidate_updates),
+                "extracted_text_pages": text_pages,
+                "extraction_version": PARSER_VERSION,
+            })
             await store.update_document_extraction(record)
+            if tables:
+                await store.save_document_extracted_tables(
+                    document_id, tables
+                )
         except Exception:
             await self._remove_failed_extraction(record, store)
             raise

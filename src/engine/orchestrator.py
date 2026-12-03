@@ -29,6 +29,7 @@ from src.common.schemas import (
     ConfirmCaseRequest,
     ConfirmedInputSnapshot,
     DecisionRecord,
+    EvidenceReconciliation,
     ExtractedFinancialMetrics,
     FinalizeCaseRequest,
     IncomeOverride,
@@ -88,6 +89,25 @@ def income_evidence_references(
         for year in evidence.years:
             references.extend([year.itr_source, year.computation_source])
     return references
+
+
+def income_evidence_claim_values(
+    evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None,
+) -> list[Decimal | None]:
+    """Return submitted figure values aligned with the income evidence source references."""
+    if evidence is None:
+        return []
+    claims: list[Decimal | None] = [None for _ in evidence.bank_statement_months]
+    if isinstance(evidence, SalaryIncomeEvidence):
+        for month in evidence.months:
+            claims.append(month.bank_salary_credit)
+            if month.payslip_source is not None:
+                claims.append(month.payslip_net)
+        claims.extend(item.net_amount for item in evidence.variable_incentives_monthly)
+    else:
+        for year in evidence.years:
+            claims.extend((year.profit_after_tax, year.depreciation))
+    return claims
 
 
 def _default_llm() -> Any:
@@ -205,6 +225,7 @@ class PipelineOrchestrator:
     async def confirm_case(
         self, case_id: str, request: ConfirmCaseRequest, *, confirmed_by: str, role: str,
         document_ids: list[str], reference_errors: list[str],
+        evidence_reconciliation: list[EvidenceReconciliation] | None = None,
         income_override: IncomeOverride | None = None,
         approved_override_request_id: str | None = None,
     ) -> ConfirmedInputSnapshot:
@@ -277,6 +298,7 @@ class PipelineOrchestrator:
             expected_document_ids=document_ids,
             confirmed_by_role=confirmed_role,
             approved_override_request_id=approved_override_request_id,
+            evidence_reconciliation=evidence_reconciliation or [],
         )
 
     async def decide_maker_checker_request(

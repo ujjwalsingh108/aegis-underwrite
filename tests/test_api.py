@@ -28,6 +28,8 @@ from src.common.schemas import (
     DocumentIdentityEvidence,
     DocumentScanStatus,
     EntityType,
+    ExtractedTableArtifact,
+    ExtractedTableCellProvenance,
     FinancialFigureCandidate,
     StoredDocumentExtraction,
     UnderwriteRequest,
@@ -1085,6 +1087,19 @@ def test_clean_upload_is_promoted_and_checksum_is_enforced(client, monkeypatch):
     )
     assert tampered.status_code == 409
     assert tampered.json()["detail"]["code"] == "document_integrity_mismatch"
+    assert client.get(
+        f"/cases/{case['case_id']}/documents/{doc_id}/evidence", headers=UNDERWRITER
+    ).status_code == 409
+    assert client.post(
+        f"/cases/{case['case_id']}/documents/{doc_id}/corrections",
+        json={
+            "field_path": "monthly_income",
+            "target_page_number": 1,
+            "corrected_value": 9500,
+            "correction_reason": "Checksum tamper must block corrections.",
+        },
+        headers=UNDERWRITER,
+    ).status_code == 409
     assert client.portal.call(
         app.state.store.pool.fetchval,
         "SELECT scan_status FROM document_extractions WHERE document_id = $1",
@@ -1320,11 +1335,117 @@ def test_case_confirmation_uses_reviewed_income_and_evaluation_remains_blocked(
     assert original.status_code == 200 and original.content == _png_bytes()
     assert original.headers["cache-control"] == "no-store"
     assert "object_key" not in client.get(f"/cases/{case_id}/documents", headers=AUDITOR).text
+    before_evidence = client.get(
+        f"/cases/{case_id}/documents/{documents[0]}/evidence", headers=UNDERWRITER
+    )
+    assert before_evidence.status_code == 200
+    before_payload = before_evidence.json()
+    assert before_payload["extracted_text_pages"][0]["extraction_method"] == "OCR"
+    assert before_payload["extracted_text_pages"][0]["is_verified"] is False
+    assert before_payload["candidates"]["monthly_income"]["provenance"]["extractor_type"] == "VISION"
+    correction = client.post(
+        f"/cases/{case_id}/documents/{documents[0]}/corrections",
+        json={
+            "field_path": "monthly_net_salary",
+            "target_page_number": 1,
+            "original_value": 999999,
+            "corrected_value": 9500,
+            "correction_reason": "Checked against the source payslip.",
+        },
+        headers=UNDERWRITER,
+    )
+    assert correction.status_code == 200, correction.text
+    correction_id = correction.json()["correction_id"]
+    assert client.post(
+        f"/cases/{case_id}/documents/{documents[0]}/corrections",
+        json={
+            "field_path": "monthly_net_salary",
+            "target_page_number": 1,
+            "corrected_value": 9500,
+            "correction_reason": "MFA is required.",
+        },
+        headers=NO_MFA,
+    ).status_code == 403
+    assert client.post(
+        f"/cases/{case_id}/documents/{documents[0]}/corrections",
+        json={
+            "field_path": "monthly_net_salary",
+            "target_page_number": 2,
+            "corrected_value": 9500,
+            "correction_reason": "Page must exist.",
+        },
+        headers=UNDERWRITER,
+    ).status_code == 422
+    bank_document = client.portal.call(
+        app.state.store.get_document_extraction, documents[1]
+    )
+    table = ExtractedTableArtifact(
+        table_index=0,
+        page_number=1,
+        headers=["Description", "Amount"],
+        rows=[["Net salary", "INR 9,500"]],
+        cell_provenance={
+            "1,1": ExtractedTableCellProvenance(
+                raw_value="INR 9,500",
+                parsed_amount=9500,
+                currency="INR",
+                document_id=documents[1],
+                document_sha256=bank_document.sha256_checksum,
+                page_number=1,
+                extractor_type="PDF_TABLE",
+                extractor_version="test-table-parser-v1",
+            )
+        },
+        document_id=documents[1],
+        document_sha256=bank_document.sha256_checksum,
+        extractor_type="PDF_TABLE",
+        extractor_version="test-table-parser-v1",
+    )
+    client.portal.call(
+        app.state.store.save_document_extracted_tables, documents[1], [table]
+    )
+    bank_evidence_before = client.get(
+        f"/cases/{case_id}/documents/{documents[1]}/evidence", headers=UNDERWRITER
+    ).json()
+    table_correction = client.post(
+        f"/cases/{case_id}/documents/{documents[1]}/corrections",
+        json={
+            "field_path": "table[0].row[1].col[1]",
+            "target_page_number": 1,
+            "target_cell_ref": "1,1",
+            "original_value": "INR 9,500",
+            "corrected_value": "INR 9,500",
+            "correction_reason": "Confirmed the source cell.",
+        },
+        headers=UNDERWRITER,
+    )
+    assert table_correction.status_code == 200, table_correction.text
+    bank_evidence_after = client.get(
+        f"/cases/{case_id}/documents/{documents[1]}/evidence", headers=UNDERWRITER
+    ).json()
+    assert bank_evidence_after["tables"] == bank_evidence_before["tables"]
+    assert len(bank_evidence_after["corrections"]) == 1
+    after_payload = client.get(
+        f"/cases/{case_id}/documents/{documents[0]}/evidence", headers=UNDERWRITER
+    ).json()
+    assert after_payload["candidates"] == before_payload["candidates"]
+    assert after_payload["tables"] == before_payload["tables"]
+    assert [item["correction_id"] for item in after_payload["corrections"]] == [correction_id]
+
     evidence = _salary_evidence(*documents)
+    evidence["months"][0]["payslip_source"]["correction_id"] = correction_id
+    evidence["months"][0]["bank_source"].update({"table_index": 0, "cell_ref": "1,1"})
     confirmed = _confirm(client, case_id, {**underwrite_payload, "verified_monthly_income": 1}, evidence)
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["application"]["verified_monthly_income"] == 9500
     assert set(confirmed.json()["document_ids"]) == set(documents)
+    reconciliations = confirmed.json()["evidence_reconciliation"]
+    assert any(item["reconciliation_status"] == "MATCHED_CORRECTION" for item in reconciliations)
+    assert any(item["reconciliation_status"] == "MATCHED_EXTRACTION" for item in reconciliations)
+    assert any(
+        item["reconciliation_status"] == "UNCORROBORATED_MANUAL_ENTRY"
+        for item in reconciliations
+    )
     assert client.get(f"/cases/{case_id}/snapshot", headers=AUDITOR).status_code == 200
     assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
 

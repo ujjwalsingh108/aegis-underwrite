@@ -37,9 +37,13 @@ from src.common.schemas import (
     DecisionPage,
     DecisionRecord,
     DocumentExtractionStatus,
+    DocumentFieldCorrection,
     DocumentScanStatus,
+    EvidenceReconciliation,
+    ExtractedTableArtifact,
     IncomeOverride,
     StoredDocumentExtraction,
+    StoredExtractedTable,
     UnderwriteRequest,
     UnderwritingDecision,
 )
@@ -75,6 +79,18 @@ class DecisionRepository(Protocol):
     async def update_document_extraction(self, record: StoredDocumentExtraction) -> None: ...
     async def delete_document_extraction(self, document_id: str) -> bool: ...
     async def get_document_extraction(self, document_id: str) -> StoredDocumentExtraction | None: ...
+    async def save_document_extracted_tables(
+        self, document_id: str, tables: list[ExtractedTableArtifact]
+    ) -> None: ...
+    async def list_document_extracted_tables(
+        self, document_id: str
+    ) -> list[StoredExtractedTable]: ...
+    async def create_document_field_correction(
+        self, correction: DocumentFieldCorrection, event: SecurityAuditEvent
+    ) -> None: ...
+    async def list_document_field_corrections(
+        self, case_id: str, document_id: str
+    ) -> list[DocumentFieldCorrection]: ...
     async def save_confirmed_document_decision(
         self,
         record: DecisionRecord,
@@ -104,6 +120,7 @@ class DecisionRepository(Protocol):
         expected_document_ids: list[str] | None = None,
         confirmed_by_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"] | None = None,
         approved_override_request_id: str | None = None,
+        evidence_reconciliation: list[EvidenceReconciliation] | None = None,
     ) -> ConfirmedInputSnapshot: ...
     async def get_case_snapshot(self, case_id: str) -> ConfirmedInputSnapshot | None: ...
     async def list_case_snapshots(self, case_id: str) -> list[ConfirmedInputSnapshot]: ...
@@ -474,7 +491,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0008_ubo_verification":
+        if version != "0009_document_evidence_persistence":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -519,6 +536,9 @@ class PostgresDecisionStore:
             scan_threat_name=row["scan_threat_name"],
             scanned_at=row["scanned_at"],
             quarantine_object_key=row["quarantine_object_key"],
+            extracted_text_pages=json.loads(row["extracted_text_pages_json"])
+            if row["extracted_text_pages_json"] is not None else [],
+            extraction_version=row["extraction_version"],
         )
 
     async def save_document_extraction(self, record: StoredDocumentExtraction) -> None:
@@ -527,8 +547,9 @@ class PostgresDecisionStore:
             "INSERT INTO document_extractions "
             "(document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
             "expires_at, candidates, status, decision_id, sha256_checksum, byte_size, scan_status, "
-            "scanner_version, scan_threat_name, scanned_at, quarantine_object_key) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+            "scanner_version, scan_threat_name, scanned_at, quarantine_object_key, "
+            "extracted_text_pages_json, extraction_version) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19)",
             record.document_id,
             record.uploaded_by,
             record.filename,
@@ -546,16 +567,23 @@ class PostgresDecisionStore:
             record.scan_threat_name,
             record.scanned_at,
             record.quarantine_object_key,
+            json.dumps([page.model_dump(mode="json") for page in record.extracted_text_pages])
+            if record.extracted_text_pages else None,
+            record.extraction_version,
         )
 
     async def update_document_extraction(self, record: StoredDocumentExtraction) -> None:
         executor = self._screening_connection.get() or self.pool
         result = await executor.execute(
             "UPDATE document_extractions SET filename = $2, content_type = $3, object_key = $4, "
-            "extracted_at = $5, expires_at = $6, candidates = $7::jsonb, status = $8, "
+            "extracted_at = $5, expires_at = $6, status = $8, "
             "decision_id = $9, sha256_checksum = $10, byte_size = $11, scan_status = $12, "
             "scanner_version = $13, scan_threat_name = $14, scanned_at = $15, "
-            "quarantine_object_key = $16 WHERE document_id = $1",
+            "quarantine_object_key = $16, "
+            "candidates = CASE WHEN extraction_version IS NULL THEN $7::jsonb ELSE candidates END, "
+            "extracted_text_pages_json = CASE WHEN extraction_version IS NULL "
+            "THEN $17::jsonb ELSE extracted_text_pages_json END, "
+            "extraction_version = COALESCE(extraction_version, $18) WHERE document_id = $1",
             record.document_id,
             record.filename,
             record.content_type,
@@ -572,6 +600,9 @@ class PostgresDecisionStore:
             record.scan_threat_name,
             record.scanned_at,
             record.quarantine_object_key,
+            json.dumps([page.model_dump(mode="json") for page in record.extracted_text_pages])
+            if record.extracted_text_pages else None,
+            record.extraction_version,
         )
         if not result.endswith(" 1"):
             raise DocumentExtractionNotFoundError(record.document_id)
@@ -586,11 +617,156 @@ class PostgresDecisionStore:
         row = await self.pool.fetchrow(
             "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
             "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
-            "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
+            "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key, "
+            "extracted_text_pages_json::text AS extracted_text_pages_json, extraction_version "
             "FROM document_extractions WHERE document_id = $1",
             document_id,
         )
         return self._extraction_from_row(row) if row is not None else None
+
+    async def save_document_extracted_tables(
+        self, document_id: str, tables: list[ExtractedTableArtifact]
+    ) -> None:
+        if not tables:
+            return
+        async with self.pool.acquire() as conn, conn.transaction():
+            document = await conn.fetchrow(
+                "SELECT scan_status, sha256_checksum FROM document_extractions "
+                "WHERE document_id = $1 FOR UPDATE",
+                document_id,
+            )
+            if (
+                document is None
+                or document["scan_status"] != DocumentScanStatus.CLEAN.value
+                or any(
+                    table.document_id != document_id
+                    or table.document_sha256 != document["sha256_checksum"]
+                    for table in tables
+                )
+            ):
+                raise ApplicationCaseEvidenceError(
+                    "Extracted tables must match a clean document checksum."
+                )
+            for table in tables:
+                await conn.execute(
+                    """
+                    INSERT INTO document_extracted_tables (
+                        table_id, document_id, document_sha256, page_number, table_index,
+                        headers_json, rows_json, cell_provenance_json, extractor_version, created_at
+                    ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9,$10)
+                    """,
+                    str(uuid.uuid4()), document_id, table.document_sha256,
+                    table.page_number, table.table_index, json.dumps(table.headers),
+                    json.dumps(table.rows), json.dumps({
+                        key: value.model_dump(mode="json")
+                        for key, value in table.cell_provenance.items()
+                    }), table.extractor_version, datetime.now(timezone.utc),
+                )
+
+    async def list_document_extracted_tables(
+        self, document_id: str
+    ) -> list[StoredExtractedTable]:
+        rows = await self.pool.fetch(
+            """
+            SELECT table_id, document_id, document_sha256, page_number, table_index,
+                   headers_json::text AS headers_json, rows_json::text AS rows_json,
+                   cell_provenance_json::text AS cell_provenance_json,
+                   extractor_version, created_at
+            FROM document_extracted_tables
+            WHERE document_id = $1 ORDER BY page_number, table_index, created_at
+            """,
+            document_id,
+        )
+        return [
+            StoredExtractedTable(
+                table_id=row["table_id"],
+                document_id=row["document_id"],
+                document_sha256=row["document_sha256"],
+                page_number=row["page_number"],
+                table_index=row["table_index"],
+                headers=json.loads(row["headers_json"]),
+                rows=json.loads(row["rows_json"]),
+                cell_provenance=json.loads(row["cell_provenance_json"]),
+                extractor_type="PDF_TABLE",
+                extractor_version=row["extractor_version"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    async def create_document_field_correction(
+        self, correction: DocumentFieldCorrection, event: SecurityAuditEvent
+    ) -> None:
+        async with self.pool.acquire() as conn, conn.transaction():
+            linked_document = await conn.fetchrow(
+                """
+                SELECT de.scan_status, de.sha256_checksum
+                FROM case_documents cd
+                    JOIN document_extractions de USING (document_id)
+                WHERE cd.case_id = $1 AND cd.document_id = $2
+                FOR UPDATE OF de
+                """,
+                correction.case_id, correction.document_id,
+            )
+            if (
+                linked_document is None
+                or linked_document["scan_status"] != DocumentScanStatus.CLEAN.value
+                or linked_document["sha256_checksum"] is None
+                or event.case_id != correction.case_id
+                or event.target_id != correction.correction_id
+                or event.actor_user_id != correction.reviewer_user_id
+            ):
+                raise ApplicationCaseEvidenceError(
+                    "Corrections require a linked, clean document."
+                )
+            await conn.execute(
+                """
+                INSERT INTO document_field_corrections (
+                    correction_id, case_id, document_id, field_path, target_page_number,
+                    target_cell_ref, bbox_json, original_value_json, corrected_value_json,
+                    correction_reason, reviewer_user_id, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11,$12)
+                """,
+                correction.correction_id, correction.case_id, correction.document_id,
+                correction.field_path, correction.target_page_number, correction.target_cell_ref,
+                json.dumps(correction.bbox) if correction.bbox is not None else None,
+                json.dumps(correction.original_value),
+                json.dumps(correction.corrected_value), correction.correction_reason,
+                correction.reviewer_user_id, correction.created_at,
+            )
+            await self._insert_audit_event(conn, event)
+
+    async def list_document_field_corrections(
+        self, case_id: str, document_id: str
+    ) -> list[DocumentFieldCorrection]:
+        rows = await self.pool.fetch(
+            """
+            SELECT correction_id, case_id, document_id, field_path, target_page_number,
+                   target_cell_ref, bbox_json::text AS bbox_json,
+                   original_value_json::text AS original_value_json,
+                   corrected_value_json::text AS corrected_value_json,
+                   correction_reason, reviewer_user_id, created_at
+            FROM document_field_corrections
+            WHERE case_id = $1 AND document_id = $2
+            ORDER BY created_at, correction_id
+            """,
+            case_id, document_id,
+        )
+        return [
+            DocumentFieldCorrection(
+                correction_id=row["correction_id"], case_id=row["case_id"],
+                document_id=row["document_id"], field_path=row["field_path"],
+                target_page_number=row["target_page_number"],
+                target_cell_ref=row["target_cell_ref"],
+                bbox=json.loads(row["bbox_json"]) if row["bbox_json"] is not None else None,
+                original_value=json.loads(row["original_value_json"])
+                if row["original_value_json"] is not None else None,
+                corrected_value=json.loads(row["corrected_value_json"]),
+                correction_reason=row["correction_reason"],
+                reviewer_user_id=row["reviewer_user_id"], created_at=row["created_at"],
+            )
+            for row in rows
+        ]
 
     async def save_confirmed_document_decision(
         self,
@@ -649,7 +825,8 @@ class PostgresDecisionStore:
         rows = await self.pool.fetch(
             "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
             "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
-            "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
+            "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key, "
+            "extracted_text_pages_json::text AS extracted_text_pages_json, extraction_version "
             "FROM document_extractions WHERE expires_at <= $1",
             now,
         )
@@ -776,7 +953,8 @@ class PostgresDecisionStore:
             row = await conn.fetchrow(
                 "SELECT document_id, uploaded_by, filename, content_type, object_key, extracted_at, "
                 "expires_at, candidates::text AS candidates_json, status, decision_id, sha256_checksum, "
-                "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key "
+                "byte_size, scan_status, scanner_version, scan_threat_name, scanned_at, quarantine_object_key, "
+                "extracted_text_pages_json::text AS extracted_text_pages_json, extraction_version "
                 "FROM document_extractions WHERE document_id = $1 FOR UPDATE",
                 document_id,
             )
@@ -827,7 +1005,9 @@ class PostgresDecisionStore:
             "SELECT d.document_id, d.uploaded_by, d.filename, d.content_type, d.object_key, "
             "d.extracted_at, d.expires_at, d.candidates::text AS candidates_json, d.status, "
             "d.decision_id, d.sha256_checksum, d.byte_size, d.scan_status, d.scanner_version, "
-            "d.scan_threat_name, d.scanned_at, d.quarantine_object_key, c.linked_at FROM case_documents c "
+            "d.scan_threat_name, d.scanned_at, d.quarantine_object_key, "
+            "d.extracted_text_pages_json::text AS extracted_text_pages_json, d.extraction_version, "
+            "c.linked_at FROM case_documents c "
             "JOIN document_extractions d ON d.document_id = c.document_id "
             "WHERE c.case_id = $1 AND d.expires_at > $2 ORDER BY d.document_id"
             + (" FOR UPDATE OF d" if conn is not None else ""),
@@ -902,6 +1082,7 @@ class PostgresDecisionStore:
         expected_document_ids: list[str] | None = None,
         confirmed_by_role: Literal["ADMIN", "UNDERWRITER", "SENIOR_UNDERWRITER"] | None = None,
         approved_override_request_id: str | None = None,
+        evidence_reconciliation: list[EvidenceReconciliation] | None = None,
     ) -> ConfirmedInputSnapshot:
         async with self.pool.acquire() as conn, conn.transaction():
             case = await self._lock_case(conn, case_id)
@@ -959,12 +1140,60 @@ class PostgresDecisionStore:
             )
             if expected_document_ids is not None and document_ids != sorted(expected_document_ids):
                 raise ApplicationCaseEvidenceError("Case documents changed during confirmation.")
+            for reference in evidence_reconciliation or []:
+                if reference.document_id not in document_ids:
+                    raise ApplicationCaseEvidenceError(
+                        "Evidence reconciliation references a document not linked to the case."
+                    )
+                if reference.table_index is not None:
+                    table_exists = await conn.fetchval(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM document_extracted_tables t
+                            JOIN document_extractions d USING (document_id)
+                            WHERE t.document_id = $1 AND t.page_number = $2
+                              AND t.table_index = $3 AND t.document_sha256 = d.sha256_checksum
+                              AND ($4::text IS NULL OR t.cell_provenance_json ? $4)
+                        )
+                        """,
+                        reference.document_id, reference.page_number,
+                        reference.table_index, reference.cell_ref,
+                    )
+                    if not table_exists:
+                        raise ApplicationCaseEvidenceError(
+                            "Referenced table/cell provenance changed before confirmation."
+                        )
+                elif reference.reconciliation_status == "MATCHED_EXTRACTION":
+                    raise ApplicationCaseEvidenceError(
+                        "Matched extraction provenance requires a table reference."
+                    )
+                if reference.correction_id is not None:
+                    correction_exists = await conn.fetchval(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM document_field_corrections
+                            WHERE correction_id = $1 AND case_id = $2 AND document_id = $3
+                              AND target_page_number = $4
+                        )
+                        """,
+                        reference.correction_id, case_id,
+                        reference.document_id, reference.page_number,
+                    )
+                    if not correction_exists:
+                        raise ApplicationCaseEvidenceError(
+                            "Referenced correction provenance changed before confirmation."
+                        )
+                elif reference.reconciliation_status == "MATCHED_CORRECTION":
+                    raise ApplicationCaseEvidenceError(
+                        "Matched correction provenance requires a correction reference."
+                    )
             snapshot = ConfirmedInputSnapshot(
                 snapshot_id=str(uuid.uuid4()), case_id=case_id, currency=currency,
                 application=application, document_ids=document_ids, confirmed_by=confirmed_by,
                 confirmed_at=now, expires_at=now + timedelta(days=CASE_RETENTION_DAYS),
                 income_evidence=income_evidence, income_result=income_result,
                 income_override=income_override, confirmed_by_role=confirmed_by_role,
+                evidence_reconciliation=evidence_reconciliation or [],
             )
             await conn.execute(
                 "INSERT INTO case_input_snapshots VALUES ($1, $2, $3, $4, $5::jsonb)",

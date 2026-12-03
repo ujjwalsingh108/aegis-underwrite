@@ -218,6 +218,132 @@ class UnderwriteRequest(BaseModel):
         )
 
 
+class ExtractionProvenance(BaseModel):
+    """Source metadata attached to extracted, unverified document values."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    document_sha256: str
+    page_number: int | None = Field(default=None, ge=1)
+    extractor_type: Literal["PDF_TEXT", "OCR", "VISION"]
+    extractor_version: str
+    is_verified: Literal[False] = False
+
+
+class ExtractedTextPage(BaseModel):
+    """Unverified text extracted from one page of a clean document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    document_sha256: str
+    page_number: int = Field(..., ge=1)
+    text: str
+    char_count: int = Field(..., ge=0)
+    extraction_method: Literal["PDF_TEXT", "OCR"]
+    extractor_type: Literal["PDF_TEXT", "OCR"]
+    extractor_version: str
+    is_verified: Literal[False] = False
+
+
+class ExtractedTableCellProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    raw_value: str
+    parsed_amount: float | None = None
+    currency: str | None = None
+    document_id: str
+    document_sha256: str
+    page_number: int = Field(..., ge=1)
+    extractor_type: Literal["PDF_TABLE"]
+    extractor_version: str
+    is_verified: Literal[False] = False
+
+
+class ExtractedTableArtifact(BaseModel):
+    """Immutable extracted table plus per-cell source/amount metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    table_index: int = Field(..., ge=0)
+    page_number: int = Field(..., ge=1)
+    headers: list[str]
+    rows: list[list[str | None]]
+    cell_provenance: dict[str, ExtractedTableCellProvenance]
+    document_id: str
+    document_sha256: str
+    extractor_type: Literal["PDF_TABLE"]
+    extractor_version: str
+    is_verified: Literal[False] = False
+
+
+class StoredExtractedTable(ExtractedTableArtifact):
+    table_id: str
+    created_at: AwareDatetime
+
+
+class DocumentFieldCorrection(BaseModel):
+    """Append-only reviewer correction; raw extracted values are never modified."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correction_id: str
+    case_id: str
+    document_id: str
+    field_path: str
+    target_page_number: int = Field(..., ge=1)
+    target_cell_ref: str | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    original_value: object | None = None
+    corrected_value: object
+    correction_reason: str
+    reviewer_user_id: str
+    created_at: AwareDatetime
+
+
+class DocumentFieldCorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_path: str = Field(..., min_length=1, max_length=256)
+    target_page_number: int = Field(..., ge=1)
+    target_cell_ref: str | None = Field(default=None, max_length=64)
+    bbox: tuple[float, float, float, float] | None = None
+    original_value: object | None = None
+    corrected_value: object
+    correction_reason: str = Field(..., min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def require_nonblank_fields(self) -> "DocumentFieldCorrectionRequest":
+        if not self.field_path.strip() or not self.correction_reason.strip():
+            raise ValueError("A field path and correction reason are required.")
+        if self.bbox is not None:
+            x0, y0, x1, y1 = self.bbox
+            if (
+                not all(math.isfinite(value) for value in self.bbox)
+                or min(x0, y0, x1, y1) < 0
+                or x1 <= x0
+                or y1 <= y0
+            ):
+                raise ValueError("Bounding box coordinates must be non-negative and ordered.")
+        return self
+
+
+class EvidenceReconciliation(BaseModel):
+    """How a confirmed source reference relates to immutable extraction evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    page_number: int = Field(..., ge=1)
+    table_index: int | None = Field(default=None, ge=0)
+    cell_ref: str | None = None
+    correction_id: str | None = None
+    reconciliation_status: Literal[
+        "MATCHED_EXTRACTION", "MATCHED_CORRECTION", "UNCORROBORATED_MANUAL_ENTRY"
+    ]
+
+
 class FinancialFigureCandidate(BaseModel):
     """A model-extracted value with source evidence; never a verified underwriting input."""
 
@@ -238,6 +364,7 @@ class FinancialFigureCandidate(BaseModel):
     )
     page_number: int | None = Field(default=None, ge=1)
     evidence: str | None = Field(default=None, max_length=500)
+    provenance: ExtractionProvenance | None = None
 
     @model_validator(mode="after")
     def require_evidence_for_value(self) -> "FinancialFigureCandidate":
@@ -265,6 +392,7 @@ class DocumentIdentityEvidence(BaseModel):
     pin_code: str | None = Field(default=None, max_length=12)
     address_state: str | None = Field(default=None, max_length=100)
     registered_entity_name: str | None = Field(default=None, max_length=200)
+    provenance: ExtractionProvenance | None = None
 
 
 class DocumentFinancialCandidates(BaseModel):
@@ -281,6 +409,7 @@ class DocumentFinancialCandidates(BaseModel):
         default_factory=SignedFinancialFigureCandidate
     )
     annual_debt_service: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
+    provenance: ExtractionProvenance | None = None
 
 
 class DocumentExtractionStatus(str, Enum):
@@ -315,6 +444,8 @@ class StoredDocumentExtraction(BaseModel):
     scan_threat_name: str | None = None
     scanned_at: AwareDatetime | None = None
     quarantine_object_key: str | None = None
+    extracted_text_pages: list[ExtractedTextPage] = Field(default_factory=list)
+    extraction_version: str | None = None
 
 
 class DocumentExtractionResponse(BaseModel):
@@ -424,6 +555,7 @@ class ConfirmedInputSnapshot(BaseModel):
     income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None
     income_result: IncomePolicyResult | None = None
     income_override: IncomeOverride | None = None
+    evidence_reconciliation: list[EvidenceReconciliation] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_retention(self) -> "ConfirmedInputSnapshot":

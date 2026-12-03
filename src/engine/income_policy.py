@@ -13,6 +13,9 @@ from pydantic import BaseModel, Field
 class IncomeEvidenceReference(BaseModel):
     document_id: str = Field(..., min_length=1)
     page_number: int = Field(..., ge=1)
+    table_index: int | None = Field(default=None, ge=0)
+    cell_ref: str | None = Field(default=None, max_length=64)
+    correction_id: str | None = Field(default=None, max_length=64)
 
 
 class SalaryMonthEvidence(BaseModel):

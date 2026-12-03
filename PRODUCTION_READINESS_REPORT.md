@@ -110,6 +110,25 @@ applicant use. Migration `0007_fraud_assessment` adds forensic lookup indexes an
 result/triage constraints. UBO verification remains pending in Phase 7; evaluation and
 finalization remain blocked with HTTP 503.
 
+### Phase 8 implementation update
+
+Clean PDF/image uploads now persist page-level text and provenance-bound structured PDF tables
+alongside the Vision candidates. Scanned pages and images use the local OCR adapter, selecting
+Tesseract when installed and an offline no-op adapter otherwise. Pages, table cells and Vision
+candidates carry document/checksum and extractor provenance and remain explicitly unverified.
+Migration `0009_document_evidence_persistence` adds text-page metadata, extracted tables and
+append-only document correction records. Authenticated evidence-read and MFA-protected correction
+routes preserve raw extractions; confirmation validates source references and records whether the
+claim matched an extracted value, a correction, or remains uncorroborated.
+
+The migration is present and startup expects `0009_document_evidence_persistence`, but this
+environment could not resolve the configured PostgreSQL host (`socket.gaierror`, Windows
+`getaddrinfo failed`). Alembic's current revision, migration lifecycle, API/database integration,
+and zero-row cleanup therefore could not be verified; do not treat the migration as applied.
+Local extraction/reconciliation tests pass, repository Ruff and mypy pass, and the one-time full
+suite is blocked by PostgreSQL DNS failures. The unconditional verification gate remains active:
+`evaluate` and `finalize` return HTTP 503. Phases 9–11 remain pending.
+
 ## 1. Executive Summary
 
 ### What exists
@@ -174,6 +193,11 @@ finalization remain blocked with HTTP 503.
 | Phase 6: `python -m ruff check src tests` | **All checks passed!** | Final repository lint command. |
 | Phase 6: `python -m mypy src` | **Success: no issues found in 40 source files** | Mypy notes that untyped function bodies are not checked by default. |
 | Phase 6 Alembic revision and test-row cleanup | **Passed** | Database at `0007_fraud_assessment`; all 15 application tables have 0 rows after tests. |
+| Phase 8 focused extraction/reconciliation tests: `python -m pytest tests/test_document_evidence.py -k "not migration" tests/test_candidate_parsing.py -q` | **24 passed, 1 deselected** | Local extraction and reconciliation tests; PostgreSQL migration test excluded. |
+| Phase 8: `python -m pytest -q` | **181 passed, 10 failed, 88 errors** (46.86 s) | PostgreSQL-dependent API fixtures and migration checks could not resolve the configured host (`socket.gaierror`, `getaddrinfo failed`); no DB-backed Phase 8 validation is claimed. |
+| Phase 8: `python -m ruff check src tests` | **All checks passed!** | Final repository lint command. |
+| Phase 8: `python -m mypy src` | **Success: no issues found in 42 source files** | Mypy notes that untyped function bodies are not checked by default. |
+| Phase 8 Alembic current revision and test-row cleanup | **Not verified** | `python -m alembic current` failed at PostgreSQL DNS resolution; migration `0009_document_evidence_persistence` was not applied or confirmed, and database row counts could not be checked. |
 | Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
 | Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
 | Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
@@ -187,8 +211,9 @@ Phase 5 targeted tests used that database directly. Following the interrupted fu
 identified test case and fixture users were removed, and all 15 application tables were verified
 empty at `0006_sanctions_pep_screening`. Never use these fixtures on a database without explicit
 authorization. Phase 6 used the configured PostgreSQL database directly and verified it empty
-before and after the full run at `0007_fraud_assessment`. No connection string or other secret is
-included here.
+before and after the full run at `0007_fraud_assessment`. Phase 8 could not resolve the configured
+PostgreSQL host, so the current Alembic revision and row cleanup are unverified; no connection
+string or other secret is included here.
 
 ## 2. Scope and Assessment Methodology
 
@@ -347,22 +372,22 @@ flowchart TB
 | Authorization | `src/api/main.py` | Roles come from the individual `users` record; underwriters/senior underwriters are case-owner scoped, auditors are read-only, and ADMIN access is individually attributed. |
 | Request hardening | `src/api/middleware.py` | Request IDs, token-free JSON request logs, security headers, and in-process sliding-window rate limiting keyed by individual `user_id`. The limiter is per container, not a global cap. |
 | Case workflow | `src/api/main.py`, `src/engine/orchestrator.py` | Draft, evidence upload/link, confirmation, evaluation, finalization and reopen routes. Evaluation and finalization are blocked by an unconditional verification exception. |
-| Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; does not parse source files or verify that asserted values are printed in them. |
+| Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; confirmation now reconciles cited table/correction values where available, while mismatches remain uncorroborated. |
 | Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall. Uses request-provided metrics; no independently verified KYC/fraud/sanctions facts currently reach it through the blocked case endpoint. |
 | Advisory guardrail | `src/engine/guardrails.py` | Treats deterministic rules as binding; an LLM can only escalate an otherwise positive outcome to manual review. Not called by the case path because evaluation stops at the verification gate. |
-| Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL receives pages only after successful scan and promotion to `verified/`; it returns unverified financial candidates and structured identity evidence. Candidate data remains unverified. The deployed synthetic result check failed in the observed invocation. |
+| Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL receives pages only after successful scan and promotion to `verified/`; financial candidates and identity evidence now carry document/checksum/page/extractor provenance and remain unverified. The deployed synthetic result check failed in the observed invocation. |
 | Local KYC | `src/engine/kyc_local.py`, `src/api/main.py` | Deterministic PAN/entity classification and cross-document consistency checks on clean identity evidence; it does not perform registry verification. The authenticated KYC trigger persists results and entity/UBO metadata. |
 | Sanctions / PEP | `src/engine/sanctions_pep.py`, `src/api/main.py` | OpenSanctions HTTP adapter and compliance triage; local mode uses synthetic test entries, not an actual screening list. No live provider verified. |
 | Fraud forensics | `src/engine/fraud_assessment.py`, `src/api/main.py` | Local deterministic document/hash/history signals for development/test and a fail-closed HTTPS adapter; no live bureau configured or verified. |
-| PDF parsing | `src/vision/parser.py` | Utility can extract PDF text and tables. Active case upload uses page rendering and Vision instead. Legacy `process_application()` logs table count and sends PDF text to the advisory, but direct API routes are HTTP 410; no structured PDF table persistence path exists. |
+| PDF parsing and evidence | `src/vision/parser.py`, `src/vision/document_service.py` | Active clean uploads extract per-page PDF text, structured tables/cells and image/scanned-page OCR; Tesseract is used when available, otherwise an offline no-op OCR adapter. Text, tables and Vision candidates persist provenance as unverified evidence. |
 | Malware scanning | `src/vision/scanner.py`, `src/vision/document_service.py` | Built-in heuristic scanning in development/test; ClamAV TCP INSTREAM when configured. Uploads remain quarantined and are not parsed on infected, error, or unavailable outcomes. No production ClamAV host is configured or verified. |
 | Object storage | `src/vision/document_service.py` | Private S3-compatible storage, `quarantine/` then `verified/`, AES256 SSE request, path-safe keys, checksum-gated reads, and cleanup of either prefix. No deployed connectivity or access-policy test was run. |
-| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup checks Alembic head `0007_fraud_assessment`; schema mutation is a deployment migration step. |
+| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup expects Alembic head `0009_document_evidence_persistence`; schema mutation is a deployment migration step. The configured database revision could not be verified because its host failed DNS resolution. |
 | Logging | `src/common/logger.py`, `src/serving/vllm_engine.py` | Structured redaction of sensitive fields, Bearer/S3 query credentials, Indian PAN/Aadhaar-like identifiers; vLLM schema failures log metadata only, not generated output. |
 | Final decision ledger and security audit | `decisions`, `security_audit_events` | Decisions remain JSONB records; security events are transactionally appended and DB triggers reject update/delete. Final records are not included in the 90-day snapshot cleanup. |
 | Frontend | `src/ui/dashboard.py` | No functioning case frontend. `FRONTEND_INTEGRATION_PROMPT.md` documents the current API contract, but is not executable product UI. |
 | Audio | schemas only | `synthetic_voice_probability` exists as an optional input field. No audio upload, transcription, speaker attribution, persisted transcript, or voice verification flow exists. |
-| Tests | `tests/` | Unit/API/JWT/MFA/maker-checker/scanner/redaction/KYC tests and PostgreSQL migration/persistence tests. Fixtures truncate ledger, identity, document and audit tables; the configured DB is used only under explicit authorization. No live Modal end-to-end test was run in this assessment. |
+| Tests | `tests/` | Unit/API/JWT/MFA/maker-checker/scanner/redaction/KYC and document-evidence tests plus PostgreSQL migration/persistence tests. Phase 8's local extraction tests pass; DB-backed tests could not connect to PostgreSQL in the final run. No live Modal end-to-end test was run in this assessment. |
 
 ## 6. Actual End-to-End Workflow
 
@@ -482,6 +507,8 @@ evaluation does not advance the case to `EVALUATED`.
 |---|---|---|
 | `application_cases` | Case identity, applicant ID, creator, state, active snapshot ID, final decision ID. | No general case deletion/retention procedure is defined. |
 | `document_extractions` | Upload identity, filename/content type, verified object key, quarantine key, SHA-256, byte size, scan status/version/threat/time, extracted/expiry timestamps, Vision candidates, lifecycle status and optional decision ID. | Migration `0004_document_security_quarantine`; unscanned legacy rows default to `PENDING` and cannot be linked/read/confirmed. Maximum configured retention is 90 days. |
+| `document_extracted_tables` | Immutable structured table headers/rows, per-cell raw and parsed amount provenance, document checksum, page/table indexes and extractor version. | Migration `0009_document_evidence_persistence`; cascades with its extraction record. |
+| `document_field_corrections` | Append-only reviewer correction, rationale, target page/cell, values and reviewer identity. | Migration `0009_document_evidence_persistence`; cascades with case and extraction records. |
 | `case_documents` | Case/document association and link time. One document can be linked only once due the unique `document_id`. | Cascades when case/document is deleted. |
 | `case_input_snapshots` | Confirmed application, typed income evidence/result, override, document IDs and reviewer identity in JSONB. | Expires exactly 90 days after confirmation. |
 | `verification_requests`, `verification_results`, `verification_history` | Case-bound verification requests, normalized results and status history. | KYC, sanctions/PEP and fraud include idempotency, freshness and provenance. |
@@ -498,7 +525,7 @@ Logs supplement but do not replace durable audit records.
 
 ### 7.2 Database transactions and consistency
 
-- Startup opens an asyncpg pool and verifies Alembic head `0007_fraud_assessment`;
+- Startup opens an asyncpg pool and verifies Alembic head `0009_document_evidence_persistence`;
   schema changes are applied separately and no startup DDL runs.
 - Linking, confirmation, evaluation persistence, reopening, finalization, and cleanup operations
   use PostgreSQL transactions and row locks for relevant case/document rows.
@@ -510,17 +537,21 @@ Logs supplement but do not replace durable audit records.
   transaction. The store checks the expected evaluation ID and active snapshot.
 - KYC, sanctions/PEP and fraud use case-scoped idempotency keys; sanctions/PEP and fraud results,
   audit and protection locks are committed together under a case row lock.
-- Alembic migrations `0001`-`0007` provide versioned schema history. No outbox, orphan-object reconciliation process, or external immutable
+- Alembic migrations `0001`-`0009` provide versioned schema history in source; the configured
+  database revision and Phase 8 migration lifecycle were not verified in the final run. No outbox,
+  orphan-object reconciliation process, or external immutable
   audit copy is present.
 
 ### 7.3 Data not persisted or not verified
 
-- PDF table structures are not written to the case evidence schema. The old parser can return
-  tables, but the active case upload does not invoke it.
-- Vision candidates are persisted, but the model's confidence is uncalibrated, and candidates
-  are not trusted inputs.
+- Structured PDF text and tables, per-cell provenance, and append-only correction records are
+  implemented in the active clean-upload path; PostgreSQL persistence and migration execution
+  remain unverified due database DNS failure.
+- Vision candidates and extracted values are explicitly unverified hints; the model's confidence
+  is uncalibrated.
 - Reviewer-entered income data and source references are persisted in the expiring snapshot.
-  The system validates document IDs/pages, not that extracted values match the original.
+  Confirmation checks source existence and reconciles a cited table/correction amount where
+  available; a mismatch is marked uncorroborated, not auto-corrected.
 - Live independent KYC, sanctions/PEP, fraud, UBO, and audio-transcription results have not been
   verified; local synthetic screening is not a real provider-result source.
 - Final `DecisionRecord` rows persist decision memo fields indefinitely; snapshot cleanup does
@@ -551,6 +582,8 @@ retention decision.
 | `POST /cases`, `GET /cases/{case_id}` | Create and read case. |
 | `POST /cases/{case_id}/documents`, `/documents/link`, `DELETE /cases/{case_id}/documents/{document_id}` | Upload/extract/link/unlink evidence. |
 | `GET /cases/{case_id}/documents`, `GET /cases/{case_id}/documents/{document_id}/content` | Read unverified candidates and retained original. |
+| `GET /cases/{case_id}/documents/{document_id}/evidence` | Read persisted page text, structured tables/cell provenance, Vision candidates and correction history after clean/checksum checks. |
+| `POST /cases/{case_id}/documents/{document_id}/corrections` | Append a reviewer correction with MFA, ownership, clean-document, checksum and page-bound checks; raw extraction is not overwritten. |
 | `POST /cases/{case_id}/confirm`, `GET /cases/{case_id}/snapshot` | Confirm inputs and read current expiring snapshot. |
 | `POST /cases/{case_id}/verifications/kyc` | Run or replay the idempotent local deterministic KYC check for an owned case with a confirmed snapshot. |
 | `POST /cases/{case_id}/verifications/sanctions-pep` | Run or replay sanctions and PEP screening for an owned confirmed case; provider unavailability returns 503. |
@@ -637,6 +670,12 @@ function timeouts. No general retry/circuit-breaker framework is present.
 - Trusted fraud failures also create a non-overridable protection marker, including when
   independently confirmed through MFA compliance triage. Local signals are heuristic and require
   governance before use on real applicants.
+- Extracted text, table cells and Vision candidates retain document/checksum/extractor provenance
+  and are always unverified. Reviewer corrections are appended separately, are MFA/audit bound,
+  and cannot modify the raw extraction records.
+- Confirmation validates linked clean documents, checksum and cited page/table/correction
+  existence; value agreement is recorded as matched extraction/correction or uncorroborated
+  manual entry. A mismatch is not treated as verified evidence.
 
 ### Material gaps
 
@@ -653,6 +692,10 @@ function timeouts. No general retry/circuit-breaker framework is present.
 - No production ClamAV endpoint is configured/verified. Built-in heuristics are not full
   antivirus, and content-disarm/reconstruction or provider checks of document authenticity are
   not implemented.
+- The default OCR adapter is a deterministic no-op when Tesseract and `pytesseract` are absent;
+  OCR quality and extraction accuracy need representative corpus evaluation. PostgreSQL-backed
+  evidence persistence and the 0009 migration could not be verified because the configured
+  database hostname failed DNS resolution.
 - Retained source records and snapshots have configured expiry, but no verified deployed
   deletion, backup purge, legal hold, export, or subject-erasure workflow is present.
 - Log redaction and vLLM output minimization are implemented and unit-tested, but deployed log
@@ -721,7 +764,7 @@ Statuses below use only the categories requested by the architecture-discovery p
 
 | Feature | Current status | Evidence | Business impact | Target architecture | Priority | Dependencies | Acceptance criteria |
 |---|---|---|---|---|---|---|---|
-| PostgreSQL repository/schema | Implemented; migration and PostgreSQL tests pass | `decision_store.py`, Alembic `0001`-`0007`; test suite runs against the explicitly authorized configured database | Does not establish managed availability, backup, restore, or production operational readiness. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Integration tests pass on an isolated staging database; migration and restore tests pass; no production test truncation. |
+| PostgreSQL repository/schema | Phase 8 source migration implemented; database status unverified | `decision_store.py`, Alembic `0001`-`0009`; prior validation reached `0007`, but the configured host failed DNS resolution during Phase 8 checks | Cannot confirm current schema head, migration state, or row cleanup. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Apply and test `0009_document_evidence_persistence` on the configured/isolated database; verify migration lifecycle and empty test tables. |
 | Durable final decision ledger | Implemented but decision path remains blocked | Transactional `finalize_application_case()`, `decisions`, and append-only `security_audit_events` | Final decisions are not yet produced through active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Verification gate, evaluator, reviewer UI | Idempotent finalized decision; transaction rollback and replay tests. |
 | Local deterministic KYC | Implemented; external registry verification not implemented | `DeterministicIndianKYCAdapter`, owned-case API trigger, persisted `VerificationResult`, history/audit and migration `0005`; PAN structure/entity and clean-document checks | Does not establish identity against NSDL/CKYC or another authoritative registry. | Retain structural checks and add an approved independent registry provider. | P0 | Provider/legal selection, data agreements | Local checks and idempotency pass; registry match/ambiguity/outage tests remain required before enabling decisions. |
 | Sanctions/PEP screening | Adapter and triage implemented; live provider unverified; local list synthetic only | HTTP adapter, case-level screening and protected match marker; no authoritative local list or live provider validation | Synthetic test data cannot establish compliance clearance. | Current authoritative lists, operational provider and human escalation. | P0 | Jurisdiction, provider, data licensing and policy approval | Live provider matches, ambiguity, freshness and outages validated; no synthetic list in production. |
@@ -730,9 +773,9 @@ Statuses below use only the categories requested by the architecture-discovery p
 | Case evaluation | Blocked by dependency | Explicit unconditional guard; API 503 on otherwise eligible case | No recommendation generated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | External KYC, sanctions/PEP, fraud, and UBO verification when required | Required fresh results before evaluation; stable policy/version-bound evaluation and negative tests. |
 | Finalization / human decision | Blocked by dependency | Explicit guard before final ledger write | No active case can reach final state. | Atomic, idempotent finalization with reviewer authorization and immutable audit. | P0 | Verified evaluation, identity, UI | Gate cannot be bypassed by role/client flags; transaction, retry, and override tests. |
 | Multi-document case schema | Implemented; PostgreSQL-backed tests pass | PostgreSQL case/document/snapshot/evaluation tables; fixtures clean test rows after use | Operational migration/restore behavior still needs staging validation. | Migration-backed schema and retention-tested store. | P1 | PostgreSQL test schema, migration tool | Integration tests pass on an isolated schema and restore/migration matrix. |
-| Income evidence policy | Implemented but unverified | Unit tests; reviewer-entered evidence models and calculations | Income amount can be mis-entered; no document value comparison. | Provenance-linked extraction + reviewer correction + policy versioning. | P1 | Document extraction/UI, credit-policy sign-off | Source values reproducibly verified and policy cases approved by risk owner. |
-| Vision candidate extraction | Failing | Prior deployed synthetic output had null values/pages; local implementation has candidate parser | Candidate values may not be usable; reviewer must check originals. | Validated OCR/Vision with source coordinates, calibrated confidence, fallback and review. | P0 | Known deployment revision, GPU capacity, test corpus | Deployed synthetic/representative set meets agreed field/page/evidence thresholds. |
-| PDF text and table processing | Partially implemented | Parser helper exists; active case API does not persist tables | Statements/tables are not structured case evidence. | Text/OCR/table extraction with normalized provenance. | P1 | Document schema and extraction evaluation | Multi-page table fixtures persist row/cell provenance and reconcile to originals. |
+| Income evidence policy | Implemented; database persistence unverified | Confirmation reconciles cited extraction/correction amounts; mismatches remain uncorroborated | Human entry and extraction quality still require review; no automatic evidence verification. | Provenance-linked extraction + reviewer correction + policy versioning. | P1 | Document extraction/UI, credit-policy sign-off | Source values reproducibly verified and policy cases approved by risk owner. |
+| Vision candidate extraction | Failing in prior deployed check; provenance-enhanced locally | Prior deployed synthetic output had null values/pages; local candidates now carry document/checksum/page/extractor provenance | Candidate values may not be usable; reviewer must check originals. | Validated OCR/Vision with source coordinates, calibrated confidence, fallback and review. | P0 | Known deployment revision, GPU capacity, test corpus | Deployed synthetic/representative set meets agreed field/page/evidence thresholds. |
+| PDF text, tables and reviewer corrections | Implemented in source; PostgreSQL persistence unverified | Active clean-upload extraction, OCR fallback, table/cell provenance, append-only corrections, evidence endpoints and reconciliation; migration `0009` not verified against DB | OCR/table accuracy and database migration status remain unproven; all extracted values remain unverified. | Maintain provenance and human review; validate extraction quality and deployment. | P1 | PostgreSQL reachability, representative extraction corpus, reviewer UI | Multi-page tables and OCR persist with exact provenance; corrections are append-only; checksum/page gates and confirmation reconciliation pass on PostgreSQL. |
 | Malware scanning and quarantine | Implemented; production scanner unconfigured | Quarantine-first flow; built-in heuristic tests; ClamAV TCP adapter; no production endpoint configured | Heuristics are not full antivirus; production upload must remain fail-closed until scanner health is verified. | Managed scanner, monitored availability, quarantine lifecycle and incident response. | P0 | ClamAV service/secret, storage policy | Staging EICAR/malicious fixtures are blocked before parsing; scanner outage fails closed. |
 | Private document storage | Implemented but unverified | Neon S3 client; quarantine/verified prefixes, AES256 request and checksum gates; no live I/O test | Upload/download/retention can fail in deploy. | Private bucket, least-privilege keys, encryption and operational lifecycle tests. | P0 | Neon bucket/Modal secret | Staging upload/download/delete, permissions, outage and retention checks pass. |
 | 90-day retention | Implemented but unverified | Expiry fields and scheduled cleanup source; unit test available | Expired PII may remain if job/storage fails. | Monitored idempotent cleanup, retry/DLQ, backup/legal-hold policy. | P0 | Storage connectivity, schedule, data policy | Deployed expiry fixture is deleted; failure is alerted and retried; audit evidence retained. |
@@ -1017,29 +1060,36 @@ flowchart TD
     RENDER[PDF page limit / image bounds / render]
     VISION[Remote Qwen2-VL]
     PARSE[Candidate schema and per-field validation]
-    PG[(Candidate metadata in PostgreSQL)]
+    OCR[Local OCR adapter: Tesseract or no-op]
+    TABLES[PDF text / tables / cell provenance]
+    PG[(Candidates, text, tables and corrections in PostgreSQL)]
     OBJ[(Original bytes in private object storage)]
     HUMAN[Reviewer inspects original and candidate]
+    CORRECT[Append-only MFA correction + audit]
     CONFIRM[Reviewer submits typed evidence and income inputs]
     POLICY[Income policy computes eligible monthly income]
-    TABLES[Full PDF table extraction persistence - absent]
 
     UP --> SIZE --> QUARANTINE --> SCAN
     SCAN -->|CLEAN| PROMOTE --> RENDER --> VISION --> PARSE
     SCAN -->|INFECTED / ERROR / UNAVAILABLE| REJECT[Reject; do not parse or invoke Vision]
     PARSE --> PG
+    RENDER --> TABLES --> PG
+    RENDER -->|Image or low embedded text| OCR --> PG
     PROMOTE --> OBJ
-    PARSE --> HUMAN --> CONFIRM --> POLICY
-    RENDER -.-> TABLES
+    PARSE --> HUMAN --> CORRECT --> PG
+    HUMAN --> CONFIRM --> POLICY
 ```
 
 Vision processing is synchronous inside the upload request. The active API validates PDF/image
 signatures, applies upload/page and image-dimension bounds, and requires a clean scan before
 rendering pages or invoking Vision. Development/test use built-in heuristics; staging/production
-must have reachable ClamAV configured or uploads fail closed. There is no separate OCR service or
-persisted table extraction. Reviewer confirmation checks linked document/page references, not
-semantic equality between a value and page contents. The synthetic extraction test must verify
-actual figures and source references, not merely successful worker invocation.
+must have reachable ClamAV configured or uploads fail closed. The local OCR adapter uses Tesseract
+when installed and otherwise produces no OCR text; page text, structured tables, cell provenance
+and Vision candidates are persisted as unverified. Reviewer corrections are appended and audited
+without changing raw extraction. Confirmation checks the document/checksum/page/table/correction
+references and records value reconciliation where a cited amount is available. Extraction quality
+and PostgreSQL migration behavior remain unverified in Phase 8 because the configured database
+host could not be resolved.
 
 ## 16. Operational Readiness
 
@@ -1174,7 +1224,9 @@ the fail-closed evaluation/finalization behavior until the necessary integration
   flags, and result claims; no client route creates trusted verification results.
 - Implemented database changes: Alembic baseline adoption, verification and identity tables,
   document scan/integrity, KYC entity metadata and fraud indexes/constraints through revision
-  `0007_fraud_assessment`; schema changes are decoupled from application startup.
+  `0009_document_evidence_persistence`; schema changes are decoupled from application startup.
+  Phase 8 could not verify the configured database head or migration lifecycle because its
+  PostgreSQL hostname failed DNS resolution.
 - Phase 4 implemented a local deterministic PAN/entity classifier and clean-document consistency
   checks, with persisted KYC results, idempotency, audit, and policy-derived UBO requirements.
 - Phase 5 adds an OpenSanctions adapter and compliance triage; local screening uses synthetic
@@ -1248,20 +1300,21 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 
 ### 18.4 Document intelligence and evidence persistence
 
-**Persist structured text/tables and reviewer correction provenance**
+**Phase 8 implemented in source; PostgreSQL migration validation is blocked**
 
-- Existing: `src/vision/parser.py`, `src/vision/candidate_parsing.py`,
-  `src/vision/document_service.py`, `src/serving/vision_engine.py`,
-  `src/common/schemas.py`.
-- New: OCR/text extraction and normalized table/evidence schema, extraction job handler and
-  confidence evaluation harness.
-- Dependencies: labeled representative documents, expected field definitions, OCR/GPU capacity
-  and privacy review.
-- API/database: extraction job/status and per-field/table provenance; reviewer changes stored as
-  a correction record rather than overwriting model output.
-- Acceptance/tests: PDFs with text, scans, multi-page tables, malformed files, ambiguous fields,
-  page/bounding-box provenance and exact retention are exercised; model quality threshold is
-  explicitly approved.
+- Implemented: active clean uploads extract per-page PDF text, PDF tables/cells and image/scanned
+  page OCR through a pluggable local adapter (Tesseract when available, offline no-op otherwise).
+  Text, table cells and Vision candidates retain document/checksum/page/extractor provenance and
+  remain unverified.
+- Implemented in source: migration `0009_document_evidence_persistence`, persisted extracted
+  tables and page metadata, clean/checksum-gated evidence read, MFA-protected append-only
+  corrections with audit, and confirmation-time reference/value reconciliation.
+- Validation: 24 focused local extraction/reconciliation tests passed; the full run had 181
+  passed, 10 failed and 88 errors because PostgreSQL DNS resolution failed. The migration upgrade,
+  API/database integration, database revision and zero-row cleanup are unverified.
+- Remaining: validate the migration and API flows against reachable PostgreSQL, exercise
+  representative OCR/PDF/table corpora, and approve extraction-quality thresholds. Phases 9–11
+  remain pending; evaluation/finalization remain blocked with HTTP 503.
 
 ### 18.5 Human review
 
@@ -1418,6 +1471,9 @@ cannot guarantee these anchors remain current after code changes.
   `src/api/main.py:377`, `src/api/main.py:393`, `src/api/main.py:401`,
   `src/api/main.py:424`, `src/api/main.py:447`, `src/api/main.py:495`,
   `src/api/main.py:527`, `src/api/main.py:550`, `src/api/main.py:563`.
+- Document evidence read and append-only correction routes: `src/api/main.py:1174`,
+  `src/api/main.py:1209`; confirmation-time provenance reconciliation:
+  `src/api/main.py:1310`, `src/api/main.py:1471`.
 - Decision ledger routes: `src/api/main.py:574`, `src/api/main.py:589`,
   `src/api/main.py:601`.
 - JWT identity, OIDC key resolution, MFA dependencies, and role checks: `src/api/auth.py`.
@@ -1472,11 +1528,22 @@ cannot guarantee these anchors remain current after code changes.
   `alembic/versions/0007_fraud_assessment.py`, `tests/test_fraud_assessment.py`.
 - Deterministic PAN/entity and cross-document KYC tests: `tests/test_kyc_local.py`;
   API/idempotency/ownership coverage: `tests/test_api.py`.
+- Structured extraction, OCR fallback, reconciliation and PostgreSQL migration lifecycle:
+  `tests/test_document_evidence.py`; correction/evidence API integration coverage:
+  `tests/test_api.py` (PostgreSQL-backed validation unavailable in Phase 8 due DNS resolution).
 - Central log redaction filter/formatter: `src/common/logger.py`; vLLM schema-failure metadata logging:
   `src/serving/vllm_engine.py`.
 - Candidate parser and per-field validation: `src/vision/candidate_parsing.py:38`,
   `src/vision/candidate_parsing.py:111`.
-- PDF text and table utility: `src/vision/parser.py:16`.
+- PDF/OCR extraction adapters and structured table parsing: `src/vision/parser.py:20`,
+  `src/vision/parser.py:35`, `src/vision/parser.py:51`, `src/vision/parser.py:78`.
+- Clean-upload text/table/Vision provenance persistence: `src/vision/document_service.py:286`,
+  `src/vision/document_service.py:523`; provenance/correction/reconciliation schemas:
+  `src/common/schemas.py:234`, `src/common/schemas.py:286`, `src/common/schemas.py:332`.
+- Evidence table/correction persistence and immutable extraction updates:
+  `src/engine/decision_store.py:627`, `src/engine/decision_store.py:697`,
+  `src/engine/decision_store.py:739`.
+- Document evidence migration: `alembic/versions/0009_document_evidence_persistence.py`.
 - Modal image/secrets/gateway/cleanup: `src/serving/modal_app.py:18`,
   `src/serving/modal_app.py:79`, `src/serving/modal_app.py:110`,
   `src/serving/modal_app.py:134`, `src/serving/modal_app.py:147`.
