@@ -252,7 +252,37 @@ as headers, and attached to transactional outbox payloads. PII and token-shaped 
 rejected. Added operational runbooks and Prometheus alert rules; no migration or schema revision
 was added.
 
+### Phase 14 implementation update
+
+Added a synthetic-only async E2E runner for in-process ASGI or explicitly confirmed HTTPS staging,
+with individual/corporate workflows, failure-drill callbacks, distinct MFA identities, strict
+synthetic fixture checks, telemetry leakage checks, and mandatory cleanup. Added four deterministic
+in-process tests. Added a Terraform root for a dedicated disposable Neon staging project, branch,
+database, application role, private object bucket and PITR retention, plus a least-privilege SQL
+bootstrap. Added backup/PITR recovery procedures with proposed RPO/RTO targets and post-restore
+ledger, trigger, object-reconciliation and outbox checks. No production service, database, or
+credentials were used; no Terraform provisioning or PITR restore was attempted.
+The runner checks telemetry endpoint access, format and leakage; exact cumulative metric-count
+reconciliation and live append-only audit visibility still require an isolated-staging probe and
+have not been validated by the fake ASGI service.
+
+### Phase 15 final closure
+
+Added `scripts/release_preflight.py` for secret-safe Alembic/environment configuration checks and
+optional GET-only health/readiness probing, `tests/test_release_preflight.py`, and a GitHub Actions
+pipeline with static/unit gates and a protected staging-only migration/deploy job. The pipeline
+checks required Modal secret names without printing the listing; it cannot inspect remote secret
+values. Added `docs/GO_LIVE_CHECKLIST.md` with 15-phase traceability and explicit operator sign-offs.
+Engineering controls are implemented in source; this does not establish live IdP, ClamAV, provider,
+Neon/S3, Modal secret-value parity, PITR restore, or credit-risk/legal approval. Production remains
+blocked until those external prerequisites are evidenced and signed off.
+
 ## 1. Executive Summary
+
+Phase 15 adds repeatable, redacted release gates and a protected staging deployment path. The
+gate is a configuration/source-graph check, not a production certification: a successful staging
+pre-flight cannot substitute for the live provider, identity, database/storage, recovery, or
+policy/legal sign-offs listed in `docs/GO_LIVE_CHECKLIST.md`.
 
 ### What exists
 
@@ -356,6 +386,21 @@ was added.
 | Phase 13: `python -m ruff check src tests` | **All checks passed** | Final repository lint after regression fixes. |
 | Phase 13: `python -m mypy src` | **Success: no issues found in 47 source files** | Mypy notes that untyped function bodies are not checked by default. |
 | Phase 13 local Alembic graph: `python -m alembic heads` | **`0013_outbox_queue_reconciliation` is the sole head** | No Phase 13 migration was added; production DB migration state remains unverified. |
+| Phase 14 targeted: `python -m pytest tests/test_synthetic_e2e.py -q` | **4 passed** | Deterministic fake-ASGI workflow and failure-drill tests; no live services or database. |
+| Phase 14: `python -m pytest -q` | **219 passed, 103 skipped, 0 failed** | Single final full-suite run. `TEST_DATABASE_URL` was blank; PostgreSQL integration tests were skipped and no production DB was accessed. |
+| Phase 14: `python -m ruff check src tests scripts` | **All checks passed!** | Final repository lint command. |
+| Phase 14: `python -m mypy src scripts` | **Success: no issues found in 48 source files** | Mypy notes that untyped function bodies are not checked by default. |
+| Phase 14 local Alembic graph: `python -m alembic heads` | **`0013_outbox_queue_reconciliation` is the sole head** | No Phase 14 schema migration was added; this does not verify a database migration. |
+| Phase 14 `git diff --check` | **Passed** | No whitespace errors. |
+| Phase 14 Terraform validation/provisioning | **Not run** | Terraform is not installed in the environment. No plan, apply, or destroy was attempted. |
+| Phase 15 targeted: `python -m pytest tests/test_release_preflight.py -q` | **23 passed** | Deterministic target/configuration, fail-closed provider/scanner/JWT, redaction, and mocked live-probe tests. |
+| Phase 15: `python -m pytest -q` | **242 passed, 103 skipped, 0 failed, 1 warning** | Final full-suite run with `TEST_DATABASE_URL` blank; PostgreSQL integration tests were skipped and no production database was accessed. The warning is a Starlette/AnyIO deprecation. |
+| Phase 15: `python -m ruff check src tests scripts` | **All checks passed!** | Final repository lint command. |
+| Phase 15: `python -m mypy src scripts` | **Success: no issues found in 49 source files** | Mypy notes that untyped function bodies are not checked by default. |
+| Phase 15 local Alembic graph: `python -m alembic heads` | **`0013_outbox_queue_reconciliation` is the sole head** | No Phase 15 migration was added; source graph only, not a database migration check. |
+| Phase 15 `git diff --check` | **Passed** | No whitespace errors in the tracked worktree diff. |
+| Phase 15 CI/deployment/live endpoint gate | **Not run** | Protected GitHub Environment, Modal secret names/values, live staging URL, provider endpoints and credentials are not available for verification here. |
+| Phase 15 KYC and Terraform/PITR sign-offs | **SKIPPED / OPEN** | External KYC readiness and isolated Terraform apply/PITR restore require separate operator execution; the release gate does not claim these passed. |
 | Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
 | Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
 | Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
@@ -1031,9 +1076,12 @@ Statuses below use only the categories requested by the architecture-discovery p
 | Text LLM advisory | Implemented but unverified | Modal worker source and historical smoke-test note; no current live check | Cold starts/model availability and INR behavior unproven for deployed code. | Versioned advisory, deterministic controls and monitored timeouts. | P1 | Modal GPU, model/version and validation corpus | Current deployed smoke and evaluation corpus pass; LLM cannot relax binding result. |
 | Readiness/observability | Implemented in source; deployment integration unverified | `/health`, dependency-aware `/ready`, protected Prometheus metrics/ops summary, bounded labels, request/correlation propagation and runbooks | Per-process metrics do not aggregate or persist across restarts; production scrape/alert delivery is unverified. | Dependency-aware probes, scraped metrics, routed alerts, tracing/SLOs and on-call response. | P1 | Prometheus/blackbox deployment, alert manager and service owner | Component states, RBAC, PII exclusion, correlation, alert thresholds and incident procedures validated in isolated staging. |
 | Log redaction | Implemented; deployed sinks unverified | Redaction filter and vLLM schema-failure metadata-only logging; synthetic sensitive-string tests | Deployed sink configuration/access/retention are not established. | Structured, minimized, access-controlled logs with retention and alert policy. | P1 | Modal log sink and privacy policy | Deployed synthetic-secret test shows no tokens, signed URLs, identifiers or raw generated text. |
-| Backups/disaster recovery | Not implemented | No backup/restore runbook or evidence in repository | Permanent decision ledger loss/corruption risk. | Managed backups/PITR, tested restoration and documented RPO/RTO. | P0 | Database plan and compliance | Restore exercise meets owner-approved RPO/RTO. |
+| Isolated staging IaC | Configuration implemented; not provisioned or Terraform-validated | Neon Terraform resources, staging-only guard, redacted outputs, and manual least-privilege role bootstrap in `infra/` | An incorrect project ID or state can affect/delete its imported project; provider resources have not been validated locally. | Separate disposable staging project, encrypted state and reviewed plan/apply/destroy. | P0 | Dedicated Neon staging project, provider API key from secret manager, Terraform 1.10+ | Validate provider schema and reviewed plan against a disposable staging-only project; verify role grants, migration and teardown without production credentials. |
+| Backups/disaster recovery | Runbook and staging PITR configuration documented; restore unverified | `docs/BACKUP_AND_DR_RUNBOOK.md` defines proposed ledger/evidence RPO/RTO, Neon PITR branch recovery, append-only trigger checks, object reconciliation and outbox replay | Targets are proposed and not approved; neither PITR availability nor restoration has been exercised. | Managed PITR, isolated recovery branch, tested reconciliation and owner-approved recovery objectives. | P0 | Neon plan/retention, database and storage owners, compliance approval | Isolated restore proves Alembic `0013`, both immutability triggers, storage alignment and replay behavior while meeting approved RPO/RTO. |
 | Scheduled cleanup deployment | Implemented but unverified | Modal cron function defined in source | Expiry obligations are unmet if deployment/schedule fails. | Monitored job with retry and failure reporting. | P0 | Modal secret, DB and storage | Successful synthetic retention run in staging; alert on failure and verify object plus row deletion. |
-| End-to-end production workflow | Not production-validated | Source UI and finalization workflow exist, but live providers, PostgreSQL migration, storage and deployed vision/browser behavior are unverified. | A fully validated production underwriting record cannot be claimed. | Staging environment with providers, storage, UI, and end-to-end evidence. | P0 | All P0 work above | Full synthetic case completes through approved reviewer flow; failures and audit are verified. |
+| End-to-end production workflow | Synthetic runner and in-process harness implemented; live staging not run | `scripts/synthetic_e2e.py`, `tests/test_synthetic_e2e.py`; individual/corporate journey and failure-drill interfaces; cleanup is mandatory | The harness tests the contract against a fake ASGI service; no live provider, DB, storage, Modal or browser flow is validated. | Isolated staging with provider sandboxes, database, private storage and exact candidate deployment. | P0 | All P0 work above; disposable staging target and synthetic fixtures | Run happy paths and failure drills on isolated staging; verify persistent decision/audit/outbox, reconciliation, cleanup and no telemetry leakage. |
+| Automated release pre-flight | Implemented and unit-tested; staging credentials/endpoints unverified | `scripts/release_preflight.py` checks source Alembic integrity, environment parity, OIDC/ClamAV/provider/S3/DB presence, and optional health/readiness without logging values | Configuration presence is not endpoint reachability; KYC sign-off and Terraform/PITR remain manual. | Fail-closed redacted pre-deploy gate with optional read-only live probe. | P0 | Protected staging variables/secrets, live API URL and operator sign-off | All required checks pass for staging; endpoint reports healthy DB; no secret values in stdout/JSON. |
+| Secret parity and staged CI/CD | Workflow implemented; protected environment and Modal values not validated | `.github/workflows/ci-release.yml` runs static, type, migration and unit gates; checks required Modal secret names; staging-only migration/deploy runs under GitHub Environment protection | Modal secret names do not prove their values/keys match GitHub configuration; production deployment is intentionally absent. | Reviewed CI release promotion with separate secret managers and audited configuration parity. | P0 | GitHub `staging` Environment protection, Modal staging auth/secrets, staging migration URL | Exercise protected main/tag release; verify Modal secret contents through approved metadata process without exposing values; test rollback and post-deploy readiness. |
 
 ## 12. Target Production Architecture
 
@@ -1367,6 +1415,11 @@ host could not be resolved.
   been verified.
 - `docs/OPERATIONAL_RUNBOOKS.md` and `ops/alerts.yml` document incident procedures and Prometheus
   alert conditions. No production scrape target, alert routing, or on-call response has been tested.
+- `infra/` defines an isolated, disposable Neon staging environment and a manual least-privilege
+  role bootstrap. Terraform was unavailable in this environment, so provider validation and a
+  staging plan/apply were not run; provisioning must use a dedicated staging-only project.
+- `docs/BACKUP_AND_DR_RUNBOOK.md` documents proposed RPO/RTO targets, PITR branch recovery and
+  post-restore checks. These targets are not approved SLAs and no restore exercise was performed.
 
 ### Deployment architecture: existing and proposed
 
@@ -1445,6 +1498,20 @@ storage configuration before the suite can be considered green. PostgreSQL-backe
 that run, but `tests/conftest.py` truncates all seven ledger tables listed in Section 1; this run is
 not a precedent for using an application database for tests. The results do not prove Modal
 deployment health or deployed end-to-end readiness.
+
+Phase 14 adds `tests/test_synthetic_e2e.py`, which exercises the synthetic runner against an
+in-process fake ASGI service and requires cleanup callbacks before mutations. The targeted suite
+passed **4 tests**. This verifies runner behavior, not integration with a live API, PostgreSQL,
+object storage, providers, Modal, or a browser. `TEST_DATABASE_URL` was unset; no production
+database was used.
+
+The one final Phase 14 full-suite run reported **219 passed, 103 skipped, 0 failed**. The skips
+are PostgreSQL integration cases because `TEST_DATABASE_URL` was blank. Ruff passed and mypy
+reported no issues in 48 source files; `python -m alembic heads` reports the source head as
+`0013_outbox_queue_reconciliation`. Terraform validation/provisioning and a PITR restore were not
+run; the Terraform executable was unavailable. The fake ASGI suite checks telemetry access,
+format and leakage, but does not prove cumulative metric-count accuracy or live audit-row
+visibility.
 
 ### Required test layers
 
@@ -1657,8 +1724,10 @@ the fail-closed evaluation/finalization behavior until the necessary integration
   bounded retries, dead-letter audit, and MFA ADMIN replay.
 - Implemented: scheduled orphan-object and expiry reconciliation with per-item error isolation;
   no S3 deletion or webhook delivery occurs inside a PostgreSQL transaction.
-- Still needed: backup/restore automation, monitoring/alerts, runbooks and validation of a
-  configured downstream webhook.
+- Documented: `docs/BACKUP_AND_DR_RUNBOOK.md` covers proposed RPO/RTO targets, isolated Neon PITR
+  branch restoration, append-only trigger checks, storage reconciliation and outbox recovery.
+- Still needed: approved recovery objectives, an exercised PITR restore, operational monitoring
+  and validation of a configured downstream webhook.
 - Dependencies: PostgreSQL owner, deployment procedure and approved RPO/RTO.
 - API/database: schema version tracking expects `0013_outbox_queue_reconciliation`; migration is
   present in source but the forward production upgrade failed at DNS resolution. Preserve
@@ -1692,31 +1761,55 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 
 ### 18.9 End-to-end testing
 
-**Establish disposable staging system**
+**Synthetic harness and isolated staging definitions implemented; live validation remains**
 
-- Existing: tests and synthetic `vision_smoke_test()`.
-- New: staging provisioning scripts, E2E runner, fixture documents and recorded test report.
-- Dependencies: test DB, private test bucket, Modal secrets, provider sandboxes and frontend.
-- Security: synthetic data only; test cleanup scope validated; no production DB credentials.
-- Acceptance/tests: create-to-finalize E2E, provider matches/outages, retention expiry, rollback,
-  authorization, visual review and dashboard. Run against exact candidate deployment.
+- Implemented: async in-process/staging E2E runner in `scripts/synthetic_e2e.py`, with individual
+  and corporate workflows, failure-drill callbacks, distinct synthetic MFA identities, HTTPS
+  staging confirmation, PII/secret checks and mandatory cleanup.
+- Implemented: `infra/` Terraform resources for a dedicated staging-only Neon project/branch,
+  database, app role, private object bucket and PITR retention, with a least-privilege SQL bootstrap.
+- Validation: four deterministic tests pass against a fake in-process ASGI service; this does not
+  exercise actual API handlers or any live DB/storage/provider/Modal integration. Terraform was
+  unavailable, so HCL/provider validation and provisioning were not run.
+- Dependencies: dedicated disposable project, encrypted Terraform state, staging DB/bucket, Modal
+  secrets, provider sandboxes and frontend.
+- Security: synthetic fixture namespace and cleanup callback are required; live CLI requires HTTPS,
+  explicit isolated-staging confirmation and explicit disposable teardown confirmation. No
+  production database or credentials were used.
+- Acceptance: validate and review plan, provision isolated staging, run the harness against the
+  exact candidate deployment, verify final ledger/audit/outbox, negative drills, retention cleanup,
+  telemetry leakage and resource teardown before production consideration.
 
 ### 18.10 Production deployment and go-live
 
 **Deploy only after all P0 acceptance criteria**
 
 - Existing: Modal app definitions in `src/serving/modal_app.py`.
-- New: reproducible environment/secret checklist, staged deploy/rollback automation and
-  operational runbooks.
+- Implemented: `scripts/release_preflight.py` verifies the source migration graph and redacted
+  process-environment configuration; optional GET-only probing validates `/health`, `/ready`, and
+  database status without emitting response bodies or configuration values.
+- Implemented: `.github/workflows/ci-release.yml` sequences static/secret-hygiene checks, the full
+  unit/contract suite, protected staging secret-name audit, pre-flight, staging Alembic upgrade,
+  Modal deployment to the `staging` environment, and post-deploy readiness probe.
+- Implemented: `docs/GO_LIVE_CHECKLIST.md` maps all 15 phases to controls, code, migrations, tests
+  and gate IDs, and separates repository completion from external operator approvals.
+- Limitations: CI configuration and Modal/GitHub protected environment settings have not been
+  exercised here. Modal secret-name presence does not verify secret values or key parity.
 - Dependencies: verified database/storage, provider credentials/contracts, UI, identity,
   backups/restore, security and policy sign-off.
 - API/database: deploy schema migration before app version; confirm backward-compatible client
   rollout and rollback plan.
-- Acceptance/tests: record commit/image digest, secret key presence without values, `/health`,
-  component readiness, text and Vision smoke tests, storage read/write/delete, case E2E, cleanup
-  and rollback. Production go-live remains blocked until all required controls pass.
+- Acceptance/tests: record commit/image digest, verify names/key presence without values,
+  `/health`, component readiness, text and Vision smoke tests, storage read/write/delete, case E2E,
+  cleanup and rollback. Production go-live remains blocked until all required controls and manual
+  sign-offs pass.
 
 ## 19. Production Go-Live Checklist
+
+Use the [15-phase sign-off and traceability checklist](docs/GO_LIVE_CHECKLIST.md) and
+[`release_preflight.py`](scripts/release_preflight.py). The release gate reports only redacted
+statuses; it does not inspect `.env` or remote secret values. A passing configuration gate is not
+production approval.
 
 - [ ] Independent KYC, sanctions/PEP, fraud and UBO sources selected, contracted and integrated.
 - [ ] Caller-controlled verification fields removed from trusted decision inputs.
@@ -1738,6 +1831,15 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 - [ ] Security/privacy review, threat model, dependency review and policy/legal sign-off are
       recorded.
 - [ ] Full synthetic E2E and rollback complete against the exact release candidate.
+- [ ] `python scripts/release_preflight.py --target staging` passes in the protected GitHub
+      `staging` Environment; required Modal secret names exist and value/key parity is reviewed
+      through an approved secret-management process without printing values.
+- [ ] After staging deployment, `python scripts/release_preflight.py --target staging
+      --base-url <staging-https-url>` returns healthy health/readiness and database checks.
+- [ ] Terraform staging apply and isolated Neon PITR restore drill pass; `0013` and append-only
+      triggers are verified without a production database.
+- [ ] Named credit-risk, compliance/legal, security, database, and release owners sign the
+      remaining prerequisites in `docs/GO_LIVE_CHECKLIST.md`.
 
 No checked item above is asserted complete solely from source-code presence or a deployed app
 listing.
@@ -1809,6 +1911,12 @@ cannot guarantee these anchors remain current after code changes.
   `src/common/config.py:21`, `src/common/config.py:179`, `src/common/config.py:210`,
   `src/common/config.py:244`.
 - Safe configuration template: `.env.example`.
+- Release target/security checks and optional redacted live probe: `scripts/release_preflight.py`;
+  unit tests: `tests/test_release_preflight.py`.
+- CI static, unit, Modal secret-name and staging deploy gates:
+  `.github/workflows/ci-release.yml`.
+- 15-phase control traceability, external prerequisite register and go-live sign-offs:
+  `docs/GO_LIVE_CHECKLIST.md`.
 
 ### Case and decision engine
 
@@ -1873,6 +1981,13 @@ cannot guarantee these anchors remain current after code changes.
   `tests/test_api.py`.
 - Operations runbooks and Prometheus alert rules: `docs/OPERATIONAL_RUNBOOKS.md`,
   `ops/alerts.yml`.
+- Synthetic E2E runner and deterministic in-process tests: `scripts/synthetic_e2e.py`,
+  `tests/test_synthetic_e2e.py`.
+- Isolated Neon staging Terraform, redacted outputs, and least-privilege bootstrap:
+  `infra/main.tf`, `infra/variables.tf`, `infra/outputs.tf`, `infra/bootstrap_least_privilege.sql`,
+  `infra/README.md`.
+- Backup, Neon PITR and post-restore disaster recovery procedures:
+  `docs/BACKUP_AND_DR_RUNBOOK.md`.
 - Document scan/checksum metadata migration: `alembic/versions/0004_document_security_quarantine.py`.
 - KYC entity metadata migration and trust constraint: `alembic/versions/0005_kyc_entity_metadata.py`.
 - Sanctions/PEP adapters and triage migration: `src/engine/sanctions_pep.py`,

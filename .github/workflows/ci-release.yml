@@ -1,0 +1,214 @@
+name: CI and staging release
+
+on:
+  pull_request:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      deploy_staging:
+        description: Deploy the main-branch commit to protected staging
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  static-and-secret-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install project development dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Lint, type-check, and verify migration graph
+        run: |
+          if python -m ruff check src tests scripts > "$RUNNER_TEMP/ruff.log" 2>&1; then
+            echo "RUFF PASS"
+          else
+            echo "RUFF FAIL"
+            exit 1
+          fi
+          if python -m mypy src scripts > "$RUNNER_TEMP/mypy.log" 2>&1; then
+            echo "MYPY PASS"
+          else
+            echo "MYPY FAIL"
+            exit 1
+          fi
+          if python -m alembic heads > "$RUNNER_TEMP/alembic-heads.log" 2>&1; then
+            echo "ALEMBIC-COMMAND PASS"
+          else
+            echo "ALEMBIC-COMMAND FAIL"
+            exit 1
+          fi
+          python scripts/release_preflight.py --target development
+      - name: Check patch whitespace
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if git diff --check > "$RUNNER_TEMP/diff-check.log" 2>&1; then
+            echo "DIFF-CHECK PASS"
+          else
+            echo "DIFF-CHECK FAIL"
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            if git diff --check "origin/$BASE_REF...HEAD" > "$RUNNER_TEMP/base-diff-check.log" 2>&1; then
+              echo "PR-DIFF-CHECK PASS"
+            else
+              echo "PR-DIFF-CHECK FAIL"
+              exit 1
+            fi
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            if git diff --check HEAD^ HEAD > "$RUNNER_TEMP/commit-diff-check.log" 2>&1; then
+              echo "COMMIT-DIFF-CHECK PASS"
+            else
+              echo "COMMIT-DIFF-CHECK FAIL"
+              exit 1
+            fi
+          fi
+
+  unit-contract-and-synthetic-e2e:
+    needs: static-and-secret-hygiene
+    runs-on: ubuntu-latest
+    env:
+      TEST_DATABASE_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install project development dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Run unit, API-contract, synthetic E2E, and release-preflight tests
+        run: python -m pytest -q
+
+  staging-preflight-and-deploy:
+    needs:
+      - static-and-secret-hygiene
+      - unit-contract-and-synthetic-e2e
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+      || (github.event_name == 'workflow_dispatch' && inputs.deploy_staging
+      && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    env:
+      ENVIRONMENT: staging
+      DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DATABASE_URL }}
+      AUTH_JWT_ISSUER: ${{ vars.STAGING_OIDC_ISSUER_URL }}
+      AUTH_JWT_AUDIENCE: ${{ vars.STAGING_OIDC_AUDIENCE }}
+      AUTH_JWKS_URL: ${{ vars.STAGING_OIDC_JWKS_URL }}
+      CLAMAV_HOST: ${{ vars.STAGING_CLAMAV_HOST }}
+      CLAMAV_PORT: ${{ vars.STAGING_CLAMAV_PORT }}
+      SANCTIONS_PROVIDER_MODE: opensanctions
+      OPENSANCTIONS_BASE_URL: ${{ vars.STAGING_OPENSANCTIONS_BASE_URL }}
+      OPENSANCTIONS_API_KEY: ${{ secrets.STAGING_OPENSANCTIONS_API_KEY }}
+      FRAUD_PROVIDER_MODE: rest
+      FRAUD_PROVIDER_BASE_URL: ${{ vars.STAGING_FRAUD_PROVIDER_BASE_URL }}
+      FRAUD_PROVIDER_API_KEY: ${{ secrets.STAGING_FRAUD_PROVIDER_API_KEY }}
+      UBO_PROVIDER_MODE: rest
+      UBO_PROVIDER_BASE_URL: ${{ vars.STAGING_UBO_PROVIDER_BASE_URL }}
+      UBO_PROVIDER_API_KEY: ${{ secrets.STAGING_UBO_PROVIDER_API_KEY }}
+      NEON_STORAGE_BUCKET: ${{ vars.STAGING_STORAGE_BUCKET }}
+      AWS_ENDPOINT_URL_S3: ${{ vars.STAGING_S3_ENDPOINT_URL }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_S3_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_S3_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ vars.STAGING_S3_REGION }}
+      MODAL_TOKEN_ID: ${{ secrets.STAGING_MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.STAGING_MODAL_TOKEN_SECRET }}
+      STAGING_API_BASE_URL: ${{ vars.STAGING_API_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install project development dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Install Modal CLI
+        run: python -m pip install modal
+      - name: Require release commit to be on main
+        run: |
+          git fetch origin main
+          git merge-base --is-ancestor HEAD origin/main
+      - name: Verify required staging Modal secret names without reading values
+        run: |
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          expected = {
+              "aegis-app-config",
+              "aegis-rbac-keys",
+              "aegis-database",
+              "aegis-document-storage",
+          }
+          try:
+              result = subprocess.run(
+                  ["modal", "secret", "list", "--env", "staging", "--json"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              payload = json.loads(result.stdout)
+              found = set()
+
+              def visit(value):
+                  if isinstance(value, dict):
+                      for key, item in value.items():
+                          if key.lower() in {"name", "secret_name"} and isinstance(item, str):
+                              found.add(item)
+                          else:
+                              visit(item)
+                  elif isinstance(value, list):
+                      for item in value:
+                          visit(item)
+
+              visit(payload)
+              if expected.issubset(found):
+                  print("MODAL-SECRET-NAMES PASS")
+              else:
+                  print("MODAL-SECRET-NAMES FAIL")
+                  sys.exit(1)
+          except Exception:
+              print("MODAL-SECRET-NAMES FAIL")
+              sys.exit(1)
+          PY
+      - name: Run staging configuration pre-flight
+        run: python scripts/release_preflight.py --target staging
+      - name: Apply reviewed forward migrations to staging
+        run: |
+          if python -m alembic upgrade head > "$RUNNER_TEMP/staging-migration.log" 2>&1; then
+            echo "STAGING-MIGRATION PASS"
+          else
+            echo "STAGING-MIGRATION FAIL"
+            exit 1
+          fi
+      - name: Deploy to Modal staging environment
+        run: |
+          if modal deploy --env staging src/serving/modal_app.py > "$RUNNER_TEMP/modal-deploy.log" 2>&1; then
+            echo "MODAL-STAGING-DEPLOY PASS"
+          else
+            echo "MODAL-STAGING-DEPLOY FAIL"
+            exit 1
+          fi
+      - name: Verify deployed staging health and database readiness
+        run: >-
+          python scripts/release_preflight.py --target staging
+          --base-url "$STAGING_API_BASE_URL"
