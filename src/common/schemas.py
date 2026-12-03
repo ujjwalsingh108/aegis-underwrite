@@ -62,6 +62,7 @@ class MultimodalFraudMetrics(BaseModel):
 
     kyc_confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
     document_tampering_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    fraud_risk_score: float | None = Field(default=None, ge=0.0, le=1.0)
     synthetic_voice_probability: float | None = Field(
         default=None, ge=0.0, le=1.0,
     )
@@ -94,6 +95,7 @@ class ExtractedFinancialMetrics(BaseModel):
     pep_or_sanctions_hit: bool | None = None
     ubo_verified: bool | None = None
     fraud_metrics: MultimodalFraudMetrics
+    verification_complete: bool = False
 
     income_variance_pct: float = Field(..., description="Variance between stated and verified income.")
     anomaly_flags: list[str] = Field(default_factory=list)
@@ -676,10 +678,35 @@ class DecisionRecord(BaseModel):
     source_document_id: str | None = None
 
 
+class VerificationResultProvenance(BaseModel):
+    verification_result_id: str = Field(..., min_length=1, max_length=64)
+    provider_id: str = Field(..., min_length=1, max_length=128)
+    status: str = Field(..., min_length=1, max_length=32)
+    review_status: str = Field(..., min_length=1, max_length=32)
+    source_trust_level: Literal[
+        "UNTRUSTED", "SERVER_NORMALIZED", "SYSTEM_DETERMINISTIC"
+    ]
+    checked_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+class EvaluationProvenance(BaseModel):
+    policy_version: str = Field(..., min_length=1, max_length=64)
+    policy_effective_at: AwareDatetime
+    rules_hash: str = Field(..., pattern=r"^[a-f0-9]{64}$")
+    verification_results: dict[str, VerificationResultProvenance]
+    document_checksums: dict[str, str]
+    evaluated_at: AwareDatetime
+    evaluated_by: str = Field(..., min_length=1, max_length=128)
+    advisory_model_version: str | None = Field(default=None, max_length=128)
+
+
 class CaseEvaluation(BaseModel):
     evaluation_id: str
     snapshot_id: str
     record: DecisionRecord
+    provenance: EvaluationProvenance | None = None
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class DecisionPage(BaseModel):

@@ -200,8 +200,8 @@ def test_policy_is_ready_only_for_complete_fresh_trusted_unambiguous_results():
         ),
         (
             _result(VerificationType.FRAUD, VerificationStatus.UNAVAILABLE),
-            VerificationAssessmentStatus.BLOCKED,
-            "failed",
+            VerificationAssessmentStatus.PROVIDER_UNAVAILABLE,
+            "unavailable",
         ),
     ],
 )

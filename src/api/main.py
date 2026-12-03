@@ -17,7 +17,17 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -84,6 +94,7 @@ from src.engine.decision_store import (
     DocumentExtractionNotConfirmableError,
     DocumentExtractionNotFoundError,
     DocumentNotCleanError,
+    EvaluationIdempotencyConflictError,
     FraudMatchNonOverridableError,
     IdentityConflictError,
     IdentityLastAdminError,
@@ -107,8 +118,10 @@ from src.engine.kyc_local import (
 )
 from src.engine.orchestrator import (
     CaseAuthorizationError,
-    IndependentVerificationUnavailableError,
+    FinalizationUnavailableError,
     PipelineOrchestrator,
+    VerificationIncompleteError,
+    VerificationProviderUnavailableError,
     income_evidence_claim_values,
     income_evidence_references,
 )
@@ -244,6 +257,16 @@ async def case_conflict_handler(request: Request, exc: Exception) -> JSONRespons
     return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
+@app.exception_handler(EvaluationIdempotencyConflictError)
+async def evaluation_idempotency_conflict_handler(
+    request: Request, exc: EvaluationIdempotencyConflictError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": {"code": "evaluation_idempotency_conflict", "message": str(exc)}},
+    )
+
+
 @app.exception_handler(DocumentNotCleanError)
 async def document_not_clean_handler(request: Request, exc: DocumentNotCleanError) -> JSONResponse:
     return JSONResponse(
@@ -356,9 +379,51 @@ async def case_forbidden_handler(request: Request, exc: Exception) -> JSONRespon
     return JSONResponse(status_code=403, content={"detail": "Not authorized for this operation."})
 
 
-@app.exception_handler(IndependentVerificationUnavailableError)
-async def verification_unavailable_handler(request: Request, exc: Exception) -> JSONResponse:
-    return JSONResponse(status_code=503, content={"detail": str(exc)})
+@app.exception_handler(FinalizationUnavailableError)
+async def finalization_unavailable_handler(
+    request: Request, exc: FinalizationUnavailableError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": {
+                "code": "phase_11_finalization_unavailable",
+                "message": str(exc),
+            }
+        },
+    )
+
+
+@app.exception_handler(VerificationProviderUnavailableError)
+async def verification_provider_unavailable_handler(
+    request: Request, exc: VerificationProviderUnavailableError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": {
+                "code": "verification_provider_unavailable",
+                "message": str(exc),
+                "reason_codes": exc.reason_codes,
+            }
+        },
+    )
+
+
+@app.exception_handler(VerificationIncompleteError)
+async def verification_incomplete_handler(
+    request: Request, exc: VerificationIncompleteError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": {
+                "code": "verification_incomplete",
+                "message": str(exc),
+                "reason_codes": exc.reason_codes,
+            }
+        },
+    )
 
 
 def get_orchestrator(request: Request) -> PipelineOrchestrator:
@@ -1909,12 +1974,50 @@ async def get_case_snapshot(
 @app.post("/cases/{case_id}/evaluate", response_model=CaseEvaluation, tags=["cases"],
           dependencies=[Depends(enforce_rate_limit)])
 async def evaluate_case(
-    case_id: str, user: AuthenticatedUser = Depends(allow_underwriting),
+    http_request: Request,
+    case_id: str,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", min_length=1, max_length=128),
+    user: AuthenticatedUser = Depends(allow_underwriting),
     store: DecisionRepository = Depends(get_store),
     orchestrator: PipelineOrchestrator = Depends(get_orchestrator),
+    storage: DocumentObjectStorage | None = Depends(get_document_storage),
+    _mfa_user: AuthenticatedUser = Depends(require_mfa),
 ) -> CaseEvaluation:
     await _authorized_case(case_id, user, store)
-    return await orchestrator.evaluate_case(case_id, evaluated_by=user.user_id, role=user.role.value)
+
+    async def verify_document_integrity(document: StoredDocumentExtraction) -> None:
+        await _read_clean_document(document, storage, store, user, case_id=case_id)
+
+    try:
+        return await orchestrator.evaluate_case(
+            case_id,
+            evaluated_by=user.user_id,
+            role=user.role.value,
+            mfa_verified=user.mfa_verified,
+            idempotency_key=idempotency_key,
+            document_integrity_validator=verify_document_integrity,
+        )
+    except (VerificationIncompleteError, VerificationProviderUnavailableError) as exc:
+        await store.append_security_audit_event(
+            SecurityAuditEvent(
+                event_id=str(uuid.uuid4()),
+                event_type="CASE_EVALUATION_BLOCKED",
+                actor_user_id=user.user_id,
+                actor_role=user.role,
+                case_id=case_id,
+                target_id=case_id,
+                outcome=(
+                    "PROVIDER_UNAVAILABLE"
+                    if isinstance(exc, VerificationProviderUnavailableError)
+                    else "INCOMPLETE"
+                ),
+                mfa_verified=user.mfa_verified,
+                request_id=http_request.headers.get("X-Request-ID"),
+                metadata={"reason_codes": exc.reason_codes},
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        raise
 
 
 @app.get("/cases/{case_id}/evaluation", response_model=CaseEvaluation, tags=["cases"])
@@ -1943,7 +2046,7 @@ async def finalize_case(
         return await orchestrator.finalize_case(
             case_id, request, reviewed_by=user.user_id, role=user.role.value
         )
-    except IndependentVerificationUnavailableError:
+    except FinalizationUnavailableError:
         await store.append_security_audit_event(
             SecurityAuditEvent(
                 event_id=str(uuid.uuid4()),
@@ -1952,7 +2055,7 @@ async def finalize_case(
                 actor_role=user.role,
                 case_id=case_id,
                 target_id=case_id,
-                outcome="BLOCKED_INDEPENDENT_VERIFICATION",
+                outcome="BLOCKED_PHASE_11_NOT_IMPLEMENTED",
                 mfa_verified=user.mfa_verified,
                 request_id=http_request.headers.get("X-Request-ID"),
                 created_at=datetime.now(timezone.utc),

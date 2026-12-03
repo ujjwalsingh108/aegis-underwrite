@@ -6,8 +6,15 @@ Moved out of ``src/vision/parser.py`` so the JSON API does not depend on PDF lib
 income-variance maths lives in exactly one place.
 """
 
+import math
+
 from src.common.config import settings
-from src.common.schemas import ExtractedFinancialMetrics, MultimodalFraudMetrics
+from src.common.schemas import (
+    ConfirmedInputSnapshot,
+    ExtractedFinancialMetrics,
+    MultimodalFraudMetrics,
+)
+from src.common.verification_schemas import VerificationResult, VerificationType
 
 
 def income_variance_pct(stated_monthly_income: float, verified_monthly_income: float) -> float:
@@ -50,4 +57,54 @@ def build_verified_metrics(
         fraud_metrics=MultimodalFraudMetrics(),
         income_variance_pct=variance_pct,
         anomaly_flags=anomaly_flags,
+    )
+
+
+def build_case_verified_metrics(
+    snapshot: ConfirmedInputSnapshot,
+    results: list[VerificationResult],
+    required_types: tuple[VerificationType, ...],
+) -> ExtractedFinancialMetrics:
+    """Combine confirmed financial inputs with only the persisted, policy-cleared results."""
+    by_type = {result.verification_type: result for result in results}
+    kyc_result = by_type[VerificationType.KYC]
+    fraud_result = by_type[VerificationType.FRAUD]
+    non_ubo_entity = (
+        VerificationType.UBO not in required_types
+        and kyc_result.match_details.get("ubo_required") is False
+    )
+    fraud_score_value = fraud_result.normalization_metadata.get(
+        "fraud_risk_score", fraud_result.match_details.get("fraud_risk_score")
+    )
+    fraud_score = (
+        float(fraud_score_value)
+        if isinstance(fraud_score_value, (int, float))
+        and not isinstance(fraud_score_value, bool)
+        and math.isfinite(float(fraud_score_value))
+        and 0.0 <= float(fraud_score_value) <= 1.0
+        else None
+    )
+    metrics = build_verified_metrics(
+        stated_monthly_income=snapshot.application.stated_monthly_income,
+        verified_income=snapshot.application.verified_monthly_income,
+        detected_liabilities=(
+            snapshot.application.detected_monthly_liabilities
+            if snapshot.application.detected_monthly_liabilities is not None
+            else snapshot.application.total_monthly_debt
+        ),
+        verified_reserves=(
+            snapshot.application.verified_liquid_reserves
+            if snapshot.application.verified_liquid_reserves is not None
+            else snapshot.application.liquid_reserves
+        ),
+        verified_collateral_value=snapshot.application.verified_collateral_value,
+        supplied_flags=snapshot.application.anomaly_flags,
+    )
+    return metrics.model_copy(
+        update={
+            "pep_or_sanctions_hit": False,
+            "ubo_verified": non_ubo_entity or VerificationType.UBO in by_type,
+            "fraud_metrics": MultimodalFraudMetrics(fraud_risk_score=fraud_score),
+            "verification_complete": True,
+        }
     )

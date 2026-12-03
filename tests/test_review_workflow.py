@@ -9,7 +9,13 @@ from fastapi import Request
 from httpx import ASGITransport, AsyncClient
 
 from src.api.auth import AuthenticatedUser, get_current_user
-from src.api.main import _enqueue_verification_review, app, get_orchestrator, get_store
+from src.api.main import (
+    _enqueue_verification_review,
+    app,
+    get_document_storage,
+    get_orchestrator,
+    get_store,
+)
 from src.common.identity_schemas import SecurityAuditEvent, UserRole
 from src.common.schemas import (
     ApplicationCase,
@@ -81,6 +87,12 @@ class InMemoryReviewStore:
 
     async def get_case_snapshot(self, case_id: str) -> object | None:
         return self.snapshots.get(case_id)
+
+    async def list_latest_verification_results(self, case_id: str) -> list[VerificationResult]:
+        return []
+
+    async def case_has_protected_rejection(self, case_id: str) -> bool:
+        return False
 
     async def enqueue_review_queue_item(self, item: ReviewQueueItem) -> ReviewQueueItem:
         key = (item.case_id, item.source_key)
@@ -186,6 +198,7 @@ def in_process_app():
     app.dependency_overrides[get_orchestrator] = lambda: PipelineOrchestrator(
         store, llm_enabled=False
     )
+    app.dependency_overrides[get_document_storage] = lambda: None
     try:
         yield store
     finally:
@@ -310,7 +323,7 @@ async def test_bff_cookie_csrf_proxy_and_no_token_leak(in_process_app):
             headers={"X-CSRF-Token": csrf},
             json={},
         )
-        assert evaluation.status_code == 503
+        assert evaluation.status_code == 409
 
         logout = await client.post(
             "/bff/session/logout", headers={"X-CSRF-Token": csrf}, json={}

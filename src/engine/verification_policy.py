@@ -26,6 +26,7 @@ class VerificationAssessmentStatus(str, Enum):
     INCOMPLETE = "INCOMPLETE"
     NEEDS_REVIEW = "NEEDS_REVIEW"
     BLOCKED = "BLOCKED"
+    PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
 
 
 class UnsupportedVerificationJurisdictionError(ValueError):
@@ -41,6 +42,7 @@ class VerificationAssessment:
     ambiguous: tuple[VerificationType, ...] = ()
     failed: tuple[VerificationType, ...] = ()
     untrusted: tuple[VerificationType, ...] = ()
+    unavailable: tuple[VerificationType, ...] = ()
 
     @property
     def eligible(self) -> bool:
@@ -130,11 +132,15 @@ class VerificationPolicyService:
         ambiguous: list[VerificationType] = []
         failed: list[VerificationType] = []
         untrusted: list[VerificationType] = []
+        unavailable: list[VerificationType] = []
 
         for verification_type in required_checks:
             result = latest.get(verification_type)
             if result is None:
                 missing.append(verification_type)
+                continue
+            if result.status in {VerificationStatus.UNAVAILABLE, VerificationStatus.ERROR}:
+                unavailable.append(verification_type)
                 continue
             trusted = result.source_trust_level == SourceTrustLevel.SERVER_NORMALIZED or (
                 result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
@@ -172,14 +178,9 @@ class VerificationPolicyService:
             if result.checked_at > checked_at or result.expires_at <= checked_at:
                 stale.append(verification_type)
             cleared_potential = (
-                (
-                    verification_type in {VerificationType.SANCTIONS, VerificationType.PEP}
-                    and result.status == VerificationStatus.POTENTIAL_MATCH
-                    or verification_type == VerificationType.FRAUD
-                    and result.status == VerificationStatus.NEEDS_REVIEW
-                    or verification_type == VerificationType.UBO
-                    and result.status == VerificationStatus.NEEDS_REVIEW
-                )
+                result.status in {
+                    VerificationStatus.POTENTIAL_MATCH, VerificationStatus.NEEDS_REVIEW
+                }
                 and result.review_status == VerificationReviewStatus.CLEARED_BY_COMPLIANCE
             )
             if not cleared_potential and (result.status in {
@@ -195,7 +196,9 @@ class VerificationPolicyService:
             ):
                 failed.append(verification_type)
 
-        if missing:
+        if unavailable:
+            status = VerificationAssessmentStatus.PROVIDER_UNAVAILABLE
+        elif missing:
             status = VerificationAssessmentStatus.INCOMPLETE
         elif ambiguous or stale or untrusted:
             status = VerificationAssessmentStatus.NEEDS_REVIEW
@@ -211,6 +214,7 @@ class VerificationPolicyService:
             ambiguous=tuple(ambiguous),
             failed=tuple(failed),
             untrusted=tuple(untrusted),
+            unavailable=tuple(unavailable),
         )
 
     @staticmethod

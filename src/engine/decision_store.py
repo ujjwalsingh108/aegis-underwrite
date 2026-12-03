@@ -132,8 +132,13 @@ class DecisionRepository(Protocol):
     async def get_case_snapshot(self, case_id: str) -> ConfirmedInputSnapshot | None: ...
     async def list_case_snapshots(self, case_id: str) -> list[ConfirmedInputSnapshot]: ...
     async def mark_case_evaluated(self, case_id: str) -> None: ...
-    async def save_case_evaluation(self, case_id: str, evaluation: CaseEvaluation) -> None: ...
+    async def save_case_evaluation(
+        self, case_id: str, evaluation: CaseEvaluation, event: SecurityAuditEvent
+    ) -> CaseEvaluation: ...
     async def get_case_evaluation(self, case_id: str) -> CaseEvaluation | None: ...
+    async def get_case_evaluation_by_idempotency_key(
+        self, case_id: str, idempotency_key: str
+    ) -> CaseEvaluation | None: ...
     async def reopen_application_case(
         self, case_id: str, *, actor_user_id: str | None = None,
         actor_role: UserRole | None = None, mfa_verified: bool = False,
@@ -266,6 +271,10 @@ class VerificationRequestNotFoundError(Exception):
 
 class VerificationIdempotencyConflictError(Exception):
     """An idempotency key was reused with different request content."""
+
+
+class EvaluationIdempotencyConflictError(Exception):
+    """An evaluation idempotency key was reused for a different snapshot or policy."""
 
 
 class SanctionsMatchNonOverridableError(Exception):
@@ -544,7 +553,7 @@ class PostgresDecisionStore:
         except Exception:
             await self.aclose()
             raise
-        if version != "0010_human_review_workflow":
+        if version != "0011_versioned_evaluation_engine":
             await self.aclose()
             raise RuntimeError(
                 "PostgreSQL schema revision is not current; run `alembic upgrade head` "
@@ -1309,28 +1318,147 @@ class PostgresDecisionStore:
                 case_id, ApplicationCaseState.EVALUATED.value, now,
             )
 
-    async def save_case_evaluation(self, case_id: str, evaluation: CaseEvaluation) -> None:
+    async def save_case_evaluation(
+        self, case_id: str, evaluation: CaseEvaluation, event: SecurityAuditEvent
+    ) -> CaseEvaluation:
         async with self.pool.acquire() as conn, conn.transaction():
             case = await self._lock_case(conn, case_id)
-            if case.state != ApplicationCaseState.CONFIRMED:
-                raise ApplicationCaseStateError("Only a confirmed case can be evaluated.")
             now = datetime.now(timezone.utc)
             snapshot = await self._current_snapshot(conn, case, now)
             if evaluation.snapshot_id != snapshot.snapshot_id:
                 raise ApplicationCaseEvidenceError("Case inputs changed during evaluation.")
+            if evaluation.idempotency_key is not None:
+                existing = await conn.fetchrow(
+                    "SELECT evaluation::text AS evaluation FROM case_evaluations "
+                    "WHERE case_id = $1 AND idempotency_key = $2",
+                    case_id,
+                    evaluation.idempotency_key,
+                )
+                if existing is not None:
+                    saved = CaseEvaluation.model_validate_json(existing["evaluation"])
+                    if (
+                        saved.snapshot_id == evaluation.snapshot_id
+                        and saved.provenance is not None
+                        and evaluation.provenance is not None
+                        and saved.provenance.policy_version == evaluation.provenance.policy_version
+                        and saved.provenance.rules_hash == evaluation.provenance.rules_hash
+                    ):
+                        return saved
+                    raise EvaluationIdempotencyConflictError(
+                        "Idempotency key is already associated with a different case evaluation."
+                    )
+            if case.state == ApplicationCaseState.EVALUATED:
+                existing = await conn.fetchrow(
+                    "SELECT evaluation::text AS evaluation FROM case_evaluations "
+                    "WHERE snapshot_id = $1",
+                    snapshot.snapshot_id,
+                )
+                if existing is not None:
+                    saved = CaseEvaluation.model_validate_json(existing["evaluation"])
+                    if (
+                        saved.idempotency_key == evaluation.idempotency_key
+                        and saved.provenance is not None
+                        and evaluation.provenance is not None
+                        and saved.provenance.policy_version == evaluation.provenance.policy_version
+                        and saved.provenance.rules_hash == evaluation.provenance.rules_hash
+                    ):
+                        return saved
+                raise ApplicationCaseStateError(
+                    "The active snapshot already has an evaluation with a different request key."
+                )
+            if case.state != ApplicationCaseState.CONFIRMED:
+                raise ApplicationCaseStateError("Only a confirmed case can be evaluated.")
+            if not event.mfa_verified:
+                raise ApplicationCaseStateError("Fresh MFA is required to persist an evaluation.")
+            if evaluation.provenance is None:
+                raise ApplicationCaseEvidenceError("Evaluation provenance is required.")
+            if await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM case_protected_rejections WHERE case_id = $1)",
+                case_id,
+            ):
+                raise ApplicationCaseEvidenceError("A protected rejection blocks case evaluation.")
+
+            for verification_type, reference in evaluation.provenance.verification_results.items():
+                latest_result = await conn.fetchrow(
+                    """
+                    SELECT verification_result_id, status, review_status, expires_at
+                    FROM verification_results
+                    WHERE case_id = $1 AND verification_type = $2
+                    ORDER BY checked_at DESC, result_sequence DESC
+                    LIMIT 1 FOR SHARE
+                    """,
+                    case_id,
+                    verification_type,
+                )
+                if (
+                    latest_result is None
+                    or latest_result["verification_result_id"] != reference.verification_result_id
+                    or latest_result["status"] != reference.status
+                    or latest_result["review_status"] != reference.review_status
+                    or latest_result["expires_at"] <= now
+                ):
+                    raise ApplicationCaseEvidenceError(
+                        f"The latest {verification_type} result changed during evaluation."
+                    )
+
+            document_rows = await conn.fetch(
+                """
+                SELECT d.document_id, d.sha256_checksum
+                FROM case_documents c
+                JOIN document_extractions d ON d.document_id = c.document_id
+                WHERE c.case_id = $1
+                ORDER BY d.document_id
+                FOR SHARE OF d
+                """,
+                case_id,
+            )
+            current_checksums = {
+                row["document_id"]: row["sha256_checksum"] for row in document_rows
+            }
+            if current_checksums != evaluation.provenance.document_checksums:
+                raise ApplicationCaseEvidenceError(
+                    "Linked document checksums changed during evaluation."
+                )
             await conn.execute(
-                "INSERT INTO case_evaluations VALUES ($1, $2, $3::jsonb)",
-                snapshot.snapshot_id, evaluation.evaluation_id, evaluation.model_dump_json(),
+                """
+                INSERT INTO case_evaluations (
+                    snapshot_id, evaluation_id, evaluation, case_id, policy_version,
+                    rules_hash, idempotency_key
+                ) VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7)
+                """,
+                snapshot.snapshot_id,
+                evaluation.evaluation_id,
+                evaluation.model_dump_json(),
+                case_id,
+                evaluation.provenance.policy_version if evaluation.provenance else "legacy-unversioned",
+                evaluation.provenance.rules_hash if evaluation.provenance else "",
+                evaluation.idempotency_key,
             )
             if evaluation.record.memo.decision == UnderwritingDecision.REJECT_FRAUD:
                 await conn.execute(
                     "INSERT INTO case_protected_rejections (case_id) VALUES ($1) "
                     "ON CONFLICT (case_id) DO NOTHING", case_id,
                 )
+            if evaluation.record.memo.decision == UnderwritingDecision.MANUAL_REVIEW:
+                await self._insert_review_queue_item(conn, build_review_queue_item(
+                    case_id=case_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    item_type=ReviewItemType.POLICY_EXCEPTION,
+                    priority=ReviewPriority.HIGH,
+                    source_key=f"evaluation:{evaluation.evaluation_id}:policy-exception",
+                    reason_codes=[
+                        "POLICY_REQUIRES_MANUAL_REVIEW",
+                        evaluation.record.decision_rule,
+                    ],
+                    initiated_by_user_id=evaluation.record.decided_by,
+                    now=now,
+                ))
+            await self._insert_audit_event(conn, event)
             await conn.execute(
                 "UPDATE application_cases SET state = $2, updated_at = $3 WHERE case_id = $1",
                 case_id, ApplicationCaseState.EVALUATED.value, now,
             )
+            return evaluation
 
     async def get_case_evaluation(self, case_id: str) -> CaseEvaluation | None:
         raw = await self.pool.fetchval(
@@ -1339,6 +1467,17 @@ class PostgresDecisionStore:
             "JOIN case_evaluations e ON e.snapshot_id = s.snapshot_id "
             "WHERE c.case_id = $1 AND c.state = $2 AND s.expires_at > $3",
             case_id, ApplicationCaseState.EVALUATED.value, datetime.now(timezone.utc),
+        )
+        return CaseEvaluation.model_validate_json(raw) if raw else None
+
+    async def get_case_evaluation_by_idempotency_key(
+        self, case_id: str, idempotency_key: str
+    ) -> CaseEvaluation | None:
+        raw = await self.pool.fetchval(
+            "SELECT evaluation::text FROM case_evaluations "
+            "WHERE case_id = $1 AND idempotency_key = $2",
+            case_id,
+            idempotency_key,
         )
         return CaseEvaluation.model_validate_json(raw) if raw else None
 
@@ -1561,10 +1700,9 @@ class PostgresDecisionStore:
         self, result: VerificationResult
     ) -> VerificationResult:
         async with self._verification_transaction() as conn:
-            if result.verification_type in {
-                VerificationType.SANCTIONS, VerificationType.FRAUD, VerificationType.UBO,
-            }:
-                await self._lock_case(conn, result.case_id)
+            # Evaluation locks the case row while consuming the latest results. Serialize every
+            # result type against that gate so a new provider result cannot race persistence.
+            await self._lock_case(conn, result.case_id)
             request = await conn.fetchrow(
                 """
                 SELECT verification_type,

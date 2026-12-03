@@ -5,10 +5,11 @@ Repository: `aegis-underwrite`
 Assessment scope: tracked application source, tests, configuration templates, deployment definitions,
 current local configuration presence (values withheld), and read-only Modal app inventory.
 
-> **Verdict: not production-ready and not end-to-end usable for underwriting.** The current
-> API deliberately blocks eligible case evaluation and finalization with HTTP 503 because no
-> complete independent KYC, sanctions/PEP, fraud, and UBO verification setup is available. The user
-> interface now includes a server-rendered reviewer console and same-origin BFF, but deployed
+> **Verdict: not production-ready and not end-to-end usable for underwriting.** Case evaluation
+> now requires fresh, trusted, cleared verification results and blocks incomplete cases with
+> HTTP 409 or unavailable providers with HTTP 503. No live independent verification providers
+> have been validated, and Phase 11 finalization remains explicitly blocked with HTTP 503. The
+> user interface includes a server-rendered reviewer console and same-origin BFF, but deployed
 > browser usability has not been validated. A deployed Modal app is listed, but that does not
 > verify its code version, required secrets, health, storage, GPU workers, retention job, or
 > complete workflow.
@@ -129,7 +130,8 @@ and zero-row cleanup therefore could not be verified; do not treat the migration
 Local extraction/reconciliation tests pass, repository Ruff and mypy pass, and the one-time full
 suite is blocked by PostgreSQL DNS failures. Phase 9 implementation is now present in source;
 its database migration and integration remain unverified. The unconditional verification gate
-remains active: `evaluate` and `finalize` return HTTP 503. Phases 10–11 remain pending.
+was still unconditional at Phase 8 close, when `evaluate` and `finalize` returned HTTP 503;
+Phases 10–11 had not yet started.
 
 ### Phase 9 implementation update
 
@@ -156,8 +158,36 @@ are therefore unverified; do not treat `0009` or `0010` as applied.
 Phase 9 local validation: review/BFF in-process tests **4 passed, 1 deselected**; focused queue
 scope/fail-closed API tests **2 passed, 58 deselected**; `python -m ruff check src tests`
 **All checks passed**; `python -m mypy src` **Success: no issues found in 44 source files**.
-The full-suite result is recorded in the validation table after its single final run. Phase 10 has
-not started.
+The full-suite result is recorded in the validation table after its single final run.
+
+### Phase 10 implementation update
+
+The case evaluation path now uses an immutable `PolicyRegistry` (`in-retail-credit-v1.0.0`) with
+a canonical SHA-256 rules hash, policy effective time, stable decision-rule identifiers, configured
+credit thresholds, and income-policy constants. Evaluation requires fresh MFA, an active confirmed
+snapshot, linked clean and unexpired documents whose bytes pass checksum verification, no
+protected-rejection lock, and the latest trusted, fresh, cleared KYC, sanctions, PEP, fraud, and
+conditionally UBO results. Verified KYC entity classification is required to omit UBO only for an
+`INDIVIDUAL` or `HUF`. Missing, stale, failed, untrusted, matched, protected, or unreviewed results
+fail closed with HTTP 409 and reason codes; provider `UNAVAILABLE`/`ERROR` returns HTTP 503. The
+deterministic pipeline receives confirmed financial inputs and persisted verification results only.
+
+Evaluations persist policy/rules identity, required verification result IDs and status/trust
+metadata, document checksums, evaluation time/actor, and advisory model version. Optional
+`Idempotency-Key` replay returns the persisted evaluation without rerunning rules or the advisory;
+reusing a key for another snapshot or policy returns HTTP 409. Evaluation persistence, its
+`CASE_EVALUATED` audit event, protected-fraud marker, and any `POLICY_EXCEPTION` review item are
+transactional. If the optional LLM advisory fails or returns invalid output, a deterministic
+approve/conditional outcome is escalated to `MANUAL_REVIEW`; a deterministic rejection is
+preserved. Migration `0011_versioned_evaluation_engine` adds case/policy/idempotency metadata and
+a partial unique idempotency index while backfilling legacy evaluations.
+
+Phase 11 is not started: finalization remains explicitly unavailable with HTTP 503 through
+`FinalizationUnavailableError`; human review resolution cannot bypass this gate. The source
+Alembic graph now has sole head `0011_versioned_evaluation_engine`. The configured PostgreSQL
+hostname still fails DNS resolution, so migration application, database-backed lifecycle/API
+tests, actual database revision, and all-table zero-row status remain unverified. Focused
+evaluation/policy/guardrail tests currently pass; final validation results are recorded below.
 
 ## 1. Executive Summary
 
@@ -182,23 +212,26 @@ not started.
 
 ### Verified blockers
 
-1. `PipelineOrchestrator._require_independent_verification()` always raises
-   `IndependentVerificationUnavailableError`. `evaluate_case()` and `finalize_case()` call it
-   before performing or persisting their work. Valid eligible cases therefore receive HTTP 503
-   for all roles, including ADMIN. Evaluation requests failing earlier evidence checks can receive
-   409 instead. The gate is explicit code, not an observed provider outage.
-2. Caller-controlled verification trust: **resolved in the Phase 1 implementation update.**
+1. Case evaluation now runs only after MFA, snapshot/document integrity, protected-rejection, and
+   fresh trusted verification gates pass. Missing, stale, failed, untrusted, matched, or
+   unreviewed results return structured HTTP 409; provider `UNAVAILABLE`/`ERROR` returns
+   structured HTTP 503. No live independent provider has been verified, so no production case
+   is currently expected to pass these gates.
+2. Case finalization remains explicitly disabled for Phase 11 and returns HTTP 503 through
+   `FinalizationUnavailableError`, regardless of reviewer role. A review-queue resolution does
+   not change verification results or bypass the finalization gate.
+3. Caller-controlled verification trust: **resolved in the Phase 1 implementation update.**
    The API schema rejects caller-supplied KYC/tampering scores, PEP/sanctions/UBO flags, and
    result claims; the metrics builder does not consume caller-supplied verification values.
    No independent provider is configured.
-3. A server-rendered reviewer console and same-origin BFF are now present in `src/ui/`; the
+4. A server-rendered reviewer console and same-origin BFF are now present in `src/ui/`; the
    in-process workflow is tested, but no deployed/browser end-to-end validation has been run.
-4. The live vision worker was called with synthetic content in an earlier observed check. It
+5. The live vision worker was called with synthetic content in an earlier observed check. It
    quoted the visible amounts and currency but returned null for the amounts and page numbers.
    The local source now has stronger decoding/parsing and smoke-test assertions, but the
    deployed app's code version is not established by the read-only app listing. Do not equate
    that local code with deployed behavior.
-5. The local `.env` was checked without displaying values: environment is `development`, database
+6. The local `.env` was checked without displaying values: environment is `development`, database
    and object-storage settings are present, and LLM review is enabled. Presence is not
    connectivity or production validation. Modal lists one deployed `aegis-underwrite` app with
    zero active tasks; no endpoint, secrets, database, storage, or new GPU health check was
@@ -233,8 +266,15 @@ not started.
 | Phase 9: `.venv\Scripts\python.exe -m pytest -q` | **186 passed, 11 failed, 88 errors** (59.67 s) | All 11 migration-test failures and 88 DB-backed fixture errors stemmed from PostgreSQL DNS resolution (`socket.gaierror`, `getaddrinfo failed`); no DB-backed validation is claimed. |
 | Phase 9: `python -m ruff check src tests` | **All checks passed!** | Final repository lint command. |
 | Phase 9: `python -m mypy src` | **Success: no issues found in 44 source files** | Mypy notes that untyped function bodies are not checked by default. |
-| Phase 9 local Alembic graph: `python -m alembic heads` | **`0010_human_review_workflow` is the sole head** | Confirms the source revision graph only; it does not confirm the database revision. |
+| Phase 9 local Alembic graph: `python -m alembic heads` | **`0010_human_review_workflow` was the sole head** | Historical source graph check; the Phase 10 source graph advances this to `0011_versioned_evaluation_engine`. |
 | Phase 9 Alembic upgrade, migration lifecycle and test-row cleanup | **Not verified** | `alembic upgrade head` failed before connecting because the configured PostgreSQL hostname did not resolve; database revision and table row counts are unknown. |
+| Phase 10 focused: evaluation/policy/guardrail and mocked API tests | **38 passed** | In-process gates, policy hashes/UBO classification, idempotency, MFA, audit, document-integrity callback and Phase 11 503; no PostgreSQL. |
+| Phase 10 BFF regression after updating the evaluation contract | **1 passed** | The test now expects fail-closed HTTP 409 for missing verification results; BFF session/CSRF flow remains functional. |
+| Phase 10: `python -m ruff check src tests` | **All checks passed** | Latest source-and-test lint result before final validation. |
+| Phase 10: `python -m mypy src` | **Success: no issues found in 45 source files** | Does not validate PostgreSQL runtime behavior. |
+| Phase 10 local Alembic graph: `python -m alembic history` | **`0011_versioned_evaluation_engine` is the sole head** | Source migration chain only; it does not confirm that the database is migrated. |
+| Phase 10: `python -m pytest -q` | **195 passed, 13 failed, 88 errors** (91.74 s) | PostgreSQL DNS failure (`socket.gaierror`, `getaddrinfo failed`) caused 12 migration/startup failures and 88 DB-backed fixture errors. One BFF assertion still expected Phase 9's HTTP 503; updated to Phase 10's HTTP 409 afterward and verified with the focused test above. Full suite was run once; not rerun after the focused test-only correction. |
+| Phase 10 Alembic migration and database row cleanup | **Not verified** | PostgreSQL name resolution failed before connection; no database revision or table row counts are claimed. |
 | Local environment configuration | Presence checks only | No values, URLs, key lengths, or secrets are printed in this report. Does not prove service reachability. |
 | Modal `app list` | One app reported deployed; zero active tasks | Does not establish serving URL health, deployed commit, attached secret contents, or worker readiness. |
 | Deployed vision output | Earlier synthetic invocation returned evidence/currency but null values and pages | A failed extraction check; not a deployment-wide test. |
@@ -291,13 +331,14 @@ The current case workflow is intended to be:
 4. Render pages, request Vision candidates, persist candidate metadata and the original file.
 5. Let a reviewer inspect the original and manually enter structured application and income data.
 6. Confirm an INR-only, expiring input snapshot and run deterministic income-policy checks.
-7. Evaluate the snapshot through the underwriting rules and optional LLM advisory.
-8. Have a human reviewer finalize a record into the durable decision ledger.
+7. Evaluate only after fresh MFA, document integrity, protected-rejection, and required
+   verification-result gates pass; bind the rules result to the snapshot and policy version.
+8. Finalize only after the remaining Phase 11 reviewer controls are implemented.
 
-Steps 1-6 are implemented in code, subject to database/storage configuration and human actions.
-Step 7 is intentionally blocked before rule evaluation by the independent-verification gate.
-Step 8 is likewise blocked for eligible cases. The frontend needed to operate the workflow is
-absent.
+Steps 1-7 are implemented in source, subject to database/storage configuration, trusted provider
+results, and human actions. Evaluation returns structured 409/503 responses when a gate fails.
+Step 8 remains explicitly blocked with HTTP 503; Phase 11 has not started. The reviewer console
+and BFF are implemented in source but have not been deployed or browser-validated.
 
 ## 4. Existing Architecture
 
@@ -407,10 +448,11 @@ flowchart TB
 | Authentication | `src/api/auth.py` | Validates required JWT signature/claims, OIDC JWKS or local/test HS256, user active status, email binding, MFA claims/freshness, and JTI revocation. External IdP/JWKS configuration is not installed here. |
 | Authorization | `src/api/main.py` | Roles come from the individual `users` record; underwriters/senior underwriters are case-owner scoped, auditors are read-only, and ADMIN access is individually attributed. |
 | Request hardening | `src/api/middleware.py` | Request IDs, token-free JSON request logs, security headers, and in-process sliding-window rate limiting keyed by individual `user_id`. The limiter is per container, not a global cap. |
-| Case workflow | `src/api/main.py`, `src/engine/orchestrator.py` | Draft, evidence upload/link, confirmation, evaluation, finalization and reopen routes. Evaluation and finalization are blocked by an unconditional verification exception. |
+| Case workflow | `src/api/main.py`, `src/engine/orchestrator.py` | Draft, evidence upload/link, confirmation, gated versioned evaluation, Phase 11-blocked finalization and reopen routes. Evaluation requires fresh MFA, valid linked documents, no protected lock, and current trusted verification results. |
 | Income policy | `src/engine/income_policy.py` | Deterministic salary and business calculations based on reviewer-submitted typed evidence. Checks dates, source references, bank credits, years, and certain thresholds; confirmation now reconciles cited table/correction values where available, while mismatches remain uncorroborated. |
-| Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall. Uses request-provided metrics; no independently verified KYC/fraud/sanctions facts currently reach it through the blocked case endpoint. |
-| Advisory guardrail | `src/engine/guardrails.py` | Treats deterministic rules as binding; an LLM can only escalate an otherwise positive outcome to manual review. Not called by the case path because evaluation stops at the verification gate. |
+| Credit rules | `src/engine/ratio_calculator.py`, `src/engine/pipeline.py`, `src/engine/verification.py` | DTI/DSCR/LTV/liquidity calculations and ordered decision waterfall receive confirmed snapshot values plus persisted, gate-cleared verification results; caller-provided verification flags are not consumed. |
+| Policy registry | `src/engine/policy_registry.py` | Immutable active version/effective time, canonical JSON rules and SHA-256 hash; includes threshold and income-policy constants and applies the verified-KYC entity rule for conditional UBO. |
+| Advisory guardrail | `src/engine/guardrails.py` | Deterministic results are binding; completed advisory can only escalate, and failed/invalid advisory sends positive deterministic outcomes to `MANUAL_REVIEW`. Rejections remain unchanged. |
 | Vision extraction | `src/serving/vision_engine.py`, `src/vision/candidate_parsing.py` | Qwen2-VL receives pages only after successful scan and promotion to `verified/`; financial candidates and identity evidence now carry document/checksum/page/extractor provenance and remain unverified. The deployed synthetic result check failed in the observed invocation. |
 | Local KYC | `src/engine/kyc_local.py`, `src/api/main.py` | Deterministic PAN/entity classification and cross-document consistency checks on clean identity evidence; it does not perform registry verification. The authenticated KYC trigger persists results and entity/UBO metadata. |
 | Sanctions / PEP | `src/engine/sanctions_pep.py`, `src/api/main.py` | OpenSanctions HTTP adapter and compliance triage; local mode uses synthetic test entries, not an actual screening list. No live provider verified. |
@@ -418,7 +460,7 @@ flowchart TB
 | PDF parsing and evidence | `src/vision/parser.py`, `src/vision/document_service.py` | Active clean uploads extract per-page PDF text, structured tables/cells and image/scanned-page OCR; Tesseract is used when available, otherwise an offline no-op OCR adapter. Text, tables and Vision candidates persist provenance as unverified evidence. |
 | Malware scanning | `src/vision/scanner.py`, `src/vision/document_service.py` | Built-in heuristic scanning in development/test; ClamAV TCP INSTREAM when configured. Uploads remain quarantined and are not parsed on infected, error, or unavailable outcomes. No production ClamAV host is configured or verified. |
 | Object storage | `src/vision/document_service.py` | Private S3-compatible storage, `quarantine/` then `verified/`, AES256 SSE request, path-safe keys, checksum-gated reads, and cleanup of either prefix. No deployed connectivity or access-policy test was run. |
-| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup expects Alembic head `0010_human_review_workflow`; schema mutation is a deployment migration step. The configured database revision could not be verified because its host failed DNS resolution. |
+| Database | `src/engine/decision_store.py` | PostgreSQL only. No SQLite fallback. Startup expects Alembic head `0011_versioned_evaluation_engine`; migration `0011` backfills case identity for legacy evaluations and adds policy/idempotency metadata. The configured DB revision remains unverified because its host failed DNS resolution. |
 | Logging | `src/common/logger.py`, `src/serving/vllm_engine.py` | Structured redaction of sensitive fields, Bearer/S3 query credentials, Indian PAN/Aadhaar-like identifiers; vLLM schema failures log metadata only, not generated output. |
 | Final decision ledger and security audit | `decisions`, `security_audit_events` | Decisions remain JSONB records; security events are transactionally appended and DB triggers reject update/delete. Final records are not included in the 90-day snapshot cleanup. |
 | Frontend and BFF | `src/ui/dashboard.py`, `src/ui/bff.py` | Server-rendered authenticated reviewer console and same-origin BFF support case, evidence, correction, confirmation, verification and queue workflows. Sessions are process-local; no deployed/browser end-to-end validation has been run. |
@@ -438,7 +480,10 @@ sequenceDiagram
     participant DB as PostgreSQL
     participant Store as Private object storage
     participant Vision as Modal Qwen2-VL
+    participant Verify as Verification and evidence gate
     participant Orch as PipelineOrchestrator
+    participant Rules as Versioned deterministic engine
+    participant LLM as Optional vLLM advisory
 
     Reviewer->>BFF: Submit case workflow action
     BFF->>API: Authorization: Bearer JWT
@@ -466,14 +511,27 @@ sequenceDiagram
 
     BFF->>API: POST /cases/{id}/evaluate
     API->>Orch: evaluate_case
-    Orch->>DB: Read active snapshot
-    Orch-->>API: IndependentVerificationUnavailableError
-    API-->>BFF: 503; no rules, LLM or evaluation persistence
+    Orch->>DB: Read active snapshot and latest verification results
+    Orch->>Store: Re-read linked clean document bytes and verify checksums
+    Orch->>Verify: Check freshness, trust, clearance, entity-specific UBO and protected locks
+    alt Missing / stale / failed / untrusted / unreviewed evidence
+        Verify-->>API: Structured 409 with reason codes
+    else Required provider unavailable or errored
+        Verify-->>API: Structured 503 with reason codes
+    else All preconditions pass
+        Orch->>Rules: Confirmed metrics + persisted results + active policy version
+        Rules-->>Orch: Deterministic recommendation and reasons
+        opt Advisory enabled
+            Orch->>LLM: Non-binding advisory
+            LLM-->>Orch: Schema-validated result or safe failure
+        end
+        Orch->>DB: Persist evaluation provenance, audit and policy-exception queue item
+        API-->>BFF: Versioned CaseEvaluation
+    end
 
     BFF->>API: POST /cases/{id}/finalize
     API->>Orch: finalize_case
-    Orch->>DB: Read evaluation and snapshot
-    Orch-->>API: IndependentVerificationUnavailableError
+    Orch-->>API: FinalizationUnavailableError (Phase 11)
     API-->>BFF: 503; no decision ledger insert
 ```
 
@@ -490,10 +548,13 @@ flowchart TD
     SNAPSHOT[Persist INR snapshot; CONFIRMED]
     STATE{Current snapshot and valid case state?}
     EVAL[POST evaluate]
-    GATE[Unconditional independent-verification gate]
-    RESULT503[HTTP 503; no evaluation written]
+    GATE[Fresh verification, document integrity, MFA and protected-lock gates]
+    RESULT409[HTTP 409; required result/evidence incomplete]
+    RESULT503[HTTP 503; provider unavailable]
+    RULES[Versioned deterministic evaluation]
+    STORE[Persist provenance + evaluation audit + review exception]
     FINAL[POST finalize]
-    FINALGATE[Same verification gate]
+    FINALGATE[Phase 11 finalization guard]
     FINAL503[HTTP 503; no final decision written]
     GET[GET /ready; PostgreSQL ping only]
     ENDPOINT[GET prior evaluation/decision if present]
@@ -501,9 +562,12 @@ flowchart TD
     START --> CREATE --> UPLOAD --> PERSIST --> INSPECT --> CONFIRM --> SNAPSHOT
     SNAPSHOT --> STATE
     STATE -->|no; invalid state/evidence| CONFLICT[HTTP 409 or applicable 404/410]
-    STATE -->|yes| EVAL --> GATE --> RESULT503
-    RESULT503 --> STOP[No new evaluation; workflow cannot advance]
-    PRIOR[Previously stored evaluation and active snapshot, if present] --> FINAL
+    STATE -->|yes| EVAL --> GATE
+    GATE -->|incomplete / stale / match / untrusted| RESULT409
+    GATE -->|provider unavailable / error| RESULT503
+    GATE -->|complete and eligible| RULES --> STORE
+    STORE --> PRIOR[Persisted evaluation bound to snapshot and policy]
+    PRIOR --> FINAL
     FINAL --> FINALGATE --> FINAL503
     GET -->|does not verify vision/storage/providers| ENDPOINT
 ```
@@ -515,9 +579,9 @@ flowchart TD
 | Authentication | Individual OIDC/JWT dependency on protected routes | Signed Bearer claims are validated; `sub` resolves to an active DB identity and DB role. MFA enrollment and JTI revocation are checked server-side. | Missing/malformed/expired/revoked tokens return 401; role and MFA failures return 403. Staging/production require HTTPS issuer/JWKS and reject HS256/static keys. |
 | Create case | `POST /cases` | `applicant_id`; inserts `DRAFT` case row. | Database errors propagate to the generic 500 boundary. |
 | Upload/link | `POST /cases/{id}/documents` | Multipart PDF/PNG/JPEG; render pages; synchronous Modal vision call; candidate JSON in PostgreSQL; original bytes in private object storage; case-document association in PostgreSQL. | Storage absent -> 503. Oversize/page-limit -> 413. Unsupported -> 415. Invalid -> 422. Vision timeout -> 504; other vision failure -> 502. Upload is not an asynchronous job. |
-| Confirm evidence | `POST /cases/{id}/confirm` | Reviewer submits INR application values and typed salary/business evidence. API confirms linked source pages; it does not compare amounts to document contents. Income policy calculates the eligible amount; PostgreSQL stores a 90-day snapshot. | Invalid/missing/conflicting evidence -> 409. Direct caller overrides are rejected; an approved, unexpired maker-checker request is required for an income override. |
-| Evaluate | `POST /cases/{id}/evaluate` | Requires an active snapshot with income result, then calls the unconditional independent-verification guard. | No active snapshot or state/evidence errors can be 409; a valid eligible case reaches the guard and returns 503. No deterministic evaluation or LLM call is performed. |
-| Review/finalize | `POST /cases/{id}/finalize` | MFA and case ownership/role checks run before reading an evaluation bound to the current snapshot. | Missing/stale evaluation/state -> 409; otherwise the same gate raises 503 before final decision persistence. ADMIN has no bypass. |
+| Confirm evidence | `POST /cases/{id}/confirm` | Reviewer submits INR application values and typed salary/business evidence. API validates linked source pages/tables/corrections and reconciles cited amounts; uncorroborated claims remain labeled. Income policy calculates the eligible amount; PostgreSQL stores a 90-day snapshot. | Invalid/missing/conflicting evidence -> 409. Direct caller overrides are rejected; an approved, unexpired maker-checker request is required for an income override. |
+| Evaluate | `POST /cases/{id}/evaluate` | Requires fresh MFA, active snapshot, exact linked clean/unexpired documents with checksum-verified bytes, no protected lock, and latest fresh/trusted/cleared verification results. Applies immutable policy and persists result provenance, audit, and manual-review queue item transactionally. | Missing/stale/failed/matched/untrusted/unreviewed results or invalid evidence -> structured 409; provider UNAVAILABLE/ERROR -> structured 503. Optional `Idempotency-Key` replays the saved evaluation; conflicting reuse -> 409. |
+| Review/finalize | `POST /cases/{id}/finalize` | Route authorization/MFA run; orchestrator immediately applies the distinct Phase 11 finalization guard. | HTTP 503 until Phase 11 is implemented. No final decision is inserted, regardless of role or review-queue resolution. |
 | Read prior evaluation | `GET /cases/{id}/evaluation` | Reads an evaluation stored against the active snapshot, if any. | A previously persisted evaluation can still be returned. Clients must not treat it as verified solely because this read succeeds. |
 | Cleanup | Modal daily 02:00 UTC function | Deletes expired snapshots (and cascading evaluations), then expired object files and candidate metadata. | If object storage is absent it raises after snapshot cleanup. An object deletion/database error can fail the run; no durable retry queue or per-item dead-letter handling is defined. |
 
@@ -532,8 +596,8 @@ DRAFT -> EVIDENCE_UPLOADED -> CONFIRMED -> EVALUATED -> FINALIZED
 
 The repository permits evidence changes only in `DRAFT`/`EVIDENCE_UPLOADED`; reopening
 `CONFIRMED`/`EVALUATED` clears the active snapshot and returns to a draft/evidence state.
-Cases with a protected fraud rejection cannot be reopened. `FINALIZED` is terminal. A blocked
-evaluation does not advance the case to `EVALUATED`.
+Cases with a protected fraud rejection cannot be reopened. `FINALIZED` is terminal. An evaluation blocked by gates does not advance the case to `EVALUATED`; successful evaluation
+does. Finalization remains unavailable and cannot advance the case to `FINALIZED`.
 
 ## 7. Data and Persistence Architecture
 
@@ -550,7 +614,7 @@ evaluation does not advance the case to `EVALUATED`.
 | `verification_requests`, `verification_results`, `verification_history` | Case-bound verification requests, normalized results and status history. | KYC, sanctions/PEP and fraud include idempotency, freshness and provenance. |
 | `review_queue_items` | Case/snapshot-bound review items, evidence references, assignment, SLA, resolution and initiating actor. | Migration `0010`; enqueue idempotency is enforced per case/source trigger. Queue resolution does not mutate verification results. |
 | `users`, `revoked_tokens`, `maker_checker_requests`, `security_audit_events` | Identity, revocations, maker-checker workflow and security audit. | Audit events reject row updates/deletes. |
-| `case_evaluations` | Evaluation JSON and evaluation ID keyed by snapshot ID. | Cascades with the snapshot. |
+| `case_evaluations` | Evaluation JSON and ID, case ID, policy version/rules hash, optional idempotency key, keyed by snapshot ID. Evaluation JSON includes verification/document provenance and advisory version. | Migration `0011`; partial unique `(case_id, idempotency_key)` when the key is present; cascades with snapshot/case. |
 | `case_protected_rejections` | Case IDs that cannot be reopened after fraud rejection or a sanctions match; includes protection type and reason. | Case-level protected marker; cascades with case deletion. |
 | `verification_triage_records` | Compliance reviewer, decision, rationale, MFA and result reference. | Created by migration `0006`; case/result foreign keys. |
 | `decisions` | Final `DecisionRecord` JSONB plus indexed application, decision, actor and timestamp columns. | Not removed by snapshot/document retention job; therefore decision content is retained indefinitely by application logic. |
@@ -562,9 +626,9 @@ Logs supplement but do not replace durable audit records.
 
 ### 7.2 Database transactions and consistency
 
-- Startup opens an asyncpg pool and verifies Alembic head `0010_human_review_workflow`;
+- Startup opens an asyncpg pool and verifies Alembic head `0011_versioned_evaluation_engine`;
   schema changes are applied separately and no startup DDL runs.
-- Linking, confirmation, evaluation persistence, reopening, finalization, and cleanup operations
+- Linking, confirmation, gated evaluation persistence, reopening, finalization, and cleanup operations
   use PostgreSQL transactions and row locks for relevant case/document rows.
 - Document bytes are first written to `quarantine/` and metadata is inserted as `PENDING`. Scanner
   status and checksum metadata are persisted before clean bytes are promoted to `verified/`.
@@ -574,12 +638,18 @@ Logs supplement but do not replace durable audit records.
   transaction. The store checks the expected evaluation ID and active snapshot.
 - KYC, sanctions/PEP and fraud use case-scoped idempotency keys; sanctions/PEP and fraud results,
   audit and protection locks are committed together under a case row lock.
+- Evaluation revalidates the current snapshot, latest persisted verification result IDs/statuses,
+  active protected-rejection state and document checksums while locking the case; the evaluation,
+  `CASE_EVALUATED` audit event, fraud lock, and any `POLICY_EXCEPTION` review item commit together.
+- The policy registry binds each evaluation to canonical rules JSON, SHA-256 hash, policy version
+  and effective time. Case-scoped idempotency is enforced both before execution and by a partial
+  unique index at persistence.
 - Confirmation discrepancies, verification outcomes requiring review and maker-checker requests
   enqueue review items idempotently; resolution and audit are committed transactionally, without
   changing verification results. Low-confidence cited extraction items are also enqueued on
   confirmation.
-- Alembic migrations `0001`-`0010` provide versioned schema history in source; the configured
-  database revision and Phase 8/9 migration lifecycle were not verified because PostgreSQL DNS
+- Alembic migrations `0001`-`0011` provide versioned schema history in source; the configured
+  database revision and Phase 8-10 migration lifecycle were not verified because PostgreSQL DNS
   resolution failed. No outbox,
   orphan-object reconciliation process, or external immutable
   audit copy is present.
@@ -634,9 +704,9 @@ retention decision.
 | `GET /review-queue` | Lists prioritized work with status/priority/assignment filters and per-person underwriter case scoping; auditors are read-only. |
 | `POST /review-queue/{review_item_id}/claim`, `/resolve` | Claim is audited; resolution requires fresh MFA, assignment and notes, applies four-eyes separation, and changes no verification result. |
 | `GET /console`, `/bff/session/*`, `/bff/api/*` | Server-rendered reviewer console and authenticated same-origin BFF; opaque HttpOnly session cookie, server-side upstream token, CSRF header for mutations. |
-| `POST /cases/{case_id}/evaluate` | Current valid-case result is HTTP 503 due to explicit verification gate. |
+| `POST /cases/{case_id}/evaluate` | Requires fresh MFA, current snapshot, clean/checksum-intact linked documents, no protected lock, and latest fresh/trusted/cleared required verifications. Applies versioned deterministic policy and optional fail-safe advisory; persists provenance/audit atomically. `Idempotency-Key` replays the saved evaluation; conflicting reuse returns 409. |
 | `GET /cases/{case_id}/evaluation` | Reads an existing evaluation if present; it does not re-verify it. |
-| `POST /cases/{case_id}/finalize` | Current eligible-case result is HTTP 503 due to explicit verification gate; no ADMIN bypass. |
+| `POST /cases/{case_id}/finalize` | Explicit Phase 11 guard returns structured HTTP 503 before final decision persistence; no ADMIN or queue-resolution bypass. |
 | `POST /cases/{case_id}/reopen` | Reopens eligible non-finalized cases unless protected rejection exists. |
 | `POST /documents/extract`, `GET /documents/{document_id}` | Extract and read unverified candidates outside/within a case. |
 | `GET /decisions`, `/decisions/{decision_id}`, `/decisions/{decision_id}/document` | Read final decision ledger and retained source document. |
@@ -644,7 +714,7 @@ retention decision.
 
 Protected calls use `Authorization: Bearer <JWT>`; `X-API-Key` is not accepted. JWT, RBAC,
 MFA, and maker-checker failures return structured 401/403/409 responses. Validation is handled
-by Pydantic/FastAPI. Known status paths include 401/403 authentication/authorization, 404 missing resources, 409 case/evidence conflicts,
+by Pydantic/FastAPI. Known status paths include 401/403 authentication/authorization, 404 missing resources, 409 case/evidence conflicts and structured incomplete-verification/idempotency reason codes,
 410 expired/disabled resources, 413 upload/page limits, 415 unsupported formats, 422 invalid
 content, 429 in-process rate limits, 502 vision failure, 503 storage/verification unavailable,
 and 504 vision timeout. The generic unhandled-error middleware returns a sanitized 500 with a
@@ -679,7 +749,9 @@ function timeouts. No general retry/circuit-breaker framework is present.
 - JWT validation requires issuer, audience, signature, expiration, issue/not-before times,
   subject, JTI, email, and display name. Revoked JTIs are checked in PostgreSQL.
 - MFA step-up with configurable freshness is enforced for overrides, maker-checker decisions,
-  case confirmation/finalization/reopen, and user/role administration.
+  case confirmation/evaluation/finalization/reopen, and user/role administration. Case evaluation
+  also passes the authenticated MFA state into the repository audit event, which rejects a
+  non-MFA persistence attempt.
 - Maker-checker decisions enforce distinct maker/checker identities in the orchestrator and
   repository transaction; PostgreSQL also has a `CHECK` constraint. Security audit events are
   append-only at the row-update/delete layer.
@@ -703,8 +775,8 @@ function timeouts. No general retry/circuit-breaker framework is present.
   responses.
 - Vision prompts explicitly treat document pages as untrusted input and instruct the model not
   to follow embedded instructions.
-- Direct decision routes are retired. Case evaluation/finalization cannot proceed without
-  independent verification.
+- Direct decision routes are retired. Case evaluation runs only after required persisted
+  verification and evidence gates pass; finalization remains blocked by Phase 11.
 - The local KYC endpoint requires underwriting role, case ownership/access, MFA and a confirmed
   snapshot; it records deterministic result provenance, verification history, audit data and
   decoded entity/UBO metadata. Local PAN structure and document consistency are not equivalent to
@@ -726,7 +798,7 @@ function timeouts. No general retry/circuit-breaker framework is present.
   live in process memory and are not shared across workers.
 - Queue resolution requires fresh MFA, an eligible reviewer, assignment and audit logging; creator
   or initiator separation applies to verification/maker-checker items. Resolution cannot change
-  provider-result status or bypass the unconditional evaluation/finalization gate.
+  provider-result status or bypass the Phase 11 finalization gate.
 
 ### Material gaps
 
@@ -736,11 +808,11 @@ function timeouts. No general retry/circuit-breaker framework is present.
 - Individual JWT authentication, maker-checker workflow and in-process BFF tests are implemented,
   but no live IdP, deployed BFF, shared session backend or browser end-to-end run has been
   exercised.
-- Policy-exception requests can be recorded/reviewed but cannot affect evaluation or finalization
-  while the unconditional verification gate remains active.
+- Policy exceptions can be recorded and queued when an evaluation requires manual review; queue
+  resolution does not replace required provider results or enable finalization.
 - Deterministic local KYC does not contact NSDL, CKYC or another identity registry. Live
-  sanctions/PEP and fraud provider validation and UBO ownership verification are still absent, so
-  locally verified results do not enable evaluation or finalization.
+  sanctions/PEP and fraud provider validation and UBO ownership verification are still absent;
+  cases without current trusted results remain blocked by the evaluation gate.
 - No production ClamAV endpoint is configured/verified. Built-in heuristics are not full
   antivirus, and content-disarm/reconstruction or provider checks of document authenticity are
   not implemented.
@@ -761,53 +833,55 @@ No compliance certification, regulatory approval, or legal suitability is assert
 
 ## 10. Known Limitations and Verified Findings
 
-### Existing verification flow (actual code)
+### Evaluation flow (actual code)
 
 ```mermaid
 flowchart TD
-    CLIENT[API client supplies numeric KYC/tampering scores and flags]
-    REQUEST[UnderwriteRequest accepts scores; PEP false and UBO true defaults]
-    SNAPSHOT[Case confirmation stores caller/reviewer supplied metrics]
-    CASEEVAL[Case evaluate_case reads active snapshot]
-    GATE[Unconditional _require_independent_verification]
-    BLOCK[HTTP 503; no provider call, deterministic rule, or advisory]
-    METRICS[build_verified_metrics consumes supplied values]
-    RULES[UnderwritingPipeline can calculate deterministic outcome]
-    LEGACY[Internal legacy underwrite helper]
-    ROUTES[Legacy HTTP routes return 410]
-    NO_PROVIDER[No independent KYC / AML / fraud / UBO provider]
+    CLIENT[Client submits confirmed claims only]
+    SNAPSHOT[Active expiring confirmed snapshot]
+    DOCS[Linked clean documents: expiry and byte checksum]
+    VERIFY[Latest required trusted verification results]
+    GATE{MFA, policy, evidence, freshness, clearance, protected-lock gates}
+    INCOMPLETE[HTTP 409 with reason codes]
+    UNAVAILABLE[HTTP 503 for UNAVAILABLE / ERROR provider]
+    METRICS[Build metrics from snapshot and persisted results]
+    POLICY[Immutable PolicyRegistry version and rules hash]
+    RULES[Deterministic pipeline and optional safe advisory]
+    SAVE[Transactional evaluation, audit, and policy-exception item]
+    FINAL[FinalizationUnavailableError: Phase 11; HTTP 503]
 
-    CLIENT --> REQUEST --> SNAPSHOT --> CASEEVAL --> GATE --> BLOCK
-    REQUEST -.-> METRICS -.-> RULES
-    LEGACY -.-> METRICS
-    ROUTES -.-> LEGACY
-    NO_PROVIDER -.-> GATE
+    CLIENT --> SNAPSHOT --> DOCS --> GATE
+    VERIFY --> GATE
+    GATE -->|incomplete, stale, untrusted, match, unreviewed| INCOMPLETE
+    GATE -->|provider outage| UNAVAILABLE
+    GATE -->|eligible| METRICS --> POLICY --> RULES --> SAVE
+    SAVE -.-> FINAL
 ```
 
-In the active case route, the metric/pipeline branch is not reached. The lower dotted branch
-documents existing callable engine/helper code, not an available public decision route.
+The evaluation metric and policy path is active only after all persisted-result and document
+integrity gates pass. Finalization remains unavailable pending Phase 11.
 
 | Observation | Confirmed evidence and root cause | Impact / security implication | Remediation, dependencies, acceptance and tests |
 |---|---|---|---|
 | Ledger connectivity reported available | `GET /ready` invokes `store.aping()` and returns 200 only on successful database ping. Local `DATABASE_URL` presence was checked but no DB ping was made. | A readiness response proves only the API process can query its configured DB at that instant. | Add live monitoring and deployment check. Verify `SELECT 1`, pool recovery, and alert behavior against the intended environment; never use production for destructive tests. |
-| Independent KYC not integrated | No KYC adapter/config/result entity. `UnderwriteRequest.kyc_confidence_score` is caller supplied. | Identity mismatch can be represented as a caller-controlled number. | Build provider-independent KYC adapter and persisted normalized result; test clear/match/unavailable/retry paths; prove API client cannot set trusted status. |
-| Sanctions / PEP not integrated | No screening service. Request defaults `pep_or_sanctions_hit=False`; deterministic rule consumes it. | False-negative screening and unauthorized clearance risk. | Add named-list screening provider(s), match review, list timestamp/source, immutable result; tests for match, no-match, ambiguity, stale result and outage. Provider/legal scope decision required. |
-| Fraud verification not integrated | No independent fraud provider. Request accepts KYC/tampering/synthetic-voice scores. | Caller can supply clean scores; no actual fraud analysis exists. | Separate document/identity fraud adapters from caller DTO; record method/version/evidence and require status before evaluation. |
-| UBO verification not integrated | Request has `ubo_verified=True` default; no registry/provider or entity-ownership graph. | Corporate applicant can be treated as verified by omission. | Define ownership schema and source/provider workflow; test mismatch, missing owner, nested ownership, provider outage and manual review. |
-| Case evaluation returns 503 | `PipelineOrchestrator._require_independent_verification()` unconditionally raises; `evaluate_case()` invokes it after reading a valid snapshot and before deterministic or LLM evaluation. | No new recommendation can be generated; returning successful output by trusting caller fields would be unsafe. | Implement independent result checks first. Then gate evaluation on fresh required results and policy version; tests for all statuses, all roles, expired/stale evidence, and no persistence on failure. |
-| Case finalization returns 503 | `finalize_case()` retrieves current evaluation/snapshot, then invokes the same unconditional gate before decision modifications or repository finalization. | No eligible case can be finalized; ADMIN cannot bypass. | Require verification and current evaluation inside transaction/repository preconditions; tests for existing evaluations, ADMIN overrides, replay, stale snapshot and atomic rollback. |
-| Invalid state/evidence is HTTP 409 | API maps state/evidence exceptions to 409; evaluation/finalization can fail this validation before reaching the verification gate. | Clients must not assume every call returns 503; a 409 means case preconditions/conflicts require correction. | Preserve precise error taxonomy. Contract tests for missing snapshot, wrong state, expired evidence, valid snapshot -> 503, and role parity. |
+| KYC is deterministic, not registry-verified | Local PAN/entity and clean-document consistency adapter persists trusted normalized results, but no NSDL/CKYC or equivalent live source is configured. Caller schemas reject verification scores/flags. | Structural checks do not prove identity against an authoritative registry. | Configure and validate an approved registry adapter; the policy requires fresh trusted KYC and verified entity classification before omitting UBO. |
+| Sanctions / PEP provider unverified | OpenSanctions adapter and local synthetic-only mode persist results; live source and list freshness are not verified. | Synthetic fixtures cannot establish compliance clearance. | Configure an authoritative production provider and validate list freshness, match review, ambiguity, outage, and non-overridable sanctions locks. |
+| Fraud provider unverified | Local forensics and a REST adapter persist results; no live bureau configured. | Heuristic signals are not a calibrated fraud bureau result. | Validate provider, false-positive policy, score semantics, result freshness and protected-lock behavior before production. |
+| UBO verification is conditional | The policy requires UBO unless fresh verified KYC confirms `INDIVIDUAL`/`HUF`; no external ownership registry is configured. | Corporate/entity cases remain blocked without a fresh trusted UBO result. | Integrate authoritative ownership evidence and validate nested owners, mismatch, missing owners and outage behavior. |
+| Evaluation fails closed on required checks | `PolicyRegistry`, `VerificationPolicyService`, and `PipelineOrchestrator.evaluate_case()` check MFA, active snapshot, document bytes/checksums, lock state, result freshness/trust/clearance and entity-specific UBO; store rechecks latest result IDs/statuses and document checksums while locking the case. | Missing/stale/failed/matched/unreviewed evidence returns structured 409; provider UNAVAILABLE/ERROR returns structured 503. | Keep providers fail-closed; test all result classes, concurrent changes, idempotency, no writes on block, provenance, and per-person authorization. |
+| Case finalization returns 503 | `FinalizationUnavailableError` is raised by the distinct Phase 11 guard before reading or writing a final decision. | No case can reach `FINALIZED`; ADMIN and review-queue resolution cannot bypass. | Implement Phase 11 reviewer finalization policy and transactional rechecks; until then keep the guard and test all roles. |
+| Invalid state/evidence is HTTP 409 | API maps state/evidence and incomplete verification exceptions to 409 with reason codes; provider outage/error returns 503. Finalization has its separate Phase 11 503 guard after authentication. | Clients must distinguish fixable evidence/result conflicts from provider outage and the still-disabled finalization path. | Preserve precise error taxonomy. Contract tests for missing snapshot, wrong state, expiry, provider error, idempotency conflict, and role parity. |
 | ADMIN also blocked | Same orchestrator methods are used after route role authorization; there is no ADMIN exemption in the gate. | Correct fail-closed behavior given current lack of providers, but prevents test finalization too. | Keep ADMIN limited to documented review overrides; provider result requirements must apply equally. Add explicit ADMIN and UNDERWRITER tests. |
-| Previously evaluated cases blocked from finalization | With a readable active evaluation/snapshot, finalization reaches the same gate before store write. Prior GET evaluation remains possible. | Historical or pre-gate evaluations can be read but must not be presented as verified or final. | Mark evaluation provenance/status; migrate or quarantine old evaluations; tests ensure stale/pre-gate results cannot be finalized or mislabeled. |
+| Policy and advisory provenance | New evaluations persist policy version/effective time, canonical-rules hash, required verification result IDs/status/trust, document checksums, actor/time, and advisory model version. Legacy rows are marked `legacy-unversioned` by migration `0011`. | Older evaluations do not acquire trustworthy provenance merely through migration; evaluation idempotency is case-scoped. | Reject idempotency-key reuse across snapshots/policies; preserve legacy rows, validate migration backfill and downgrade guard. |
 | Vision outputs are unverified | `DocumentFinancialCandidates` and vision prompt explicitly mark candidates as unverified. Human confirmation is required. | OCR/vision mistakes can be silently copied into user input if review is inadequate. | Preserve evidence/page references and explicit reviewer comparison; add calibrated performance corpus, acceptance thresholds, uncertainty and manual review. Do not auto-trust model output. |
 | Deployed vision synthetic check failed | Prior remote synthetic invocation returned evidence/currency for visible INR amounts but null `value` and `page_number` fields. The current local worker has a stricter decoder/parser/smoke check; deployed version was not confirmed. | A successful RPC was not a successful extraction; upload may yield unusable candidate values. | Deploy a known revision only after approval; rerun the stricter synthetic test on deployed GPU. Acceptance must require exact values, page 1, currency, and evidence, plus negative/ambiguous cases. |
 | Manual review is required | Candidate extraction never confirms evidence; `confirm_case()` receives human structured values. | Reviewer workload and human transcription error remain material. | Provide a real case UI, side-by-side source/document review, provenance highlighting, corrections, reviewer audit, and queue. Usability and authorization tests required. |
 | Audio transcription absent | Only an optional synthetic-voice probability schema field exists. No upload/transcription path. | Oral statements cannot be ingested or reconciled with structured claims. | Treat as a separate optional feature; create an audio consent/privacy decision, secure upload, speech-to-text adapter, confidence/provenance, reviewer confirmation and tests. |
-| Full PDF table persistence absent | `FinancialDocumentParser.extract_tables()` can return table rows, but active upload uses `render_document_pages()` and Vision. Legacy `process_application()` records only text/table count and its routes return 410. | Structured tables are not part of active case evidence and cannot be queried/audited as rows. | Add extraction representation with page/cell provenance and persistence; compare OCR/table extraction against labeled PDFs and test multi-page/malformed cases. |
+| PDF/OCR and table persistence | Structured page/table/cell provenance and append-only correction records are implemented in source; migration `0009` and PostgreSQL persistence remain unverified due DNS. | Extracted values remain unverified; OCR/table quality and DB state are not proven. | Validate multi-page extraction, checksum/page gates, corrections and migration lifecycle against reachable PostgreSQL. |
 | Readiness is not end-to-end | `/ready` reports database ping and `independent_verification: unavailable`; it still returns 200 when the DB is reachable. No checks for storage, vision, provider readiness or LLM. | A load balancer may route users to a system unable to complete cases. | Expose component statuses and separate liveness from workflow readiness. Define deployment policy: either fail readiness for unavailable required services or accurately advertise limited capabilities. Test status transitions. |
-| Frontend unavailable | Gradio submit button is `interactive=False`; callback returns `"UNAVAILABLE"` and static instructions. No other frontend package is tracked. | Human users have no supported workflow for create/upload/confirm/review/finalize. | Build authenticated BFF/UI only after backend contract decisions; browser must never receive API keys. Add full browser-driven synthetic workflow and error-state coverage. |
+| Reviewer console deployment unverified | Server-rendered console and same-origin BFF are in source with process-local sessions and in-process tests; no deployed browser E2E was run. | Multi-worker session sharing and actual user experience are unverified; finalization remains disabled. | Validate deployment session strategy, browser workflow and errors in isolated staging. |
 | Local `.env` and Modal deployment differ in verification evidence | Local settings indicate development mode and configured DB/storage plus enabled LLM. Modal app inventory reports a deployed app, but secret contents, app config, DB and storage connectivity and deployed code version were not checked. | Local configuration does not establish production deployment readiness or secret parity. | Reconcile environment through a redacted checklist/secret metadata, verify health/readiness and each integration in staging, record deployed commit/image and test results. Never print secret values. |
-| Database schema changes lack migrations | Schema is a tuple of `CREATE TABLE/INDEX IF NOT EXISTS` statements executed at `aopen()`. No migration version table or rollback is present. | Evolving constraints/schema is difficult to stage, roll back and audit. | Add ordered versioned migrations and a rollback/forward-only policy; test fresh DB, upgrade from prior versions, concurrent startup, and backup restore. |
+| Phase 10 migration not applied or tested | Source revision `0011_versioned_evaluation_engine` chains to `0010`; startup expects `0011`. `alembic history` confirms source graph only. | Configured database head and row counts remain unknown due PostgreSQL DNS failure. | Apply/test upgrade, downgrade/re-upgrade, backfill, idempotency index, and zero-row cleanup on a reachable isolated DB. |
 | Operations and observability incomplete | JSON logs/request IDs exist; no metrics, distributed tracing, provider queue metrics, DLQ or alert configuration is tracked. | Failures/cold starts and cleanup backlog may go undetected; no SLO evidence. | Define service metrics/traces/alerts, avoid sensitive log fields, synthetic monitors, retention-job alerting and runbooks; test telemetry and alert thresholds. |
 
 ## 11. Current Production Readiness Matrix
@@ -816,19 +890,19 @@ Statuses below use only the categories requested by the architecture-discovery p
 
 | Feature | Current status | Evidence | Business impact | Target architecture | Priority | Dependencies | Acceptance criteria |
 |---|---|---|---|---|---|---|---|
-| PostgreSQL repository/schema | Phase 9 source migration implemented; database status unverified | `decision_store.py`, Alembic `0001`-`0010`; Phase 8/9 checks failed on PostgreSQL DNS resolution | Cannot confirm current schema head, migration state, or row cleanup. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Apply and test `0009` and `0010` on the configured/isolated database; verify migration lifecycle and empty test tables. |
-| Durable final decision ledger | Implemented but decision path remains blocked | Transactional `finalize_application_case()`, `decisions`, and append-only `security_audit_events` | Final decisions are not yet produced through active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Verification gate, evaluator, reviewer UI | Idempotent finalized decision; transaction rollback and replay tests. |
+| PostgreSQL repository/schema | Phase 10 migration implemented in source; database status unverified | `decision_store.py`, Alembic `0001`-`0011`; source graph verified, DB upgrade blocked by DNS | Cannot confirm current schema head, migration state, or row cleanup. | Managed HA PostgreSQL, versioned migrations, tested pooling/restore. | P0 | Database owner, production secret, backup policy | Apply/test `0009`-`0011` on the configured/isolated database; verify backfill, downgrade/re-upgrade, lifecycle and empty test tables. |
+| Durable final decision ledger | Persistence implemented; Phase 11 API finalization blocked | Transactional `finalize_application_case()`, `decisions`, append-only `security_audit_events`; distinct `FinalizationUnavailableError` gate | No new decision can be finalized through the active API. | Immutable decision record and append-only audit trail with reconciliation. | P0 | Phase 11 reviewer controls, identity, UI | Implement Phase 11; prove no role or queue-resolution bypass and test transaction rollback/idempotent finalization. |
 | Local deterministic KYC | Implemented; external registry verification not implemented | `DeterministicIndianKYCAdapter`, owned-case API trigger, persisted `VerificationResult`, history/audit and migration `0005`; PAN structure/entity and clean-document checks | Does not establish identity against NSDL/CKYC or another authoritative registry. | Retain structural checks and add an approved independent registry provider. | P0 | Provider/legal selection, data agreements | Local checks and idempotency pass; registry match/ambiguity/outage tests remain required before enabling decisions. |
 | Sanctions/PEP screening | Adapter and triage implemented; live provider unverified; local list synthetic only | HTTP adapter, case-level screening and protected match marker; no authoritative local list or live provider validation | Synthetic test data cannot establish compliance clearance. | Current authoritative lists, operational provider and human escalation. | P0 | Jurisdiction, provider, data licensing and policy approval | Live provider matches, ambiguity, freshness and outages validated; no synthetic list in production. |
 | Fraud verification | Local forensics and REST adapter implemented; live bureau unverified | Clean-document metadata/hash/history checks, stored provenance, triage and protected locks | Local signals are heuristic and can misclassify legitimate cases; irreversible locks require risk/legal validation. | Governed independent bureau and reviewed evidence with calibrated thresholds. | P0 | Provider/model governance | Validate provider, false-positive rates, triage and non-overridable-lock policy before deployment. |
 | UBO requirement classification | Implemented from PAN entity class; ownership verification not implemented | Migration-backed `decoded_entity_type` and fail-closed `ubo_required`; policy adds UBO requirement for applicable decoded classes | Correctly flags cases requiring UBO checks but does not establish beneficial owners. | Add ownership graph, registry/provider evidence and reviewer workflow. | P0 | Entity policy and jurisdiction | Missing/mismatched owners block or review; all owners traceable to evidence. |
-| Case evaluation | Blocked by dependency | Explicit unconditional guard; API 503 on otherwise eligible case | No recommendation generated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | External KYC, sanctions/PEP, fraud, and UBO verification when required | Required fresh results before evaluation; stable policy/version-bound evaluation and negative tests. |
-| Finalization / human decision | Blocked by dependency | Explicit guard before final ledger write | No active case can reach final state. | Atomic, idempotent finalization with reviewer authorization and immutable audit. | P0 | Verified evaluation, identity, UI | Gate cannot be bypassed by role/client flags; transaction, retry, and override tests. |
-| Multi-document case schema | Implemented; PostgreSQL-backed tests pass | PostgreSQL case/document/snapshot/evaluation tables; fixtures clean test rows after use | Operational migration/restore behavior still needs staging validation. | Migration-backed schema and retention-tested store. | P1 | PostgreSQL test schema, migration tool | Integration tests pass on an isolated schema and restore/migration matrix. |
+| Case evaluation | Implemented behind fail-closed verification and document gates | `PolicyRegistry`, `VerificationPolicyService`, API MFA, result/document checks, provenance and idempotent persistence; targeted in-process tests pass | No live provider/database validation; cases with incomplete results cannot be evaluated. | Verification-gated deterministic evaluation; advisory remains non-binding. | P0 | Live KYC, sanctions/PEP, fraud, required UBO, reachable PostgreSQL | Fresh required results; exact provenance/hash; replay/conflict/concurrency and no-write-on-block tests on PostgreSQL. |
+| Finalization / human decision | Blocked by Phase 11 | Distinct `FinalizationUnavailableError`; API returns 503 before final decision persistence | No active case can reach final state. | Atomic, idempotent finalization with reviewer authorization and immutable audit. | P0 | Phase 11 reviewer policy, identity, UI | Gate cannot be bypassed by role/client flags or queue resolution; transaction, retry, and override tests. |
+| Multi-document case schema | Implemented in source; PostgreSQL status unverified | PostgreSQL case/document/snapshot/evaluation tables and fixture cleanup; DB DNS failure blocks current integration validation | Operational migration/restore behavior and current DB state are unknown. | Migration-backed schema and retention-tested store. | P1 | PostgreSQL test schema, migration tool | Integration tests pass on an isolated schema and restore/migration matrix. |
 | Income evidence policy | Implemented; database persistence unverified | Confirmation reconciles cited extraction/correction amounts; mismatches remain uncorroborated | Human entry and extraction quality still require review; no automatic evidence verification. | Provenance-linked extraction + reviewer correction + policy versioning. | P1 | Document extraction/UI, credit-policy sign-off | Source values reproducibly verified and policy cases approved by risk owner. |
 | Vision candidate extraction | Failing in prior deployed check; provenance-enhanced locally | Prior deployed synthetic output had null values/pages; local candidates now carry document/checksum/page/extractor provenance | Candidate values may not be usable; reviewer must check originals. | Validated OCR/Vision with source coordinates, calibrated confidence, fallback and review. | P0 | Known deployment revision, GPU capacity, test corpus | Deployed synthetic/representative set meets agreed field/page/evidence thresholds. |
 | PDF text, tables and reviewer corrections | Implemented in source; PostgreSQL persistence unverified | Active clean-upload extraction, OCR fallback, table/cell provenance, append-only corrections, evidence endpoints and reconciliation; migration `0009` not verified against DB | OCR/table accuracy and database migration status remain unproven; all extracted values remain unverified. | Maintain provenance and human review; validate extraction quality and deployment. | P1 | PostgreSQL reachability, representative extraction corpus, reviewer UI | Multi-page tables and OCR persist with exact provenance; corrections are append-only; checksum/page gates and confirmation reconciliation pass on PostgreSQL. |
-| Human review queue and BFF console | Implemented in source; PostgreSQL migration and deployment unverified | Idempotent queue triggers, role-scoped listing, audited claim/resolve, fresh MFA/four-eyes checks, BFF CSRF/session isolation; migration `0010` | Queue persistence and shared-session behavior are unverified; no deployed browser flow. | Durable review work queue and authenticated reviewer console. | P0 | Reachable PostgreSQL, deployment session strategy, reviewer policy | Migration lifecycle and zero-row cleanup pass; browser workflow proves ownership, MFA/four-eyes, audit, and fail-closed 503 behavior. |
+| Human review queue and BFF console | Implemented in source; PostgreSQL migration and deployment unverified | Idempotent queue triggers, role-scoped listing, audited claim/resolve, fresh MFA/four-eyes checks, BFF CSRF/session isolation; migration `0010` | Queue persistence and shared-session behavior are unverified; no deployed browser flow. | Durable review work queue and authenticated reviewer console. | P0 | Reachable PostgreSQL, deployment session strategy, reviewer policy | Migration lifecycle and zero-row cleanup pass; browser workflow proves ownership, MFA/four-eyes, audit, evaluation reason-code gates and Phase 11 503 behavior. |
 | Malware scanning and quarantine | Implemented; production scanner unconfigured | Quarantine-first flow; built-in heuristic tests; ClamAV TCP adapter; no production endpoint configured | Heuristics are not full antivirus; production upload must remain fail-closed until scanner health is verified. | Managed scanner, monitored availability, quarantine lifecycle and incident response. | P0 | ClamAV service/secret, storage policy | Staging EICAR/malicious fixtures are blocked before parsing; scanner outage fails closed. |
 | Private document storage | Implemented but unverified | Neon S3 client; quarantine/verified prefixes, AES256 request and checksum gates; no live I/O test | Upload/download/retention can fail in deploy. | Private bucket, least-privilege keys, encryption and operational lifecycle tests. | P0 | Neon bucket/Modal secret | Staging upload/download/delete, permissions, outage and retention checks pass. |
 | 90-day retention | Implemented but unverified | Expiry fields and scheduled cleanup source; unit test available | Expired PII may remain if job/storage fails. | Monitored idempotent cleanup, retry/DLQ, backup/legal-hold policy. | P0 | Storage connectivity, schedule, data policy | Deployed expiry fixture is deleted; failure is alerted and retried; audit evidence retained. |
@@ -1068,19 +1142,26 @@ Do not treat synthetic voice scores as present functionality.
 
 ## 14. Evaluation and Finalization Remediation
 
-### Evaluation contract
+### Evaluation contract (Phase 10 implemented)
 
-1. Load and lock the current case/snapshot version.
-2. Validate every required source document exists, is unexpired, and is linked.
-3. Validate verification results are trusted, complete for the entity/jurisdiction, fresh, and
-   not ambiguous/error.
-4. Run versioned income and credit policies only on the confirmed snapshot plus provider results.
-5. Persist a versioned evaluation with a unique idempotency key and references to every input,
-   result, rule-set version, and optional advisory model.
-6. If a required result is incomplete, stale, matched, ambiguous, or unavailable, do not produce
-   an approval; route to the defined exception/manual-review state.
+1. Require fresh MFA and load the current unexpired confirmed snapshot; reject wrong case state.
+2. Verify all snapshot documents remain linked, clean, unexpired, checksum-valid in metadata, and
+   byte-integrity-valid through private object storage.
+3. Require the latest trusted, fresh, cleared result for KYC, sanctions, PEP and fraud; require
+   UBO unless verified KYC entity classification proves `INDIVIDUAL` or `HUF`. A protected
+   rejection always blocks. Missing/stale/failed/matched/untrusted/unreviewed results return
+   structured 409; `UNAVAILABLE`/`ERROR` returns structured 503.
+4. Build financial metrics from the confirmed snapshot and stored verification results; never
+   consume caller-supplied verification scores or flags.
+5. Apply the immutable policy version and canonical rules hash. A failed/invalid optional LLM
+   advisory escalates positive deterministic outcomes to `MANUAL_REVIEW`; deterministic
+   rejections are unchanged.
+6. Persist the evaluation, actor/time/policy/advisory/document/verification provenance,
+   `CASE_EVALUATED` audit event, fraud lock, and any `POLICY_EXCEPTION` review item atomically.
+   `Idempotency-Key` replay returns the exact saved evaluation; conflicting reuse returns 409.
+7. Phase 11 finalization remains disabled with HTTP 503; queue resolution cannot open the gate.
 
-### Finalization contract
+### Finalization contract (Phase 11 pending)
 
 1. Authorize the individual reviewer and any required second approver.
 2. Lock the case and re-check active snapshot, evaluation ID, evidence retention, verification
@@ -1094,10 +1175,10 @@ Do not treat synthetic voice scores as present functionality.
 6. Test race conditions, duplicate requests, stale evaluations, constraint failures, DB
    disconnects, and retry after an unknown client outcome.
 
-The current code already uses a transaction to insert the final decision and update case and
-document status. It lacks external verification records and idempotency keys, and its repository
-methods do not independently assert provider verification. These are target design requirements,
-not claims about the existing implementation.
+The finalization repository transaction remains in source, but the public orchestrator now raises
+`FinalizationUnavailableError` before reading or writing a final decision. Phase 11 must add
+reviewer disposition/four-eyes policy, verify all current evidence and required verification
+provenance at the repository boundary, and validate atomic retries before removing that guard.
 
 ## 15. Document Intelligence and Human Review
 
@@ -1277,20 +1358,25 @@ the fail-closed evaluation/finalization behavior until the necessary integration
   flags, and result claims; no client route creates trusted verification results.
 - Implemented database changes: Alembic baseline adoption, verification and identity tables,
   document scan/integrity, KYC entity metadata and fraud indexes/constraints through revision
-  `0010_human_review_workflow`; schema changes are decoupled from application startup. Phase 8/9
+  `0011_versioned_evaluation_engine`; schema changes are decoupled from application startup. Phase 8-10
   could not verify the configured database head or migration lifecycle because its PostgreSQL
   hostname failed DNS resolution.
 - Phase 4 implemented a local deterministic PAN/entity classifier and clean-document consistency
   checks, with persisted KYC results, idempotency, audit, and policy-derived UBO requirements.
 - Phase 5 adds an OpenSanctions adapter and compliance triage; local screening uses synthetic
   fixtures only and does not provide authoritative sanctions or Indian PEP coverage.
+- Phase 10 implements immutable policy/version/hash provenance, fresh MFA and document/verification
+  gates, transactional evaluation/audit/exception persistence, case-scoped idempotency, and safe
+  LLM-failure escalation. Missing or invalid checks return structured 409; provider errors return
+  503. Focused unit/in-process tests pass.
 - Still blocked: no external KYC registry, sanctions/PEP, fraud, or UBO ownership provider,
   credentials, jurisdiction/legal approvals, provider sandbox checks, or production runbook are
-  configured.
-  Evaluation and finalization deliberately remain HTTP 503 for all roles.
-- Next acceptance work: choose and contract real providers; verify consent, data minimization,
-  provider-specific error/match handling and retention; then add sandbox/integration and deployed
-  workflow checks before any decision gate is enabled.
+  configured. Cases without actual trusted, fresh results cannot pass the evaluation gate.
+- Phase 11 is pending: finalization remains explicitly HTTP 503 for all roles through a distinct
+  Phase 11 guard. Queue resolution cannot change verification results or bypass it.
+- Next acceptance work: validate migration `0011` and persistence against reachable PostgreSQL,
+  contract real providers, verify provider-specific error/match handling and retention, and add
+  sandbox/deployed workflow checks. Do not remove fail-closed gates before these pass.
 
 ### 18.2 Security and access control
 
@@ -1328,7 +1414,8 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 - Trust boundary: the local adapter reports `SYSTEM_DETERMINISTIC` and only supports structural
   and evidence-consistency checks. It does not claim NSDL/CKYC registry verification.
 - Remaining: contract external KYC registry, sanctions/PEP, fraud and required UBO providers;
-  until these are configured and tested, evaluation/finalization remain HTTP 503.
+  cases missing trusted, fresh provider results fail evaluation with 409/503; finalization
+  remains HTTP 503 until Phase 11.
 
 ### 18.3 Independent verification integrations
 
@@ -1366,9 +1453,9 @@ the fail-closed evaluation/finalization behavior until the necessary integration
   passed, 10 failed and 88 errors because PostgreSQL DNS resolution failed. The migration upgrade,
   API/database integration, database revision and zero-row cleanup are unverified.
 - Remaining: validate the migration and API flows against reachable PostgreSQL, exercise
-  representative OCR/PDF/table corpora, and approve extraction-quality thresholds. Phase 9 is
-  implemented in source but its PostgreSQL migration remains unverified; Phases 10–11 are pending.
-  Evaluation/finalization remain blocked with HTTP 503.
+  representative OCR/PDF/table corpora, and approve extraction-quality thresholds. Phases 9–10
+  are implemented in source but their PostgreSQL migrations remain unverified; Phase 11 is pending.
+  Evaluation returns structured 409/503 when its gates fail; finalization remains blocked with 503.
 
 ### 18.5 Human review
 
@@ -1388,25 +1475,31 @@ the fail-closed evaluation/finalization behavior until the necessary integration
 - Validation: 4 in-process review/BFF tests passed (1 DB migration test deselected); 2 focused
   API queue/fail-closed tests passed; Ruff and mypy passed. No deployed browser E2E was run.
 - Remaining: validate migrations and persistence against reachable PostgreSQL, decide a
-  multi-worker session-store strategy, and run browser E2E in isolated staging. Phase 10 is not
-  started; `evaluate` and `finalize` remain HTTP 503.
+  multi-worker session-store strategy, and run browser E2E in isolated staging. Phase 10 is
+  implemented in source but its migration/persistence remain unverified. Finalization remains
+  HTTP 503 until Phase 11; evaluation returns structured 409/503 when its gates fail.
 
 ### 18.6 Evaluation and finalization
 
-**Enable deterministic evaluation only after provider completeness**
+**Phase 10 evaluation engine implemented; Phase 11 finalization pending**
 
-- Existing: `src/engine/orchestrator.py`, `src/engine/pipeline.py`,
-  `src/engine/guardrails.py`, `src/engine/decision_store.py`.
-- New: policy version registry and possibly a transactional outbox.
-- Dependencies: all required verification adapters, risk policy sign-off and current GPU/model
-  validation if advisory remains enabled.
-- API/database: evaluation includes input snapshot, verification result IDs, policy version and
-  advisory model version; finalization accepts idempotency key.
-- Security: gate at orchestrator and repository transaction; reviewer permissions and protected
-  outcomes enforced at persistence boundary.
-- Acceptance/tests: missing/stale/ambiguous provider results block; deterministic result is
-  repeatable; LLM cannot relax/reject; atomic concurrent finalize has one durable outcome; no
-  duplicate decision on retry.
+- Implemented: `src/engine/policy_registry.py` binds the decision waterfall, credit thresholds,
+  income constants, policy version/effective time and canonical SHA-256 rules hash.
+- Implemented: evaluation requires fresh MFA, a current snapshot, linked clean and unexpired
+  checksum-valid documents, no protected lock, and the latest fresh/trusted/cleared required
+  verification results. Verified KYC entity classification controls the individual/HUF UBO
+  exemption; other applicants require UBO.
+- Implemented: persisted verification/document provenance, audit and idempotent evaluation
+  storage; repository rechecks current result IDs/statuses and document checksums while locking
+  the case. A policy exception queue entry is committed atomically when human review is needed.
+- Implemented: LLM failure/schema error cannot lead to positive approval; a positive deterministic
+  result escalates to `MANUAL_REVIEW`, while deterministic rejections stand.
+- Validation: focused evaluation/policy/guardrail/API tests pass. Migration `0011` source graph is
+  valid, but DB migration, concurrency, persistence and cleanup are unverified because PostgreSQL
+  DNS resolution fails.
+- Phase 11: keep `FinalizationUnavailableError` / `_require_phase_11_finalization()` active and
+  return HTTP 503. Implement final review policy, four-eyes controls, atomic idempotent decision
+  write, and repository-level verification/evidence rechecks before enabling finalization.
 
 ### 18.7 Ledger reliability
 
@@ -1563,8 +1656,14 @@ cannot guarantee these anchors remain current after code changes.
 - LLM reconciliation rule: `src/engine/guardrails.py:1`, `src/engine/guardrails.py:29`.
 - Explicit verification gate and case orchestration: `src/engine/orchestrator.py:58`,
   `src/engine/orchestrator.py:93`, `src/engine/orchestrator.py:113`,
-  `src/engine/orchestrator.py:168`, `src/engine/orchestrator.py:213`,
-  `src/engine/orchestrator.py:283`.
+  `src/engine/orchestrator.py:361` (evaluation), `src/engine/orchestrator.py:572`
+  (Phase 11 finalization guard).
+- Versioned policy identity and canonical rules hash: `src/engine/policy_registry.py:35`;
+  evaluation provenance schema: `src/common/schemas.py:693`.
+- Provider-result trust/freshness assessment and verified-metric construction:
+  `src/engine/verification_policy.py:24`, `src/engine/verification.py:63`.
+- Advisory reconciliation that escalates positive outcomes on failure:
+  `src/engine/guardrails.py:36`.
 - Legacy internal helper (not an exposed route): `src/engine/orchestrator.py:356`,
   `src/engine/orchestrator.py:439`.
 
@@ -1572,9 +1671,12 @@ cannot guarantee these anchors remain current after code changes.
 
 - Repository protocol, PostgreSQL schema, pool/startup: `src/engine/decision_store.py:43`,
   `src/engine/decision_store.py:192`, `src/engine/decision_store.py:270`.
-- Case evaluation/finalization/retention transactions:
-  `src/engine/decision_store.py:654`, `src/engine/decision_store.py:707`,
-  `src/engine/decision_store.py:742`.
+- Case evaluation persistence and idempotency lookup:
+  `src/engine/decision_store.py:1321`, `src/engine/decision_store.py:1473`.
+- Versioned evaluation schema migration and backfill:
+  `alembic/versions/0011_versioned_evaluation_engine.py:9`; evaluation tests:
+  `tests/test_evaluation_engine.py:171`, migration-cycle test:
+  `tests/test_verification_migrations.py:138`.
 - Object storage, rendering, candidate calls and purge:
   `src/vision/document_service.py:39`, `src/vision/document_service.py:70`,
   `src/vision/document_service.py:103`, `src/vision/document_service.py:168`,

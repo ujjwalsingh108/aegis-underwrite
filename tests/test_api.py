@@ -19,7 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
 from src.api.auth import AuthenticatedUser, get_current_user
-from src.api.main import app, get_orchestrator, get_store
+from src.api.main import app, get_document_storage, get_orchestrator, get_store
 from src.api.middleware import underwriting_limiter
 from src.common.config import settings
 from src.common.identity_schemas import UserRole
@@ -115,6 +115,7 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
     store.append_security_audit_event = AsyncMock()
     app.dependency_overrides[get_store] = lambda: store
     app.dependency_overrides[get_orchestrator] = lambda: PipelineOrchestrator(store, llm_enabled=False)
+    app.dependency_overrides[get_document_storage] = lambda: None
     users = {
         ADMIN["Authorization"]: AuthenticatedUser(
             user_id="admin-1", role="ADMIN", email="admin@example.test",
@@ -142,8 +143,8 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
             for role in (UNDERWRITER, ADMIN):
                 evaluated = await client.post("/cases/case-1/evaluate", headers=role)
                 finalized = await client.post("/cases/case-1/finalize", json={}, headers=role)
-                assert evaluated.status_code == finalized.status_code == 503
-                assert "Independent KYC" in evaluated.json()["detail"]
+                assert evaluated.status_code == 409
+                assert finalized.status_code == 503
             override = await client.post(
                 "/cases/case-1/finalize",
                 json={
@@ -157,6 +158,7 @@ async def test_unverified_case_cannot_be_evaluated_or_finalized():
     finally:
         app.dependency_overrides.pop(get_store, None)
         app.dependency_overrides.pop(get_orchestrator, None)
+        app.dependency_overrides.pop(get_document_storage, None)
         app.dependency_overrides.pop(get_current_user, None)
     store.save_case_evaluation.assert_not_awaited()
     store.finalize_application_case.assert_not_awaited()
@@ -637,7 +639,7 @@ def test_case_kyc_is_owned_idempotent_audited_and_keeps_evaluation_blocked(clien
     )
     assert denied.status_code == 403
     evaluation = client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER)
-    assert evaluation.status_code == 503
+    assert evaluation.status_code == 409
 
 
 def test_sanctions_screening_and_triage_protection(client, monkeypatch):
@@ -705,7 +707,7 @@ def test_sanctions_screening_and_triage_protection(client, monkeypatch):
     }, headers=ADMIN)
     assert denied.status_code == 409
     assert denied.json()["detail"]["code"] == "sanctions_match_non_overridable"
-    assert client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER).status_code == 503
+    assert client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER).status_code == 409
 
     potential_case = client.portal.call(create_case, "Test Sanctioned", "POTENTIAL")
     screened = client.post(
@@ -813,7 +815,7 @@ def test_fraud_screening_locks_triage_and_idempotency(client, monkeypatch):
     assert responses[0].json()["status"] == "VERIFIED"
     assert executions == ["fraud-first"]
     assert client.post(url, json=payload, headers=UNDERWRITER_B).status_code == 403
-    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 503
+    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 409
     assert client.post(f"/cases/{case}/finalize", json={}, headers=UNDERWRITER).status_code == 503
     for table in ("verification_requests", "verification_results", "verification_history"):
         assert client.portal.call(
@@ -1521,8 +1523,8 @@ def test_case_confirmation_uses_reviewed_income_and_evaluation_remains_blocked(
     assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
 
     evaluated = client.post(f"/cases/{case_id}/evaluate", headers=UNDERWRITER)
-    assert evaluated.status_code == 503, evaluated.text
-    assert "Independent KYC" in evaluated.json()["detail"]
+    assert evaluated.status_code == 409, evaluated.text
+    assert evaluated.json()["detail"]["code"] == "verification_incomplete"
     assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
     assert client.get(f"/cases/{case_id}/evaluation", headers=AUDITOR).status_code == 404
     assert client.post(f"/cases/{case_id}/finalize", json={}, headers=UNDERWRITER).status_code == 503
@@ -1600,7 +1602,7 @@ def test_income_override_requires_distinct_mfa_checker_approval(client, underwri
     snapshot = client.get(f"/cases/{case}/snapshot", headers=ADMIN)
     assert snapshot.status_code == 200
     assert snapshot.json()["income_override"]["reason"] == "Reviewed alternative evidence"
-    assert client.post(f"/cases/{case}/evaluate", headers=ADMIN).status_code == 503
+    assert client.post(f"/cases/{case}/evaluate", headers=ADMIN).status_code == 409
 
     admin_case = client.post(
         "/cases", json={"applicant_id": "APP-ADMIN"}, headers=ADMIN
@@ -1678,12 +1680,12 @@ def test_case_reopen_requires_new_confirmation_and_evaluation(client, monkeypatc
     case, docs = _case_with_documents(client, monkeypatch)
     evidence = _salary_evidence(*docs)
     assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
-    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 503
+    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 409
     assert client.post(f"/cases/{case}/reopen", headers=UNDERWRITER).status_code == 200
     assert client.get(f"/cases/{case}/evaluation", headers=UNDERWRITER).status_code == 404
     assert client.post(f"/cases/{case}/finalize", json={}, headers=ADMIN).status_code == 503
     assert _confirm(client, case, underwrite_payload, evidence).status_code == 200
-    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 503
+    assert client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER).status_code == 409
 
 
 def test_underwriters_cannot_read_or_mutate_another_persons_case(client, monkeypatch):
@@ -1755,7 +1757,7 @@ def test_business_income_and_short_bank_history_route_to_manual_review(
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["application"]["verified_monthly_income"] == 9500
     evaluated = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER)
-    assert evaluated.status_code == 503, evaluated.text
+    assert evaluated.status_code == 409, evaluated.text
 
 
 def test_llm_escalation_is_not_finalized_without_reviewer(
@@ -1769,7 +1771,7 @@ def test_llm_escalation_is_not_finalized_without_reviewer(
     ))
     app.state.orchestrator.llm_enabled, app.state.orchestrator._llm = True, llm
     response = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER)
-    assert response.status_code == 503
+    assert response.status_code == 409
     llm.generate_memo.remote.aio.assert_not_awaited()
     assert client.get("/decisions", headers=AUDITOR).json()["total"] == 0
 
@@ -1783,7 +1785,7 @@ def test_llm_failure_is_visible_and_does_not_change_deterministic_result(
     llm.generate_memo.remote.aio = AsyncMock(side_effect=RuntimeError("private worker detail"))
     app.state.orchestrator.llm_enabled, app.state.orchestrator._llm = True, llm
     response = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER)
-    assert response.status_code == 503, response.text
+    assert response.status_code == 409, response.text
     llm.generate_memo.remote.aio.assert_not_awaited()
     assert "private worker detail" not in response.text
 
@@ -1825,12 +1827,12 @@ def test_link_existing_document_and_case_ownership(client, monkeypatch):
     assert client.get(f"/cases/{admin_case}", headers=AUDITOR).status_code == 200
 
 
-def test_admin_cannot_finalize_before_independent_verification(client, monkeypatch, underwrite_payload):
+def test_admin_cannot_finalize_before_phase_11_controls(client, monkeypatch, underwrite_payload):
     case, docs = _case_with_documents(client, monkeypatch)
     application = {**underwrite_payload, "total_monthly_debt": 6000, "liquid_reserves": 1000}
     assert _confirm(client, case, application, _salary_evidence(*docs)).status_code == 200
     evaluated = client.post(f"/cases/{case}/evaluate", headers=UNDERWRITER)
-    assert evaluated.status_code == 503
+    assert evaluated.status_code == 409
     review = {"decision": "CONDITIONAL_APPROVAL", "approved_loan_amount": 50000, "reason": "Mitigants"}
     assert client.post(f"/cases/{case}/finalize", json=review, headers=UNDERWRITER).status_code == 503
     assert client.post(f"/cases/{case}/finalize", json=review, headers=ADMIN).status_code == 503

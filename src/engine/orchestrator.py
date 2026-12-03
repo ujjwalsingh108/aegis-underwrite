@@ -7,8 +7,10 @@ Legacy helper methods remain for internal compatibility but are not exposed as d
 import asyncio
 import math
 import os
+import re
 import tempfile
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -18,30 +20,37 @@ from src.common.identity_schemas import (
     MakerCheckerAction,
     MakerCheckerRequest,
     MakerCheckerStatus,
+    SecurityAuditEvent,
     UserRole,
 )
 from src.common.logger import get_logger, request_id_ctx
 from src.common.prompts import build_inference_prompt
 from src.common.schemas import (
     ApplicantProfile,
+    ApplicationCaseState,
     AuditTrailEntry,
     CaseEvaluation,
     ConfirmCaseRequest,
     ConfirmedInputSnapshot,
     DecisionRecord,
+    DocumentScanStatus,
+    EvaluationProvenance,
     EvidenceReconciliation,
     ExtractedFinancialMetrics,
     FinalizeCaseRequest,
     IncomeOverride,
     LLMAdvisoryStatus,
+    StoredDocumentExtraction,
     UnderwriteRequest,
     UnderwritingDecision,
     UnderwritingMemo,
+    VerificationResultProvenance,
 )
 from src.engine.decision_store import (
     ApplicationCaseEvidenceError,
     ApplicationCaseStateError,
     DecisionRepository,
+    EvaluationIdempotencyConflictError,
     FraudMatchNonOverridableError,
     MakerCheckerNotFoundError,
     MakerCheckerSeparationError,
@@ -58,8 +67,12 @@ from src.engine.income_policy import (
     evaluate_salary_income,
 )
 from src.engine.pipeline import UnderwritingPipeline
-from src.engine.verification import build_verified_metrics
-from src.engine.verification_policy import VerificationPolicyService
+from src.engine.policy_registry import ACTIVE_POLICY, PolicyRegistry
+from src.engine.verification import build_case_verified_metrics, build_verified_metrics
+from src.engine.verification_policy import (
+    VerificationAssessmentStatus,
+    VerificationPolicyService,
+)
 
 logger = get_logger("orchestrator")
 audit_logger = get_logger("audit")
@@ -69,8 +82,20 @@ class CaseAuthorizationError(Exception):
     """The reviewer is not permitted to perform the requested override."""
 
 
-class IndependentVerificationUnavailableError(Exception):
-    """No independent KYC, sanctions, and fraud verification integration is available."""
+class FinalizationUnavailableError(Exception):
+    """Human finalization is disabled until Phase 11 is implemented."""
+
+
+class VerificationProviderUnavailableError(Exception):
+    def __init__(self, reason_codes: list[str]):
+        super().__init__("A required verification provider is unavailable.")
+        self.reason_codes = reason_codes
+
+
+class VerificationIncompleteError(Exception):
+    def __init__(self, reason_codes: list[str]):
+        super().__init__("Required verification or evidence is incomplete.")
+        self.reason_codes = reason_codes
 
 
 def income_evidence_references(
@@ -131,10 +156,12 @@ class PipelineOrchestrator:
         pipeline: UnderwritingPipeline | None = None,
         verification_policy: VerificationPolicyService | None = None,
         llm_enabled: bool | None = None,
+        policy_registry: PolicyRegistry | None = None,
     ):
         self.store = store
         self.pipeline = pipeline or UnderwritingPipeline()
         self.verification_policy = verification_policy or VerificationPolicyService()
+        self.policy_registry = policy_registry or ACTIVE_POLICY
         self.llm_enabled = settings.llm_review_enabled if llm_enabled is None else llm_enabled
         self._llm = llm
 
@@ -145,10 +172,9 @@ class PipelineOrchestrator:
         return self._llm
 
     @staticmethod
-    def _require_independent_verification() -> None:
-        raise IndependentVerificationUnavailableError(
-            "Independent KYC, sanctions, fraud, and UBO verification is not fully configured; "
-            "evaluation and finalization are unavailable."
+    def _require_phase_11_finalization() -> None:
+        raise FinalizationUnavailableError(
+            "Case finalization is unavailable until Phase 11 human decision controls are implemented."
         )
 
     async def triage_screening(
@@ -332,13 +358,112 @@ class PipelineOrchestrator:
             mfa_verified,
         )
 
-    async def evaluate_case(self, case_id: str, *, evaluated_by: str, role: str) -> CaseEvaluation:
+    async def evaluate_case(
+        self,
+        case_id: str,
+        *,
+        evaluated_by: str,
+        role: str,
+        mfa_verified: bool,
+        idempotency_key: str | None = None,
+        document_integrity_validator: (
+            Callable[[StoredDocumentExtraction], Awaitable[None]] | None
+        ) = None,
+    ) -> CaseEvaluation:
+        if not mfa_verified:
+            raise CaseAuthorizationError("Fresh MFA is required to evaluate a case.")
+        case = await self.store.get_application_case(case_id)
+        if case is None:
+            raise ApplicationCaseEvidenceError("Case does not exist.")
         snapshot = await self.store.get_case_snapshot(case_id)
         if snapshot is None or snapshot.income_result is None:
             raise ApplicationCaseEvidenceError("A confirmed income-policy snapshot is required.")
-        self._require_independent_verification()
+        if case.active_snapshot_id != snapshot.snapshot_id:
+            raise ApplicationCaseEvidenceError("The active confirmed snapshot changed.")
+
+        if idempotency_key is not None:
+            previous = await self.store.get_case_evaluation_by_idempotency_key(
+                case_id, idempotency_key
+            )
+            if previous is not None:
+                if (
+                    previous.snapshot_id == snapshot.snapshot_id
+                    and previous.provenance is not None
+                    and previous.provenance.policy_version == self.policy_registry.policy_version
+                    and previous.provenance.rules_hash == self.policy_registry.rules_hash
+                ):
+                    return previous
+                raise EvaluationIdempotencyConflictError(
+                    "Idempotency key is already associated with a different case evaluation."
+                )
+        if case.state == ApplicationCaseState.EVALUATED:
+            previous = await self.store.get_case_evaluation(case_id)
+            if (
+                previous is not None
+                and previous.snapshot_id == snapshot.snapshot_id
+                and previous.idempotency_key == idempotency_key
+                and previous.provenance is not None
+                and previous.provenance.policy_version == self.policy_registry.policy_version
+                and previous.provenance.rules_hash == self.policy_registry.rules_hash
+            ):
+                return previous
+            if idempotency_key is not None:
+                raise EvaluationIdempotencyConflictError(
+                    "The active snapshot was evaluated with a different idempotency key."
+                )
+            raise ApplicationCaseStateError("The active snapshot already has an evaluation.")
+        if case.state != ApplicationCaseState.CONFIRMED:
+            raise ApplicationCaseStateError("Only a confirmed case can be evaluated.")
+
+        now = datetime.now(timezone.utc)
+        if snapshot.expires_at <= now:
+            raise ApplicationCaseEvidenceError("The confirmed input snapshot has expired.")
+        results = await self.store.list_latest_verification_results(case_id)
+        required_types = self.policy_registry.required_verification_types(case, results)
+        assessment = self.verification_policy.assess(
+            case_id=case_id,
+            results=results,
+            required_checks=required_types,
+            now=now,
+        )
+        reason_codes = sorted({
+            *(f"MISSING_{item.value}" for item in assessment.missing),
+            *(f"STALE_{item.value}" for item in assessment.stale),
+            *(f"UNREVIEWED_{item.value}" for item in assessment.ambiguous),
+            *(f"FAILED_{item.value}" for item in assessment.failed),
+            *(f"UNTRUSTED_{item.value}" for item in assessment.untrusted),
+            *(f"UNAVAILABLE_{item.value}" for item in assessment.unavailable),
+        })
+        if await self.store.case_has_protected_rejection(case_id):
+            reason_codes.append("PROTECTED_REJECTION_ACTIVE")
+        elif self.verification_policy.is_protected_rejection(results):
+            reason_codes.append("PROTECTED_REJECTION_ACTIVE")
+        if assessment.status == VerificationAssessmentStatus.PROVIDER_UNAVAILABLE:
+            raise VerificationProviderUnavailableError(sorted(set(reason_codes)))
+        if reason_codes or not assessment.eligible:
+            raise VerificationIncompleteError(sorted(set(reason_codes)))
+
+        linked_documents = await self.store.list_case_documents(case_id)
+        documents_by_id = {item.document.document_id: item.document for item in linked_documents}
+        if set(documents_by_id) != set(snapshot.document_ids):
+            raise VerificationIncompleteError(["CASE_DOCUMENT_SET_CHANGED"])
+        document_checksums: dict[str, str] = {}
+        for document_id in snapshot.document_ids:
+            document = documents_by_id[document_id]
+            if (
+                document.scan_status != DocumentScanStatus.CLEAN
+                or document.expires_at <= now
+                or document.sha256_checksum is None
+                or re.fullmatch(r"[a-f0-9]{64}", document.sha256_checksum) is None
+            ):
+                raise VerificationIncompleteError([f"DOCUMENT_NOT_INTEGRITY_VERIFIED_{document_id}"])
+            if document_integrity_validator is None:
+                raise VerificationIncompleteError(["DOCUMENT_CONTENT_VALIDATOR_REQUIRED"])
+            await document_integrity_validator(document)
+            document_checksums[document_id] = document.sha256_checksum
+
         profile = snapshot.application.to_profile()
-        metrics = self.build_metrics(snapshot.application)
+        metrics = build_case_verified_metrics(snapshot, results, required_types)
         result = self.pipeline.evaluate(profile, metrics)
         llm_memo, status, detail = await self._llm_advisory(profile, metrics, None, currency="INR ")
         memo, advisory = reconcile_with_advisory(result.memo, llm_memo, status, detail)
@@ -397,15 +522,57 @@ class PipelineOrchestrator:
             decision_rule=rule, decision_reasons=reasons, memo=memo, llm_advisory=advisory,
         )
         evaluation = CaseEvaluation(
-            evaluation_id=str(uuid.uuid4()), snapshot_id=snapshot.snapshot_id, record=record,
+            evaluation_id=str(uuid.uuid4()),
+            snapshot_id=snapshot.snapshot_id,
+            record=record,
+            provenance=EvaluationProvenance(
+                policy_version=self.policy_registry.policy_version,
+                policy_effective_at=self.policy_registry.effective_at,
+                rules_hash=self.policy_registry.rules_hash,
+                verification_results={
+                    result.verification_type.value: VerificationResultProvenance(
+                        verification_result_id=result.verification_result_id,
+                        provider_id=result.provider_id,
+                        status=result.status.value,
+                        review_status=result.review_status.value,
+                        source_trust_level=result.source_trust_level.value,
+                        checked_at=result.checked_at,
+                        expires_at=result.expires_at,
+                    )
+                    for result in results
+                    if result.verification_type in required_types
+                },
+                document_checksums=document_checksums,
+                evaluated_at=now,
+                evaluated_by=evaluated_by,
+                advisory_model_version=settings.base_model_name if self.llm_enabled else None,
+            ),
+            idempotency_key=idempotency_key,
         )
-        await self.store.save_case_evaluation(case_id, evaluation)
-        return evaluation
+        event = SecurityAuditEvent(
+            event_id=str(uuid.uuid4()),
+            event_type="CASE_EVALUATED",
+            actor_user_id=evaluated_by,
+            actor_role=UserRole(role),
+            case_id=case_id,
+            target_id=evaluation.evaluation_id,
+            outcome="EVALUATED",
+            mfa_verified=mfa_verified,
+            request_id=request_id_ctx.get(),
+            metadata={
+                "snapshot_id": snapshot.snapshot_id,
+                "policy_version": self.policy_registry.policy_version,
+                "rules_hash": self.policy_registry.rules_hash,
+                "decision": memo.decision.value,
+            },
+            created_at=now,
+        )
+        return await self.store.save_case_evaluation(case_id, evaluation, event)
 
     async def finalize_case(
         self, case_id: str, request: FinalizeCaseRequest, *, reviewed_by: str, role: str,
     ) -> DecisionRecord:
-        self._require_independent_verification()
+        self._require_phase_11_finalization()
         evaluation = await self.store.get_case_evaluation(case_id)
         snapshot = await self.store.get_case_snapshot(case_id)
         if evaluation is None or snapshot is None or evaluation.snapshot_id != snapshot.snapshot_id:
