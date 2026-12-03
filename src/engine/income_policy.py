@@ -9,10 +9,23 @@ from decimal import Decimal
 
 from pydantic import BaseModel, Field
 
+SALARY_MONTH_COUNT = 3
+MIN_BANK_HISTORY_MONTHS = 3
+MAX_BANK_HISTORY_MONTHS = 6
+MAX_MISSING_PAYSLIPS = 1
+VARIABLE_INCOME_HISTORY_MONTHS = 24
+BUSINESS_TAX_YEAR_COUNT = 2
+SALARY_BANK_VARIANCE_REJECT = Decimal("0.25")
+SALARY_BANK_VARIANCE_REVIEW = Decimal("0.10")
+BUSINESS_INCOME_DECLINE_THRESHOLD = Decimal("0.8")
+
 
 class IncomeEvidenceReference(BaseModel):
     document_id: str = Field(..., min_length=1)
     page_number: int = Field(..., ge=1)
+    table_index: int | None = Field(default=None, ge=0)
+    cell_ref: str | None = Field(default=None, max_length=64)
+    correction_id: str | None = Field(default=None, max_length=64)
 
 
 class SalaryMonthEvidence(BaseModel):
@@ -39,10 +52,14 @@ class VariableIncentiveMonth(BaseModel):
 
 
 class SalaryIncomeEvidence(BaseModel):
-    months: list[SalaryMonthEvidence] = Field(..., min_length=3, max_length=3)
-    bank_statement_months: list[BankStatementMonth] = Field(..., min_length=1, max_length=6)
+    months: list[SalaryMonthEvidence] = Field(
+        ..., min_length=SALARY_MONTH_COUNT, max_length=SALARY_MONTH_COUNT
+    )
+    bank_statement_months: list[BankStatementMonth] = Field(
+        ..., min_length=1, max_length=MAX_BANK_HISTORY_MONTHS
+    )
     variable_incentives_monthly: list[VariableIncentiveMonth] = Field(
-        default_factory=list, max_length=24
+        default_factory=list, max_length=VARIABLE_INCOME_HISTORY_MONTHS
     )
     variable_consistency_confirmed: bool = False
 
@@ -56,8 +73,12 @@ class BusinessTaxYearEvidence(BaseModel):
 
 
 class BusinessIncomeEvidence(BaseModel):
-    years: list[BusinessTaxYearEvidence] = Field(..., min_length=2, max_length=2)
-    bank_statement_months: list[BankStatementMonth] = Field(..., min_length=1, max_length=6)
+    years: list[BusinessTaxYearEvidence] = Field(
+        ..., min_length=BUSINESS_TAX_YEAR_COUNT, max_length=BUSINESS_TAX_YEAR_COUNT
+    )
+    bank_statement_months: list[BankStatementMonth] = Field(
+        ..., min_length=1, max_length=MAX_BANK_HISTORY_MONTHS
+    )
     bank_reconciliation_confirmed: bool
     latest_returns_confirmed: bool
 
@@ -94,11 +115,14 @@ def _statement_checks(
     blocked: list[str] = []
     warnings: list[str] = []
     normalized = {_month_start(item.month) for item in months}
-    if len(normalized) != len(months) or not normalized <= _latest_months(as_of, 6):
+    if (
+        len(normalized) != len(months)
+        or not normalized <= _latest_months(as_of, MAX_BANK_HISTORY_MONTHS)
+    ):
         blocked.append("Bank statements must identify distinct months within the latest six months.")
-    if len(normalized) < 3:
+    if len(normalized) < MIN_BANK_HISTORY_MONTHS:
         blocked.append("At least three months of bank statements are required.")
-    elif len(normalized) < 6:
+    elif len(normalized) < MAX_BANK_HISTORY_MONTHS:
         warnings.append("Only three to five months of bank statements were provided.")
     return blocked, warnings
 
@@ -106,7 +130,7 @@ def _statement_checks(
 def evaluate_salary_income(evidence: SalaryIncomeEvidence, as_of: date) -> IncomePolicyResult:
     """Evaluate the latest three completed calendar months of reviewed salary evidence."""
     blocked, warnings = _statement_checks(evidence.bank_statement_months, as_of)
-    expected = _latest_months(as_of, 3)
+    expected = _latest_months(as_of, SALARY_MONTH_COUNT)
     months = {_month_start(item.month) for item in evidence.months}
     if len(months) != 3 or months != expected:
         blocked.append("Salary evidence must cover the latest three completed calendar months.")
@@ -114,7 +138,7 @@ def evaluate_salary_income(evidence: SalaryIncomeEvidence, as_of: date) -> Incom
         blocked.append("Bank statements must cover each salary comparison month.")
 
     missing = sum(item.payslip_net is None for item in evidence.months)
-    if missing > 1:
+    if missing > MAX_MISSING_PAYSLIPS:
         blocked.append("At least two of the three monthly payslips are required.")
     elif missing == 1:
         warnings.append("One missing payslip was replaced by the corresponding bank salary credit.")
@@ -135,10 +159,10 @@ def evaluate_salary_income(evidence: SalaryIncomeEvidence, as_of: date) -> Incom
 
     include_variable = bool(evidence.variable_incentives_monthly)
     if include_variable and (
-        len(evidence.variable_incentives_monthly) != 24
+        len(evidence.variable_incentives_monthly) != VARIABLE_INCOME_HISTORY_MONTHS
         or not evidence.variable_consistency_confirmed
         or {_month_start(item.month) for item in evidence.variable_incentives_monthly}
-        != _latest_months(as_of, 24)
+        != _latest_months(as_of, VARIABLE_INCOME_HISTORY_MONTHS)
     ):
         blocked.append("Included variable incentives require the latest 24 reviewed months.")
 
@@ -153,8 +177,11 @@ def evaluate_salary_income(evidence: SalaryIncomeEvidence, as_of: date) -> Incom
         item.payslip_variable_net if item.payslip_net is not None else item.bank_variable_net
         for item in evidence.months
     ]
-    payslip_average = sum(payslip_amounts, Decimal(0)) / Decimal(3)
-    bank_average = sum((item.bank_salary_credit for item in evidence.months), Decimal(0)) / Decimal(3)
+    payslip_average = sum(payslip_amounts, Decimal(0)) / Decimal(SALARY_MONTH_COUNT)
+    bank_average = (
+        sum((item.bank_salary_credit for item in evidence.months), Decimal(0))
+        / Decimal(SALARY_MONTH_COUNT)
+    )
     if payslip_average <= 0 or bank_average <= 0:
         return IncomePolicyResult(
             monthly_income=None,
@@ -162,21 +189,21 @@ def evaluate_salary_income(evidence: SalaryIncomeEvidence, as_of: date) -> Incom
             warnings=warnings,
         )
     variance = abs(payslip_average - bank_average) / payslip_average
-    if variance > Decimal("0.25"):
+    if variance > SALARY_BANK_VARIANCE_REJECT:
         return IncomePolicyResult(
             monthly_income=None,
             blocked_reasons=["Salary and bank-credit averages differ by more than 25%."],
             warnings=warnings,
         )
-    if variance > Decimal("0.10"):
+    if variance > SALARY_BANK_VARIANCE_REVIEW:
         warnings.append("Salary and bank-credit averages differ by more than 10%.")
 
     variable_total = sum((value for value in variable_amounts if value is not None), Decimal(0))
-    eligible_salary = payslip_average - variable_total / Decimal(3)
+    eligible_salary = payslip_average - variable_total / Decimal(SALARY_MONTH_COUNT)
     if include_variable:
         eligible_salary += sum(
             (item.net_amount for item in evidence.variable_incentives_monthly), Decimal(0)
-        ) / Decimal(48)
+        ) / Decimal(VARIABLE_INCOME_HISTORY_MONTHS * 2)
     monthly = min(eligible_salary, bank_average).quantize(Decimal("0.01"))
     if monthly <= 0:
         return IncomePolicyResult(
@@ -187,7 +214,10 @@ def evaluate_salary_income(evidence: SalaryIncomeEvidence, as_of: date) -> Incom
     return IncomePolicyResult(
         monthly_income=monthly,
         warnings=warnings,
-        requires_manual_review=variance > Decimal("0.10") or len(evidence.bank_statement_months) < 6,
+        requires_manual_review=(
+            variance > SALARY_BANK_VARIANCE_REVIEW
+            or len(evidence.bank_statement_months) < MAX_BANK_HISTORY_MONTHS
+        ),
     )
 
 
@@ -211,7 +241,7 @@ def evaluate_business_income(evidence: BusinessIncomeEvidence, as_of: date) -> I
 
     earlier = years[0].profit_after_tax + years[0].depreciation
     latest = years[1].profit_after_tax + years[1].depreciation
-    annual = latest if earlier > 0 and latest < earlier * Decimal("0.8") else (
+    annual = latest if earlier > 0 and latest < earlier * BUSINESS_INCOME_DECLINE_THRESHOLD else (
         earlier + latest
     ) / Decimal(2)
     monthly = (annual / Decimal(12)).quantize(Decimal("0.01"))
@@ -224,5 +254,5 @@ def evaluate_business_income(evidence: BusinessIncomeEvidence, as_of: date) -> I
     return IncomePolicyResult(
         monthly_income=monthly,
         warnings=warnings,
-        requires_manual_review=len(evidence.bank_statement_months) < 6,
+        requires_manual_review=len(evidence.bank_statement_months) < MAX_BANK_HISTORY_MONTHS,
     )

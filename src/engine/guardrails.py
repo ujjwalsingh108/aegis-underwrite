@@ -43,17 +43,47 @@ def reconcile_with_advisory(
     audit = list(memo.audit_trail)
 
     if llm_memo is None:
+        unavailable_escalated = (
+            advisory_status == LLMAdvisoryStatus.FAILED and memo.decision in _ESCALATABLE
+        )
+        decision = (
+            UnderwritingDecision.MANUAL_REVIEW
+            if unavailable_escalated
+            else memo.decision
+        )
+        risk_factors = list(memo.risk_factors)
+        if unavailable_escalated:
+            risk_factors.append(
+                "LLM advisory unavailable; positive deterministic outcome requires human review."
+            )
         audit.append(
             AuditTrailEntry(
                 step_name="LLMAdvisoryReview",
                 agent_role="vLLM_LoRA_Advisor",
-                status=advisory_status.value,
-                details=failure_detail or "LLM advisory not requested.",
+                status="UNAVAILABLE_ESCALATED" if unavailable_escalated else advisory_status.value,
+                details=(
+                    "LLM advisory unavailable; positive deterministic outcome routed to MANUAL_REVIEW."
+                    if unavailable_escalated
+                    else failure_detail or "LLM advisory not requested."
+                ),
             )
         )
         return (
-            memo.model_copy(update={"audit_trail": audit}),
-            LLMAdvisory(status=advisory_status, detail=failure_detail),
+            memo.model_copy(update={
+                "decision": decision,
+                "approved_loan_amount": 0.0 if unavailable_escalated else memo.approved_loan_amount,
+                "risk_factors": risk_factors,
+                "audit_trail": audit,
+            }),
+            LLMAdvisory(
+                status=advisory_status,
+                detail=(
+                    "Advisory unavailable; deterministic positive outcome escalated to human review."
+                    if unavailable_escalated
+                    else failure_detail
+                ),
+                escalated=unavailable_escalated,
+            ),
         )
 
     steps = DECISION_SEVERITY[llm_memo.decision] - DECISION_SEVERITY[memo.decision]

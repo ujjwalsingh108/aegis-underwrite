@@ -216,10 +216,23 @@ def test_llm_cannot_relax_a_rejection():
     assert not advisory.escalated
 
 
-def test_missing_llm_is_recorded_in_audit_trail():
+def test_failed_llm_advisory_escalates_positive_outcomes_to_manual_review():
     memo, advisory = reconcile_with_advisory(
         _clean_memo(), None, LLMAdvisoryStatus.FAILED, "LLM advisory unavailable (TimeoutError)."
     )
-    assert memo.decision == UnderwritingDecision.APPROVE
+    assert memo.decision == UnderwritingDecision.MANUAL_REVIEW
+    assert memo.approved_loan_amount == 0
     assert advisory.status == LLMAdvisoryStatus.FAILED
+    assert advisory.escalated
     assert memo.audit_trail[-1].step_name == "LLMAdvisoryReview"
+
+
+def test_failed_llm_advisory_does_not_change_deterministic_rejections():
+    memo, advisory = reconcile_with_advisory(
+        _clean_memo(UnderwritingDecision.REJECT_CREDIT),
+        None,
+        LLMAdvisoryStatus.FAILED,
+        "LLM advisory unavailable (TimeoutError).",
+    )
+    assert memo.decision == UnderwritingDecision.REJECT_CREDIT
+    assert not advisory.escalated

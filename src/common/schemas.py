@@ -47,6 +47,13 @@ class UnderwritingDecision(str, Enum):
     REJECT_FRAUD = "REJECT_FRAUD"
 
 
+class FinalizationDisposition(str, Enum):
+    APPROVE = "APPROVE"
+    CONDITIONAL_APPROVAL = "CONDITIONAL_APPROVAL"
+    REJECT = "REJECT"
+    FRAUD_REJECT = "FRAUD_REJECT"
+
+
 # Ordering from most to least favourable. Used by guardrails to compare decisions.
 DECISION_SEVERITY: dict[UnderwritingDecision, int] = {
     UnderwritingDecision.APPROVE: 0,
@@ -62,6 +69,7 @@ class MultimodalFraudMetrics(BaseModel):
 
     kyc_confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
     document_tampering_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    fraud_risk_score: float | None = Field(default=None, ge=0.0, le=1.0)
     synthetic_voice_probability: float | None = Field(
         default=None, ge=0.0, le=1.0,
     )
@@ -94,6 +102,7 @@ class ExtractedFinancialMetrics(BaseModel):
     pep_or_sanctions_hit: bool | None = None
     ubo_verified: bool | None = None
     fraud_metrics: MultimodalFraudMetrics
+    verification_complete: bool = False
 
     income_variance_pct: float = Field(..., description="Variance between stated and verified income.")
     anomaly_flags: list[str] = Field(default_factory=list)
@@ -173,6 +182,11 @@ class UnderwriteRequest(BaseModel):
     entity_type: EntityType = EntityType.INDIVIDUAL
     pan: str | None = Field(default=None, max_length=10)
     applicant_name: str | None = Field(default=None, max_length=200)
+    aliases: list[Annotated[str, StringConstraints(max_length=200)]] = Field(
+        default_factory=list, max_length=20
+    )
+    nationality: str | None = Field(default=None, max_length=100)
+    registration_id: str | None = Field(default=None, max_length=100)
     date_of_birth: date | None = None
     pin_code: str | None = Field(default=None, max_length=12)
     address_state: str | None = Field(default=None, max_length=100)
@@ -213,6 +227,207 @@ class UnderwriteRequest(BaseModel):
         )
 
 
+class ExtractionProvenance(BaseModel):
+    """Source metadata attached to extracted, unverified document values."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    document_sha256: str
+    page_number: int | None = Field(default=None, ge=1)
+    extractor_type: Literal["PDF_TEXT", "OCR", "VISION"]
+    extractor_version: str
+    is_verified: Literal[False] = False
+
+
+class ExtractedTextPage(BaseModel):
+    """Unverified text extracted from one page of a clean document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    document_sha256: str
+    page_number: int = Field(..., ge=1)
+    text: str
+    char_count: int = Field(..., ge=0)
+    extraction_method: Literal["PDF_TEXT", "OCR"]
+    extractor_type: Literal["PDF_TEXT", "OCR"]
+    extractor_version: str
+    is_verified: Literal[False] = False
+
+
+class ExtractedTableCellProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    raw_value: str
+    parsed_amount: float | None = None
+    currency: str | None = None
+    document_id: str
+    document_sha256: str
+    page_number: int = Field(..., ge=1)
+    extractor_type: Literal["PDF_TABLE"]
+    extractor_version: str
+    is_verified: Literal[False] = False
+
+
+class ExtractedTableArtifact(BaseModel):
+    """Immutable extracted table plus per-cell source/amount metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    table_index: int = Field(..., ge=0)
+    page_number: int = Field(..., ge=1)
+    headers: list[str]
+    rows: list[list[str | None]]
+    cell_provenance: dict[str, ExtractedTableCellProvenance]
+    document_id: str
+    document_sha256: str
+    extractor_type: Literal["PDF_TABLE"]
+    extractor_version: str
+    is_verified: Literal[False] = False
+
+
+class StoredExtractedTable(ExtractedTableArtifact):
+    table_id: str
+    created_at: AwareDatetime
+
+
+class DocumentFieldCorrection(BaseModel):
+    """Append-only reviewer correction; raw extracted values are never modified."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correction_id: str
+    case_id: str
+    document_id: str
+    field_path: str
+    target_page_number: int = Field(..., ge=1)
+    target_cell_ref: str | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    original_value: object | None = None
+    corrected_value: object
+    correction_reason: str
+    reviewer_user_id: str
+    created_at: AwareDatetime
+
+
+class DocumentFieldCorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_path: str = Field(..., min_length=1, max_length=256)
+    target_page_number: int = Field(..., ge=1)
+    target_cell_ref: str | None = Field(default=None, max_length=64)
+    bbox: tuple[float, float, float, float] | None = None
+    original_value: object | None = None
+    corrected_value: object
+    correction_reason: str = Field(..., min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def require_nonblank_fields(self) -> "DocumentFieldCorrectionRequest":
+        if not self.field_path.strip() or not self.correction_reason.strip():
+            raise ValueError("A field path and correction reason are required.")
+        if self.bbox is not None:
+            x0, y0, x1, y1 = self.bbox
+            if (
+                not all(math.isfinite(value) for value in self.bbox)
+                or min(x0, y0, x1, y1) < 0
+                or x1 <= x0
+                or y1 <= y0
+            ):
+                raise ValueError("Bounding box coordinates must be non-negative and ordered.")
+        return self
+
+
+class EvidenceReconciliation(BaseModel):
+    """How a confirmed source reference relates to immutable extraction evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    page_number: int = Field(..., ge=1)
+    table_index: int | None = Field(default=None, ge=0)
+    cell_ref: str | None = None
+    correction_id: str | None = None
+    reconciliation_status: Literal[
+        "MATCHED_EXTRACTION", "MATCHED_CORRECTION", "UNCORROBORATED_MANUAL_ENTRY"
+    ]
+
+
+class ReviewItemType(str, Enum):
+    LOW_CONFIDENCE_EXTRACTION = "LOW_CONFIDENCE_EXTRACTION"
+    VERIFICATION_NEEDS_REVIEW = "VERIFICATION_NEEDS_REVIEW"
+    PROVIDER_OUTAGE = "PROVIDER_OUTAGE"
+    INCOME_EVIDENCE_DISCREPANCY = "INCOME_EVIDENCE_DISCREPANCY"
+    MAKER_CHECKER_APPROVAL = "MAKER_CHECKER_APPROVAL"
+    POLICY_EXCEPTION = "POLICY_EXCEPTION"
+
+
+class ReviewPriority(str, Enum):
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+
+
+class ReviewQueueStatus(str, Enum):
+    OPEN = "OPEN"
+    IN_REVIEW = "IN_REVIEW"
+    RESOLVED = "RESOLVED"
+    ESCALATED = "ESCALATED"
+
+
+class ReviewResolutionDisposition(str, Enum):
+    APPROVED_WITH_EVIDENCE = "APPROVED_WITH_EVIDENCE"
+    CORRECTED_AND_RESUBMITTED = "CORRECTED_AND_RESUBMITTED"
+    ESCALATED_TO_SENIOR = "ESCALATED_TO_SENIOR"
+    REJECTED_INSUFFICIENT_EVIDENCE = "REJECTED_INSUFFICIENT_EVIDENCE"
+
+
+class ReviewEvidenceRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str | None = None
+    page_number: int | None = Field(default=None, ge=1)
+    table_index: int | None = Field(default=None, ge=0)
+    cell_ref: str | None = None
+    verification_result_id: str | None = None
+    reference: str | None = None
+
+
+class ReviewQueueItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_item_id: str
+    case_id: str
+    snapshot_id: str | None = None
+    item_type: ReviewItemType
+    priority: ReviewPriority
+    status: ReviewQueueStatus
+    reason_codes: list[str] = Field(default_factory=list)
+    evidence_refs: list[ReviewEvidenceRef] = Field(default_factory=list)
+    assigned_to_user_id: str | None = None
+    sla_due_at: AwareDatetime
+    resolution_disposition: ReviewResolutionDisposition | None = None
+    resolution_notes: str | None = None
+    resolved_by_user_id: str | None = None
+    resolved_at: AwareDatetime | None = None
+    created_at: AwareDatetime
+    source_key: str
+    initiated_by_user_id: str | None = None
+
+
+class ReviewQueueResolutionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resolution_disposition: ReviewResolutionDisposition
+    resolution_notes: str = Field(..., min_length=1, max_length=4000)
+
+    @model_validator(mode="after")
+    def require_nonblank_notes(self) -> "ReviewQueueResolutionRequest":
+        if not self.resolution_notes.strip():
+            raise ValueError("Resolution notes are required.")
+        return self
+
+
 class FinancialFigureCandidate(BaseModel):
     """A model-extracted value with source evidence; never a verified underwriting input."""
 
@@ -233,6 +448,7 @@ class FinancialFigureCandidate(BaseModel):
     )
     page_number: int | None = Field(default=None, ge=1)
     evidence: str | None = Field(default=None, max_length=500)
+    provenance: ExtractionProvenance | None = None
 
     @model_validator(mode="after")
     def require_evidence_for_value(self) -> "FinancialFigureCandidate":
@@ -260,6 +476,7 @@ class DocumentIdentityEvidence(BaseModel):
     pin_code: str | None = Field(default=None, max_length=12)
     address_state: str | None = Field(default=None, max_length=100)
     registered_entity_name: str | None = Field(default=None, max_length=200)
+    provenance: ExtractionProvenance | None = None
 
 
 class DocumentFinancialCandidates(BaseModel):
@@ -276,11 +493,13 @@ class DocumentFinancialCandidates(BaseModel):
         default_factory=SignedFinancialFigureCandidate
     )
     annual_debt_service: FinancialFigureCandidate = Field(default_factory=FinancialFigureCandidate)
+    provenance: ExtractionProvenance | None = None
 
 
 class DocumentExtractionStatus(str, Enum):
     PENDING_CONFIRMATION = "PENDING_CONFIRMATION"
     CONFIRMED = "CONFIRMED"
+    FINALIZED = "FINALIZED"
 
 
 class DocumentScanStatus(str, Enum):
@@ -310,6 +529,8 @@ class StoredDocumentExtraction(BaseModel):
     scan_threat_name: str | None = None
     scanned_at: AwareDatetime | None = None
     quarantine_object_key: str | None = None
+    extracted_text_pages: list[ExtractedTextPage] = Field(default_factory=list)
+    extraction_version: str | None = None
 
 
 class DocumentExtractionResponse(BaseModel):
@@ -390,10 +611,22 @@ class ConfirmCaseRequest(BaseModel):
         return self
 
 
-class FinalizeCaseRequest(BaseModel):
-    decision: UnderwritingDecision | None = None
-    reason: str | None = Field(default=None, max_length=2000)
-    approved_loan_amount: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+class FinalizationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evaluation_id: str = Field(..., min_length=1, max_length=64)
+    disposition: FinalizationDisposition
+    reviewer_notes: str = Field(..., min_length=1, max_length=4000)
+    conditions: list[str] = Field(default_factory=list, max_length=20)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def require_nonblank_review_text(self) -> "FinalizationRequest":
+        if not self.reviewer_notes.strip():
+            raise ValueError("Reviewer notes are required.")
+        if any(not condition.strip() for condition in self.conditions):
+            raise ValueError("Finalization conditions cannot be blank.")
+        return self
 
 
 class CaseDocument(BaseModel):
@@ -419,6 +652,7 @@ class ConfirmedInputSnapshot(BaseModel):
     income_evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None = None
     income_result: IncomePolicyResult | None = None
     income_override: IncomeOverride | None = None
+    evidence_reconciliation: list[EvidenceReconciliation] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_retention(self) -> "ConfirmedInputSnapshot":
@@ -452,6 +686,17 @@ class LLMAdvisory(BaseModel):
 class DecisionRecord(BaseModel):
     """A persisted, auditable underwriting decision (the API response envelope)."""
     decision_id: str
+    case_id: str | None = None
+    snapshot_id: str | None = None
+    evaluation_id: str | None = None
+    policy_version: str | None = Field(default=None, max_length=64)
+    rules_hash: str | None = Field(default=None, max_length=64)
+    verification_result_ids: dict[str, str] = Field(default_factory=dict)
+    finalized_by_user_id: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    finalization_disposition: FinalizationDisposition | None = None
+    reviewer_notes: str | None = None
+    conditions: list[str] = Field(default_factory=list)
     request_id: str | None = None
     decided_at: datetime
     decided_by: str
@@ -464,10 +709,35 @@ class DecisionRecord(BaseModel):
     source_document_id: str | None = None
 
 
+class VerificationResultProvenance(BaseModel):
+    verification_result_id: str = Field(..., min_length=1, max_length=64)
+    provider_id: str = Field(..., min_length=1, max_length=128)
+    status: str = Field(..., min_length=1, max_length=32)
+    review_status: str = Field(..., min_length=1, max_length=32)
+    source_trust_level: Literal[
+        "UNTRUSTED", "SERVER_NORMALIZED", "SYSTEM_DETERMINISTIC"
+    ]
+    checked_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+class EvaluationProvenance(BaseModel):
+    policy_version: str = Field(..., min_length=1, max_length=64)
+    policy_effective_at: AwareDatetime
+    rules_hash: str = Field(..., pattern=r"^[a-f0-9]{64}$")
+    verification_results: dict[str, VerificationResultProvenance]
+    document_checksums: dict[str, str]
+    evaluated_at: AwareDatetime
+    evaluated_by: str = Field(..., min_length=1, max_length=128)
+    advisory_model_version: str | None = Field(default=None, max_length=128)
+
+
 class CaseEvaluation(BaseModel):
     evaluation_id: str
     snapshot_id: str
     record: DecisionRecord
+    provenance: EvaluationProvenance | None = None
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class DecisionPage(BaseModel):

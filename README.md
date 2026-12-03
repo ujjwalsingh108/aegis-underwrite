@@ -109,12 +109,17 @@ Migration `0001` adopts the existing seven-table ledger without dropping tables 
 Migration `0002` creates verification persistence; migration `0003` adds individual identities,
 revoked-token IDs, maker-checker requests, and append-only security audit events. Do not run
 downgrades against production without an approved recovery plan.
+Migration `0013_outbox_queue_reconciliation` adds transactional event delivery and system-attributed
+audit entries. Deployments may set `OUTBOX_WEBHOOK_URL` to an HTTPS consumer; without it, the
+dispatcher logs minimized events. On Modal, provide the optional value through the
+`aegis-outbox-webhook` secret. The outbox dispatcher runs every minute, and administrators can
+inspect/replay eligible failures through `/admin/outbox`.
 
 | Where | How |
 |---|---|
 | Modal | `modal secret create aegis-database DATABASE_URL='postgresql://USER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require'`, then redeploy. |
 | Local API | Put the same kind of Neon URL in `.env` (ideally a separate Neon database or branch for development). |
-| Tests | Set `TEST_DATABASE_URL` to a disposable PostgreSQL database, or use the configured `.env` `DATABASE_URL` only when explicitly authorized. Fixtures truncate ledger, identity, and audit tables; tests without a DSN skip PostgreSQL coverage. |
+| Tests | Set `TEST_DATABASE_URL` to a disposable PostgreSQL database. Fixtures truncate ledger, identity, audit, and outbox tables; they never fall back to `.env` `DATABASE_URL`, and tests without `TEST_DATABASE_URL` skip PostgreSQL coverage. |
 
 Each gateway container opens up to `DB_POOL_MAX_SIZE` (default 5) connections. Use Neon's pooled
 (`-pooler`) host on Modal; the store disables prepared-statement caching so it works behind it.
@@ -135,13 +140,13 @@ keys `NEON_STORAGE_BUCKET`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`,
 control. The gateway and Qwen2-VL worker use the credentials server-side only.
 
 The original file and extraction candidates expire after `DOCUMENT_RETENTION_DAYS` (90 by
-default and maximum; shorter periods are allowed). Deploying the Modal app also deploys a daily
-02:00 UTC cleanup job. It removes the private object and its candidate metadata from PostgreSQL
-and deletes expired case-input snapshots; the final decision record remains in the decision
-ledger. Case evaluations are deleted with their expiring snapshots. Cleanup requires the deployed job to run successfully; deletion may occur after the
-expiry time. If object storage is not configured, the job still removes expired snapshots but
-fails visibly rather than reporting successful document cleanup. The synthetic vision smoke test checks GPU/model/schema readiness and does not
-upload real applicant data.
+default and maximum; shorter periods are allowed). The Modal app schedules daily 02:00 UTC
+retention cleanup and reconciliation of old unreferenced `quarantine/` and `verified/` objects.
+Per-item database/storage failures are returned in the job report; failed document metadata is
+retained for retry, while expired case-input snapshots are handled independently. The final
+decision record remains in the ledger. Case evaluations are deleted with their expiring snapshots.
+Successful deployed execution is not yet verified. The synthetic vision smoke test checks
+GPU/model/schema readiness and does not upload real applicant data.
 
 The API provides a multi-document case lifecycle: a draft can link multiple unexpired documents,
 then be confirmed with an INR-only input snapshot, evaluated, and finalized by a reviewer.
@@ -155,11 +160,14 @@ be linked; their previous expiry metadata is not migrated.
 
 ### Case workflow and controls
 
-**Blocked:** Independent KYC, sanctions/PEP, fraud and UBO verification is not integrated.
-Authorized reviewers with valid MFA reach the unconditional verification gate and receive HTTP
-503 for otherwise eligible evaluation/finalization requests. Caller-provided scores and flags
-are not independently verified. `/ready` reports database connectivity, not overall workflow readiness. See
-[frontend integration](FRONTEND_INTEGRATION_PROMPT.md) for the current client contract.
+**Fail-closed:** Evaluation now requires fresh MFA, an active confirmed snapshot, linked clean and
+unexpired documents with checksum-verified bytes, no protected rejection, and current trusted,
+cleared KYC, sanctions, PEP, fraud, and conditionally UBO results. Missing/stale/failed/matched/
+untrusted/unreviewed results return structured HTTP 409; provider `UNAVAILABLE`/`ERROR` returns
+503. No live independent verification provider has been validated, so cases cannot be assumed
+eligible. Finalization requires fresh reviewer MFA, an exact evaluation ID, required current
+verification results, and clean checksum-intact evidence; conflicts return 409 and provider
+outages return 503. `/ready` reports database connectivity, not overall workflow readiness.
 
 1. `POST /cases` with `{"applicant_id":"APP-111"}`. Upload documents individually with
    `POST /cases/{id}/documents`, or use `/documents/extract` and link each returned ID through
@@ -178,23 +186,33 @@ are not independently verified. `/ready` reports database connectivity, not over
    approved request with `approved_override_request_id`; direct caller-supplied overrides are
    rejected. Even an ADMIN cannot self-approve, and overrides cannot bypass protected fraud,
    sanctions, or PEP outcomes.
-4. Once independent verification is implemented, `POST /cases/{id}/evaluate` is intended to run the deterministic engine followed by the optional LLM
-   advisory on the same confirmed inputs. The recommendation is saved against the snapshot, not
-   yet in the final decision ledger. Evidence overrides and policy warnings requiring review
-   route to `MANUAL_REVIEW`; a deterministic sanctions/PEP or fraud rejection takes precedence.
-5. Finalization remains blocked. Conditional policy exceptions have a durable maker-checker
-   request type, but no request can enable evaluation/finalization. The maker-checker API only
-   records pending/approved/rejected requests; it cannot change the underwriting decision.
-   Clean APPROVE is not an allowed exception, and protected fraud, sanctions, or PEP outcomes
-   cannot be overridden.
+4. `POST /cases/{id}/evaluate` with a fresh MFA token and optional `Idempotency-Key` evaluates
+   only after required checks pass. The immutable policy version/rules hash, verification result
+   IDs/statuses, document checksums, actor/time, and advisory model version are persisted with the
+   recommendation. Replays return the saved evaluation; conflicting key reuse returns 409.
+   Failed/invalid advisory output routes a positive deterministic result to `MANUAL_REVIEW`;
+   deterministic rejections are preserved.
+5. Finalize with the evaluation ID, an `Idempotency-Key`, a reviewer disposition, and written
+   notes. Deterministic rejections cannot be overridden; conditional recommendations cannot be
+   upgraded to unconditional approval. Manual-review approvals require a senior reviewer or ADMIN
+   and four-eyes separation. Finalization, its audit event, document status, and case transition
+   are atomic; exact retries return the saved record.
+
+Resolving a review-queue item does not alter verification results or bypass finalization checks.
+Migration `0012_atomic_finalization_ledger` adds finalization provenance and append-only decision
+protection; `0013_outbox_queue_reconciliation` atomically persists minimized lifecycle events and
+adds durable retry/dead-letter handling. The configured production PostgreSQL host currently
+fails DNS resolution, so neither the forward migration nor database-backed outbox validation has
+been verified.
 
 Bearer JWTs identify individual users; roles and MFA enrollment are resolved from the PostgreSQL
 `users` directory, and ownership checks are per person. `X-API-Key` is not accepted on human
 routes. User provisioning and role/MFA-access changes use MFA-protected `/admin/users` routes;
 the first ADMIN must be provisioned through a controlled out-of-band database operation. KYC,
-sanctions, tampering scores, and the correspondence between confirmed figures and document
-contents still are caller assertions, not independently verified; vision output is not proof.
-The Gradio dashboard cannot yet perform this case workflow, and its old direct-decision button is disabled.
+sanctions, fraud, and required UBO providers remain unverified; evaluation depends on persisted,
+trusted fresh results and rejects caller-supplied verification claims. Vision output remains
+unverified. A server-rendered reviewer console and same-origin BFF are available in source, but
+deployment/browser validation is outstanding.
 The fraud/sanctions lock is per case; independent cases require authoritative screening and
 identity matching to prevent an applicant from being resubmitted with altered data.
 The case LLM prompt labels amounts INR, unlike the adapter's existing dollar-labelled training
@@ -224,10 +242,10 @@ integration remain to be verified in the target environment.
 | GET | `/maker-checker-requests/{request_id}` | maker, reviewer, ADMIN, AUDITOR | Read a request |
 | POST | `/maker-checker-requests/{request_id}/decision` | MFA-authenticated SENIOR_UNDERWRITER, CHECKER, ADMIN | Approve/reject with written reason; no self-approval |
 | GET | `/cases/{id}/snapshot` | case owner, ADMIN, AUDITOR | Read the active confirmed snapshot |
-| POST | `/cases/{id}/evaluate` | case owner, ADMIN | Evaluate confirmed inputs (currently blocked with HTTP 503) |
+| POST | `/cases/{id}/evaluate` | MFA-authenticated case owner, ADMIN | Evaluate confirmed inputs after evidence and verification gates; optional `Idempotency-Key`; missing checks 409, provider unavailable 503 |
 | GET | `/cases/{id}/evaluation` | case owner, ADMIN, AUDITOR | Read current evaluation |
 | POST | `/cases/{id}/reopen` | MFA-authenticated case owner, ADMIN | Reopen a confirmed or evaluated case |
-| POST | `/cases/{id}/finalize` | MFA-authenticated case owner, ADMIN | Finalize a reviewed recommendation (still blocked with HTTP 503) |
+| POST | `/cases/{id}/finalize` | MFA-authenticated case owner, ADMIN | Requires evaluation ID and idempotency key; finalizes atomically after policy, verification, disposition, and evidence checks (409 conflict, 503 provider outage) |
 | POST | `/documents/extract` | ADMIN, UNDERWRITER, SENIOR_UNDERWRITER | Upload PDF/PNG/JPEG and receive unverified candidates; no decision is made |
 | GET | `/documents/{document_id}` | uploader, ADMIN, AUDITOR | Read extraction candidates and evidence |
 | POST | `/underwrite`, `/underwrite/pdf`, `/underwrite/document`, `/underwrite/document/confirm` | ADMIN, UNDERWRITER | Disabled (HTTP 410); use the case workflow |
@@ -243,13 +261,20 @@ in production).
 
 ### How a decision is made
 
-1. **Financial metrics** (`src/engine/verification.py`): income variance and financial anomaly flags from reviewer-confirmed figures. KYC, sanctions/PEP, fraud, and UBO outcomes are not accepted from callers.
-2. **Rules engine, the decision of record** (`src/engine/pipeline.py`): ratios on conservative figures (verified income, higher of stated/detected debt, lower of stated/verified reserves), then an ordered waterfall `R1`–`R7`. Every response carries `decision_rule` and `decision_reasons`.
-3. **LLM advisory** (`src/serving/vllm_engine.py`, optional): the LoRA-tuned model reviews the same canonical prompt it was trained on (`src/common/prompts.py`).
-4. **Guardrail** (`src/engine/guardrails.py`): the LLM can only escalate APPROVE/CONDITIONAL to MANUAL_REVIEW. It can never approve, relax, or reject. If the LLM fails, the deterministic decision stands and the failure is recorded.
-5. **Ledger + audit log** (`src/engine/decision_store.py`): every decision is persisted and emitted as a structured `underwriting_decision` JSON log line.
+1. **Financial metrics** (`src/engine/verification.py`): built from reviewer-confirmed snapshot
+   values and the latest persisted, policy-cleared verification results; caller verification
+   claims are not consumed.
+2. **Policy and rules** (`src/engine/policy_registry.py`, `src/engine/pipeline.py`): immutable
+   version/effective time and canonical SHA-256 rules hash bind deterministic ratios and
+   waterfall rules to the evaluation.
+3. **LLM advisory** (`src/serving/vllm_engine.py`, optional): the advisory cannot make a
+   deterministic result less conservative. Timeout/schema failure escalates a positive outcome
+   to `MANUAL_REVIEW`, while deterministic rejections remain unchanged.
+4. **Evaluation ledger + audit** (`src/engine/decision_store.py`): evaluation provenance,
+   `CASE_EVALUATED` audit, fraud lock, and any policy-exception queue item commit transactionally.
+   `Idempotency-Key` replays the saved evaluation without repeating rules or model calls.
 
-Independent verification providers are not configured. The verification models, adapter
-interfaces, persistence, and fail-closed policy are foundation only; evaluation and finalization
-remain blocked with HTTP 503 until real provider integrations and operational validation are
-complete.
+No live independent verification providers have been validated; missing or invalid required
+results block evaluation/finalization with HTTP 409, provider `UNAVAILABLE`/`ERROR` returns 503.
+Source-level finalization is implemented, but PostgreSQL migration and persistence validation
+remain blocked by DNS resolution.

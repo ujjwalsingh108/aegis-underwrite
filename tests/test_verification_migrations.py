@@ -54,7 +54,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             schema,
             "SELECT version_num FROM alembic_version"
         )
-        assert version == "0005_kyc_entity_metadata"
+        assert version == "0011_versioned_evaluation_engine"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -104,7 +104,7 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             schema_connection,
             schema,
             "SELECT version_num FROM alembic_version"
-        ) == "0005_kyc_entity_metadata"
+        ) == "0011_versioned_evaluation_engine"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -131,6 +131,92 @@ async def test_clean_install_and_existing_baseline_migrations_preserve_rows():
             await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         finally:
             await cleanup.close()
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_versioned_evaluation_migration_preserves_legacy_rows_through_cycle():
+    from alembic.config import Config
+
+    from alembic import command
+
+    schema = f"aegis_evaluation_{uuid.uuid4().hex}"
+    conn = await asyncpg.connect(PG_URL, statement_cache_size=0)
+    await conn.execute(f'CREATE SCHEMA "{schema}"')
+    previous_schema = os.environ.get("ALEMBIC_SCHEMA")
+    case_id = f"case-{uuid.uuid4().hex}"
+    snapshot_id = f"snapshot-{uuid.uuid4().hex}"
+    evaluation_id = f"evaluation-{uuid.uuid4().hex}"
+
+    def migrate(action: str, revision: str) -> None:
+        getattr(command, action)(Config("alembic.ini"), revision)
+
+    try:
+        os.environ["ALEMBIC_SCHEMA"] = schema
+        await asyncio.to_thread(migrate, "upgrade", "0010_human_review_workflow")
+        await conn.execute(
+            f"""
+            INSERT INTO "{schema}".application_cases
+                (case_id, applicant_id, created_by, created_at, updated_at, state)
+            VALUES ($1, 'APP-MIGRATION', 'migration-test', now(), now(), 'CONFIRMED')
+            """,
+            case_id,
+        )
+        await conn.execute(
+            f"""
+            INSERT INTO "{schema}".case_input_snapshots
+                (snapshot_id, case_id, confirmed_at, expires_at, snapshot)
+            VALUES ($1, $2, now(), now() + interval '90 days', '{{}}'::jsonb)
+            """,
+            snapshot_id,
+            case_id,
+        )
+        await conn.execute(
+            f"""
+            INSERT INTO "{schema}".case_evaluations
+                (snapshot_id, evaluation_id, evaluation)
+            VALUES ($1, $2, '{{"legacy": true}}'::jsonb)
+            """,
+            snapshot_id,
+            evaluation_id,
+        )
+
+        await asyncio.to_thread(migrate, "upgrade", "0011_versioned_evaluation_engine")
+        assert await conn.fetchval(
+            f'SELECT version_num FROM "{schema}".alembic_version'
+        ) == "0011_versioned_evaluation_engine"
+        legacy_row = await conn.fetchrow(
+            f"""
+            SELECT case_id, policy_version, rules_hash, idempotency_key, evaluation::text
+            FROM "{schema}".case_evaluations WHERE evaluation_id = $1
+            """,
+            evaluation_id,
+        )
+        assert tuple(legacy_row) == (
+            case_id,
+            "legacy-unversioned",
+            "",
+            None,
+            '{"legacy": true}',
+        )
+
+        await asyncio.to_thread(migrate, "downgrade", "0010_human_review_workflow")
+        assert await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".case_evaluations WHERE evaluation_id = $1',
+            evaluation_id,
+        ) == 1
+        await asyncio.to_thread(migrate, "upgrade", "0011_versioned_evaluation_engine")
+        assert await conn.fetchval(
+            f'SELECT case_id FROM "{schema}".case_evaluations WHERE evaluation_id = $1',
+            evaluation_id,
+        ) == case_id
+    finally:
+        if previous_schema is None:
+            os.environ.pop("ALEMBIC_SCHEMA", None)
+        else:
+            os.environ["ALEMBIC_SCHEMA"] = previous_schema
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
 
 
 @requires_db
@@ -185,7 +271,7 @@ async def test_upgrade_existing_seven_table_schema_preserves_rows():
             schema_connection,
             schema,
             "SELECT version_num FROM alembic_version"
-        ) == "0005_kyc_entity_metadata"
+        ) == "0011_versioned_evaluation_engine"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -257,7 +343,7 @@ async def test_document_security_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0005_kyc_entity_metadata"
+        ) == "0011_versioned_evaluation_engine"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -291,13 +377,57 @@ async def test_document_security_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0005_kyc_entity_metadata"
+        ) == "0011_versioned_evaluation_engine"
     finally:
         if previous_schema is None:
             os.environ.pop("ALEMBIC_SCHEMA", None)
         else:
             os.environ["ALEMBIC_SCHEMA"] = previous_schema
         await schema_connection.close()
+        cleanup = await asyncpg.connect(PG_URL)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+@requires_db
+async def test_sanctions_migration_upgrade_downgrade_and_reupgrade():
+    schema = f"aegis_sanctions_{uuid.uuid4().hex}"
+    connection = await asyncpg.connect(PG_URL)
+    await connection.execute(f'CREATE SCHEMA "{schema}"')
+    await connection.close()
+    previous_schema = os.environ.get("ALEMBIC_SCHEMA")
+    os.environ["ALEMBIC_SCHEMA"] = schema
+
+    def migrate(action, revision):
+        from alembic.config import Config
+
+        from alembic import command
+
+        getattr(command, action)(Config("alembic.ini"), revision)
+
+    conn = await asyncpg.connect(PG_URL, statement_cache_size=0)
+    try:
+        await asyncio.to_thread(migrate, "upgrade", "0005_kyc_entity_metadata")
+        await _schema_execute(
+            conn, schema,
+            "INSERT INTO application_cases (case_id, applicant_id, created_by, created_at, updated_at, state) "
+            "VALUES ('case-before', 'APP-1', 'user-1', now(), now(), 'DRAFT')",
+        )
+        await asyncio.to_thread(migrate, "upgrade", "head")
+        assert await _schema_fetchval(conn, schema, "SELECT version_num FROM alembic_version") == "0011_versioned_evaluation_engine"
+        assert await _schema_fetchval(conn, schema, "SELECT COUNT(*) FROM application_cases") == 1
+        await asyncio.to_thread(migrate, "downgrade", "0005_kyc_entity_metadata")
+        assert await _schema_fetchval(conn, schema, "SELECT version_num FROM alembic_version") == "0005_kyc_entity_metadata"
+        await asyncio.to_thread(migrate, "upgrade", "head")
+        assert await _schema_fetchval(conn, schema, "SELECT COUNT(*) FROM application_cases") == 1
+    finally:
+        if previous_schema is None:
+            os.environ.pop("ALEMBIC_SCHEMA", None)
+        else:
+            os.environ["ALEMBIC_SCHEMA"] = previous_schema
+        await conn.close()
         cleanup = await asyncpg.connect(PG_URL)
         try:
             await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
@@ -336,7 +466,7 @@ async def test_kyc_entity_metadata_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0005_kyc_entity_metadata"
+        ) == "0011_versioned_evaluation_engine"
         await _schema_execute(
             schema_connection,
             schema,
@@ -380,7 +510,7 @@ async def test_kyc_entity_metadata_migration_upgrade_downgrade_and_reupgrade():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0005_kyc_entity_metadata"
+        ) == "0011_versioned_evaluation_engine"
         assert await _schema_fetchval(
             schema_connection,
             schema,
@@ -510,7 +640,7 @@ async def test_identity_maker_checker_constraints_and_append_only_audit():
         await asyncio.to_thread(run_upgrade, "head")
         assert await _schema_fetchval(
             schema_connection, schema, "SELECT version_num FROM alembic_version"
-        ) == "0005_kyc_entity_metadata"
+        ) == "0011_versioned_evaluation_engine"
     finally:
         if previous_schema is None:
             os.environ.pop("ALEMBIC_SCHEMA", None)

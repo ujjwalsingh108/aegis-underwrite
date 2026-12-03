@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
+from src.common.config import settings
 from src.common.schemas import ApplicationCase, EntityType
 from src.common.verification_schemas import (
     SourceTrustLevel,
@@ -25,6 +26,7 @@ class VerificationAssessmentStatus(str, Enum):
     INCOMPLETE = "INCOMPLETE"
     NEEDS_REVIEW = "NEEDS_REVIEW"
     BLOCKED = "BLOCKED"
+    PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
 
 
 class UnsupportedVerificationJurisdictionError(ValueError):
@@ -40,6 +42,7 @@ class VerificationAssessment:
     ambiguous: tuple[VerificationType, ...] = ()
     failed: tuple[VerificationType, ...] = ()
     untrusted: tuple[VerificationType, ...] = ()
+    unavailable: tuple[VerificationType, ...] = ()
 
     @property
     def eligible(self) -> bool:
@@ -53,7 +56,7 @@ class VerificationPolicyService:
         VerificationType.KYC: VerificationStatus.VERIFIED,
         VerificationType.SANCTIONS: VerificationStatus.CLEAR,
         VerificationType.PEP: VerificationStatus.CLEAR,
-        VerificationType.FRAUD: VerificationStatus.CLEAR,
+        VerificationType.FRAUD: VerificationStatus.VERIFIED,
         VerificationType.UBO: VerificationStatus.VERIFIED,
     }
 
@@ -129,11 +132,15 @@ class VerificationPolicyService:
         ambiguous: list[VerificationType] = []
         failed: list[VerificationType] = []
         untrusted: list[VerificationType] = []
+        unavailable: list[VerificationType] = []
 
         for verification_type in required_checks:
             result = latest.get(verification_type)
             if result is None:
                 missing.append(verification_type)
+                continue
+            if result.status in {VerificationStatus.UNAVAILABLE, VerificationStatus.ERROR}:
+                unavailable.append(verification_type)
                 continue
             trusted = result.source_trust_level == SourceTrustLevel.SERVER_NORMALIZED or (
                 result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
@@ -142,23 +149,56 @@ class VerificationPolicyService:
                 and result.adapter_version == "1"
                 and result.normalization_metadata.get("classification_source")
                 == "PAN_STRUCTURAL_ONLY"
+            ) or (
+                result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
+                and result.verification_type in {VerificationType.SANCTIONS, VerificationType.PEP}
+                and result.provider_id == "local-watchlist-screener-v1"
+                and result.adapter_version == "1"
+                and settings.environment in {"development", "test"}
+                and result.normalization_metadata.get("watchlist_source")
+                == "SYNTHETIC_TEST_FIXTURE"
+            ) or (
+                result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
+                and result.verification_type == VerificationType.FRAUD
+                and result.provider_id == "local-fraud-forensics-v1"
+                and result.adapter_version == "1"
+                and settings.environment in {"development", "test"}
+                and result.normalization_metadata.get("assessment_source") == "LOCAL_FORENSICS"
+            ) or (
+                result.source_trust_level == SourceTrustLevel.SYSTEM_DETERMINISTIC
+                and result.verification_type == VerificationType.UBO
+                and result.provider_id == "local-ubo-graph-v1"
+                and result.adapter_version == "1"
+                and settings.environment in {"development", "test"}
+                and result.normalization_metadata.get("resolution_source")
+                == "LOCAL_PMLA_RULE_9_3"
             )
             if not trusted:
                 untrusted.append(verification_type)
             if result.checked_at > checked_at or result.expires_at <= checked_at:
                 stale.append(verification_type)
-            if result.status in {
+            cleared_potential = (
+                result.status in {
+                    VerificationStatus.POTENTIAL_MATCH, VerificationStatus.NEEDS_REVIEW
+                }
+                and result.review_status == VerificationReviewStatus.CLEARED_BY_COMPLIANCE
+            )
+            if not cleared_potential and (result.status in {
                 VerificationStatus.POTENTIAL_MATCH,
                 VerificationStatus.NEEDS_REVIEW,
-            } or result.review_status == VerificationReviewStatus.PENDING:
+            } or result.review_status in {
+                VerificationReviewStatus.PENDING, VerificationReviewStatus.NEEDS_REVIEW
+            }):
                 ambiguous.append(verification_type)
             if (
-                result.status != self._PASSING_STATUS[verification_type]
+                (result.status != self._PASSING_STATUS[verification_type] and not cleared_potential)
                 or result.review_status == VerificationReviewStatus.REJECTED
             ):
                 failed.append(verification_type)
 
-        if missing:
+        if unavailable:
+            status = VerificationAssessmentStatus.PROVIDER_UNAVAILABLE
+        elif missing:
             status = VerificationAssessmentStatus.INCOMPLETE
         elif ambiguous or stale or untrusted:
             status = VerificationAssessmentStatus.NEEDS_REVIEW
@@ -174,19 +214,21 @@ class VerificationPolicyService:
             ambiguous=tuple(ambiguous),
             failed=tuple(failed),
             untrusted=tuple(untrusted),
+            unavailable=tuple(unavailable),
         )
 
     @staticmethod
     def is_protected_rejection(results: list[VerificationResult]) -> bool:
         """A normalized fraud/sanctions/PEP match is never eligible for reviewer override."""
         return any(
-            result.source_trust_level == SourceTrustLevel.SERVER_NORMALIZED
-            and result.status == VerificationStatus.MATCH
-            and result.verification_type
-            in {
-                VerificationType.SANCTIONS,
-                VerificationType.PEP,
-                VerificationType.FRAUD,
-            }
+            result.source_trust_level != SourceTrustLevel.UNTRUSTED
+            and (
+                result.status == VerificationStatus.MATCH
+                and result.verification_type in {
+                    VerificationType.SANCTIONS, VerificationType.PEP, VerificationType.FRAUD
+                }
+                or result.status == VerificationStatus.FAILED
+                and result.verification_type == VerificationType.FRAUD
+            )
             for result in results
         )

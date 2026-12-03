@@ -68,7 +68,7 @@ def _passing_results(
         VerificationType.KYC: VerificationStatus.VERIFIED,
         VerificationType.SANCTIONS: VerificationStatus.CLEAR,
         VerificationType.PEP: VerificationStatus.CLEAR,
-        VerificationType.FRAUD: VerificationStatus.CLEAR,
+        VerificationType.FRAUD: VerificationStatus.VERIFIED,
         VerificationType.UBO: VerificationStatus.VERIFIED,
     }
     return [_result(check, passing[check]) for check in required]
@@ -200,8 +200,8 @@ def test_policy_is_ready_only_for_complete_fresh_trusted_unambiguous_results():
         ),
         (
             _result(VerificationType.FRAUD, VerificationStatus.UNAVAILABLE),
-            VerificationAssessmentStatus.BLOCKED,
-            "failed",
+            VerificationAssessmentStatus.PROVIDER_UNAVAILABLE,
+            "unavailable",
         ),
     ],
 )

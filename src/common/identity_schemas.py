@@ -14,6 +14,10 @@ class UserRole(str, Enum):
     AUDITOR = "AUDITOR"
 
 
+class AuditActorRole(str, Enum):
+    SYSTEM = "SYSTEM"
+
+
 class MakerCheckerAction(str, Enum):
     INCOME_EVIDENCE_OVERRIDE = "INCOME_EVIDENCE_OVERRIDE"
     POLICY_EXCEPTION_OVERRIDE = "POLICY_EXCEPTION_OVERRIDE"
@@ -126,8 +130,8 @@ class PolicyExceptionPayload(BaseModel):
 class SecurityAuditEvent(BaseModel):
     event_id: str
     event_type: str
-    actor_user_id: str
-    actor_role: UserRole
+    actor_user_id: str | None
+    actor_role: UserRole | AuditActorRole
     case_id: str | None = None
     target_id: str | None = None
     outcome: str
@@ -135,3 +139,9 @@ class SecurityAuditEvent(BaseModel):
     request_id: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def require_actor_identity(self) -> "SecurityAuditEvent":
+        if (self.actor_role == AuditActorRole.SYSTEM) != (self.actor_user_id is None):
+            raise ValueError("System audit events must not claim a human user identity.")
+        return self

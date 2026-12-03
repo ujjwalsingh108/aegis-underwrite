@@ -6,6 +6,7 @@ so a malformed or insecure deployment fails fast at startup instead of mid-reque
 """
 
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -67,6 +68,24 @@ class AppSettings(BaseSettings):
     clamav_host: str | None = Field(default=None, description="ClamAV daemon host; required in staging/production")
     clamav_port: int = Field(default=3310, ge=1, le=65535, description="ClamAV daemon TCP port")
     clamav_timeout_seconds: float = Field(default=10.0, gt=0, le=60, description="ClamAV scan timeout")
+    sanctions_provider_mode: Literal["local_watchlist", "opensanctions"] = "local_watchlist"
+    opensanctions_base_url: str | None = None
+    opensanctions_api_key: SecretStr | None = None
+    sanctions_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    sanctions_match_threshold: float = Field(default=0.85, gt=0, le=1)
+    sanctions_potential_match_threshold: float = Field(default=0.65, gt=0, le=1)
+    fraud_provider_mode: Literal["local_forensics", "rest"] = "local_forensics"
+    fraud_provider_base_url: str | None = None
+    fraud_provider_api_key: SecretStr | None = None
+    fraud_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    fraud_confirmed_threshold: float = Field(default=0.80, gt=0, le=1)
+    fraud_review_threshold: float = Field(default=0.40, gt=0, le=1)
+    fraud_velocity_lookback_days: int = Field(default=90, ge=1, le=365)
+    fraud_velocity_case_threshold: int = Field(default=3, ge=1, le=100)
+    ubo_provider_mode: Literal["local_graph", "rest"] = "local_graph"
+    ubo_provider_base_url: str | None = None
+    ubo_provider_api_key: SecretStr | None = None
+    ubo_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     document_retention_days: int = Field(
         default=90, ge=1, le=90,
         description="Days to retain source documents and extraction candidates (maximum 90)",
@@ -87,6 +106,11 @@ class AppSettings(BaseSettings):
         default=None, description="Neon storage secret key"
     )
     aws_region: str | None = Field(default=None, description="Neon Object Storage region")
+
+    # Transactional outbox delivery
+    outbox_webhook_url: SecretStr | None = Field(
+        default=None, description="Optional HTTPS endpoint for transactional outbox events"
+    )
 
     # Decision persistence (audit ledger)
     database_url: SecretStr | None = Field(
@@ -190,6 +214,13 @@ class AppSettings(BaseSettings):
             return None
         return value
 
+    @field_validator("outbox_webhook_url", mode="before")
+    @classmethod
+    def _blank_outbox_webhook_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @model_validator(mode="after")
     def _validate_database(self) -> "AppSettings":
         if self.database_url is not None:
@@ -223,6 +254,39 @@ class AppSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_security(self) -> "AppSettings":
+        if self.sanctions_potential_match_threshold >= self.sanctions_match_threshold:
+            raise ValueError("The potential match threshold must be lower than the match threshold.")
+        if self.fraud_review_threshold >= self.fraud_confirmed_threshold:
+            raise ValueError("The fraud review threshold must be lower than the confirmed threshold.")
+        if self.fraud_provider_base_url:
+            url = urlsplit(self.fraud_provider_base_url)
+            if (
+                url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.query or url.fragment
+            ):
+                raise ValueError("FRAUD_PROVIDER_BASE_URL must be an HTTPS URL without credentials or query.")
+        if self.ubo_provider_base_url:
+            url = urlsplit(self.ubo_provider_base_url)
+            if (
+                url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.query or url.fragment
+            ):
+                raise ValueError("UBO_PROVIDER_BASE_URL must be an HTTPS URL without credentials or query.")
+        if self.outbox_webhook_url is not None:
+            webhook = urlsplit(self.outbox_webhook_url.get_secret_value())
+            if (
+                webhook.scheme != "https"
+                or not webhook.hostname
+                or webhook.username
+                or webhook.password
+                or webhook.query
+                or webhook.fragment
+            ):
+                raise ValueError(
+                    "OUTBOX_WEBHOOK_URL must be an HTTPS URL without credentials or query."
+                )
+        if self.opensanctions_base_url and not self.opensanctions_base_url.startswith("https://"):
+            raise ValueError("OPENSANCTIONS_BASE_URL must use HTTPS.")
         jwt_configured = any(
             (self.auth_jwt_issuer, self.auth_jwt_audience, self.auth_jwt_secret, self.auth_jwks_url)
         )

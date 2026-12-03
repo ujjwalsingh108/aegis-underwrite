@@ -7,8 +7,10 @@ Legacy helper methods remain for internal compatibility but are not exposed as d
 import asyncio
 import math
 import os
+import re
 import tempfile
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -18,32 +20,45 @@ from src.common.identity_schemas import (
     MakerCheckerAction,
     MakerCheckerRequest,
     MakerCheckerStatus,
+    SecurityAuditEvent,
     UserRole,
 )
 from src.common.logger import get_logger, request_id_ctx
 from src.common.prompts import build_inference_prompt
 from src.common.schemas import (
     ApplicantProfile,
+    ApplicationCaseState,
     AuditTrailEntry,
     CaseEvaluation,
     ConfirmCaseRequest,
     ConfirmedInputSnapshot,
     DecisionRecord,
+    DocumentScanStatus,
+    EvaluationProvenance,
+    EvidenceReconciliation,
     ExtractedFinancialMetrics,
-    FinalizeCaseRequest,
+    FinalizationDisposition,
+    FinalizationRequest,
     IncomeOverride,
     LLMAdvisoryStatus,
+    StoredDocumentExtraction,
     UnderwriteRequest,
     UnderwritingDecision,
     UnderwritingMemo,
+    VerificationResultProvenance,
 )
 from src.engine.decision_store import (
     ApplicationCaseEvidenceError,
+    ApplicationCaseNotFoundError,
     ApplicationCaseStateError,
     DecisionRepository,
+    EvaluationIdempotencyConflictError,
+    FinalizationConflictError,
+    FraudMatchNonOverridableError,
     MakerCheckerNotFoundError,
     MakerCheckerSeparationError,
     MakerCheckerStateError,
+    SanctionsMatchNonOverridableError,
 )
 from src.engine.guardrails import ESCALATION_RULE, reconcile_with_advisory
 from src.engine.income_policy import (
@@ -55,8 +70,12 @@ from src.engine.income_policy import (
     evaluate_salary_income,
 )
 from src.engine.pipeline import UnderwritingPipeline
-from src.engine.verification import build_verified_metrics
-from src.engine.verification_policy import VerificationPolicyService
+from src.engine.policy_registry import ACTIVE_POLICY, PolicyRegistry
+from src.engine.verification import build_case_verified_metrics, build_verified_metrics
+from src.engine.verification_policy import (
+    VerificationAssessmentStatus,
+    VerificationPolicyService,
+)
 
 logger = get_logger("orchestrator")
 audit_logger = get_logger("audit")
@@ -66,8 +85,16 @@ class CaseAuthorizationError(Exception):
     """The reviewer is not permitted to perform the requested override."""
 
 
-class IndependentVerificationUnavailableError(Exception):
-    """No independent KYC, sanctions, and fraud verification integration is available."""
+class VerificationProviderUnavailableError(Exception):
+    def __init__(self, reason_codes: list[str]):
+        super().__init__("A required verification provider is unavailable.")
+        self.reason_codes = reason_codes
+
+
+class VerificationIncompleteError(Exception):
+    def __init__(self, reason_codes: list[str]):
+        super().__init__("Required verification or evidence is incomplete.")
+        self.reason_codes = reason_codes
 
 
 def income_evidence_references(
@@ -86,6 +113,25 @@ def income_evidence_references(
         for year in evidence.years:
             references.extend([year.itr_source, year.computation_source])
     return references
+
+
+def income_evidence_claim_values(
+    evidence: SalaryIncomeEvidence | BusinessIncomeEvidence | None,
+) -> list[Decimal | None]:
+    """Return submitted figure values aligned with the income evidence source references."""
+    if evidence is None:
+        return []
+    claims: list[Decimal | None] = [None for _ in evidence.bank_statement_months]
+    if isinstance(evidence, SalaryIncomeEvidence):
+        for month in evidence.months:
+            claims.append(month.bank_salary_credit)
+            if month.payslip_source is not None:
+                claims.append(month.payslip_net)
+        claims.extend(item.net_amount for item in evidence.variable_incentives_monthly)
+    else:
+        for year in evidence.years:
+            claims.extend((year.profit_after_tax, year.depreciation))
+    return claims
 
 
 def _default_llm() -> Any:
@@ -109,10 +155,12 @@ class PipelineOrchestrator:
         pipeline: UnderwritingPipeline | None = None,
         verification_policy: VerificationPolicyService | None = None,
         llm_enabled: bool | None = None,
+        policy_registry: PolicyRegistry | None = None,
     ):
         self.store = store
         self.pipeline = pipeline or UnderwritingPipeline()
         self.verification_policy = verification_policy or VerificationPolicyService()
+        self.policy_registry = policy_registry or ACTIVE_POLICY
         self.llm_enabled = settings.llm_review_enabled if llm_enabled is None else llm_enabled
         self._llm = llm
 
@@ -122,11 +170,28 @@ class PipelineOrchestrator:
             self._llm = _default_llm()
         return self._llm
 
-    @staticmethod
-    def _require_independent_verification() -> None:
-        raise IndependentVerificationUnavailableError(
-            "Independent KYC, sanctions, fraud, and UBO verification is not implemented; "
-            "evaluation and finalization are unavailable."
+    async def triage_screening(
+        self, case_id: str, result_id: str, decision: str, rationale: str,
+        reviewer_user_id: str, reviewer_role: UserRole, mfa_verified: bool,
+        request_id: str | None,
+    ) -> Any:
+        result = await self.store.get_verification_result(case_id, result_id)
+        if result is not None and (
+            result.verification_type.value == "SANCTIONS" and result.status.value == "MATCH"
+        ):
+            raise SanctionsMatchNonOverridableError("A sanctions match cannot be overridden.")
+        if result is not None and (
+            result.verification_type.value == "UBO"
+            and result.match_details.get("reason_code") == "UBO_SANCTIONS_MATCH"
+        ):
+            raise SanctionsMatchNonOverridableError("A UBO sanctions match cannot be cleared.")
+        if result is not None and (
+            result.verification_type.value == "FRAUD" and result.status.value == "FAILED"
+        ):
+            raise FraudMatchNonOverridableError("Confirmed fraud cannot be overridden.")
+        return await self.store.triage_screening_result(
+            case_id, result_id, decision, rationale, reviewer_user_id, reviewer_role,
+            mfa_verified, request_id,
         )
 
     # ----------------------------------------------------------------------------------
@@ -179,6 +244,7 @@ class PipelineOrchestrator:
     async def confirm_case(
         self, case_id: str, request: ConfirmCaseRequest, *, confirmed_by: str, role: str,
         document_ids: list[str], reference_errors: list[str],
+        evidence_reconciliation: list[EvidenceReconciliation] | None = None,
         income_override: IncomeOverride | None = None,
         approved_override_request_id: str | None = None,
     ) -> ConfirmedInputSnapshot:
@@ -251,6 +317,7 @@ class PipelineOrchestrator:
             expected_document_ids=document_ids,
             confirmed_by_role=confirmed_role,
             approved_override_request_id=approved_override_request_id,
+            evidence_reconciliation=evidence_reconciliation or [],
         )
 
     async def decide_maker_checker_request(
@@ -284,13 +351,112 @@ class PipelineOrchestrator:
             mfa_verified,
         )
 
-    async def evaluate_case(self, case_id: str, *, evaluated_by: str, role: str) -> CaseEvaluation:
+    async def evaluate_case(
+        self,
+        case_id: str,
+        *,
+        evaluated_by: str,
+        role: str,
+        mfa_verified: bool,
+        idempotency_key: str | None = None,
+        document_integrity_validator: (
+            Callable[[StoredDocumentExtraction], Awaitable[None]] | None
+        ) = None,
+    ) -> CaseEvaluation:
+        if not mfa_verified:
+            raise CaseAuthorizationError("Fresh MFA is required to evaluate a case.")
+        case = await self.store.get_application_case(case_id)
+        if case is None:
+            raise ApplicationCaseEvidenceError("Case does not exist.")
         snapshot = await self.store.get_case_snapshot(case_id)
         if snapshot is None or snapshot.income_result is None:
             raise ApplicationCaseEvidenceError("A confirmed income-policy snapshot is required.")
-        self._require_independent_verification()
+        if case.active_snapshot_id != snapshot.snapshot_id:
+            raise ApplicationCaseEvidenceError("The active confirmed snapshot changed.")
+
+        if idempotency_key is not None:
+            previous = await self.store.get_case_evaluation_by_idempotency_key(
+                case_id, idempotency_key
+            )
+            if previous is not None:
+                if (
+                    previous.snapshot_id == snapshot.snapshot_id
+                    and previous.provenance is not None
+                    and previous.provenance.policy_version == self.policy_registry.policy_version
+                    and previous.provenance.rules_hash == self.policy_registry.rules_hash
+                ):
+                    return previous
+                raise EvaluationIdempotencyConflictError(
+                    "Idempotency key is already associated with a different case evaluation."
+                )
+        if case.state == ApplicationCaseState.EVALUATED:
+            previous = await self.store.get_case_evaluation(case_id)
+            if (
+                previous is not None
+                and previous.snapshot_id == snapshot.snapshot_id
+                and previous.idempotency_key == idempotency_key
+                and previous.provenance is not None
+                and previous.provenance.policy_version == self.policy_registry.policy_version
+                and previous.provenance.rules_hash == self.policy_registry.rules_hash
+            ):
+                return previous
+            if idempotency_key is not None:
+                raise EvaluationIdempotencyConflictError(
+                    "The active snapshot was evaluated with a different idempotency key."
+                )
+            raise ApplicationCaseStateError("The active snapshot already has an evaluation.")
+        if case.state != ApplicationCaseState.CONFIRMED:
+            raise ApplicationCaseStateError("Only a confirmed case can be evaluated.")
+
+        now = datetime.now(timezone.utc)
+        if snapshot.expires_at <= now:
+            raise ApplicationCaseEvidenceError("The confirmed input snapshot has expired.")
+        results = await self.store.list_latest_verification_results(case_id)
+        required_types = self.policy_registry.required_verification_types(case, results)
+        assessment = self.verification_policy.assess(
+            case_id=case_id,
+            results=results,
+            required_checks=required_types,
+            now=now,
+        )
+        reason_codes = sorted({
+            *(f"MISSING_{item.value}" for item in assessment.missing),
+            *(f"STALE_{item.value}" for item in assessment.stale),
+            *(f"UNREVIEWED_{item.value}" for item in assessment.ambiguous),
+            *(f"FAILED_{item.value}" for item in assessment.failed),
+            *(f"UNTRUSTED_{item.value}" for item in assessment.untrusted),
+            *(f"UNAVAILABLE_{item.value}" for item in assessment.unavailable),
+        })
+        if await self.store.case_has_protected_rejection(case_id):
+            reason_codes.append("PROTECTED_REJECTION_ACTIVE")
+        elif self.verification_policy.is_protected_rejection(results):
+            reason_codes.append("PROTECTED_REJECTION_ACTIVE")
+        if assessment.status == VerificationAssessmentStatus.PROVIDER_UNAVAILABLE:
+            raise VerificationProviderUnavailableError(sorted(set(reason_codes)))
+        if reason_codes or not assessment.eligible:
+            raise VerificationIncompleteError(sorted(set(reason_codes)))
+
+        linked_documents = await self.store.list_case_documents(case_id)
+        documents_by_id = {item.document.document_id: item.document for item in linked_documents}
+        if set(documents_by_id) != set(snapshot.document_ids):
+            raise VerificationIncompleteError(["CASE_DOCUMENT_SET_CHANGED"])
+        document_checksums: dict[str, str] = {}
+        for document_id in snapshot.document_ids:
+            document = documents_by_id[document_id]
+            if (
+                document.scan_status != DocumentScanStatus.CLEAN
+                or document.expires_at <= now
+                or document.sha256_checksum is None
+                or re.fullmatch(r"[a-f0-9]{64}", document.sha256_checksum) is None
+            ):
+                raise VerificationIncompleteError([f"DOCUMENT_NOT_INTEGRITY_VERIFIED_{document_id}"])
+            if document_integrity_validator is None:
+                raise VerificationIncompleteError(["DOCUMENT_CONTENT_VALIDATOR_REQUIRED"])
+            await document_integrity_validator(document)
+            document_checksums[document_id] = document.sha256_checksum
+
         profile = snapshot.application.to_profile()
-        metrics = self.build_metrics(snapshot.application)
+        metrics = build_case_verified_metrics(snapshot, results, required_types)
         result = self.pipeline.evaluate(profile, metrics)
         llm_memo, status, detail = await self._llm_advisory(profile, metrics, None, currency="INR ")
         memo, advisory = reconcile_with_advisory(result.memo, llm_memo, status, detail)
@@ -349,85 +515,342 @@ class PipelineOrchestrator:
             decision_rule=rule, decision_reasons=reasons, memo=memo, llm_advisory=advisory,
         )
         evaluation = CaseEvaluation(
-            evaluation_id=str(uuid.uuid4()), snapshot_id=snapshot.snapshot_id, record=record,
+            evaluation_id=str(uuid.uuid4()),
+            snapshot_id=snapshot.snapshot_id,
+            record=record,
+            provenance=EvaluationProvenance(
+                policy_version=self.policy_registry.policy_version,
+                policy_effective_at=self.policy_registry.effective_at,
+                rules_hash=self.policy_registry.rules_hash,
+                verification_results={
+                    result.verification_type.value: VerificationResultProvenance(
+                        verification_result_id=result.verification_result_id,
+                        provider_id=result.provider_id,
+                        status=result.status.value,
+                        review_status=result.review_status.value,
+                        source_trust_level=result.source_trust_level.value,
+                        checked_at=result.checked_at,
+                        expires_at=result.expires_at,
+                    )
+                    for result in results
+                    if result.verification_type in required_types
+                },
+                document_checksums=document_checksums,
+                evaluated_at=now,
+                evaluated_by=evaluated_by,
+                advisory_model_version=settings.base_model_name if self.llm_enabled else None,
+            ),
+            idempotency_key=idempotency_key,
         )
-        await self.store.save_case_evaluation(case_id, evaluation)
-        return evaluation
+        event = SecurityAuditEvent(
+            event_id=str(uuid.uuid4()),
+            event_type="CASE_EVALUATED",
+            actor_user_id=evaluated_by,
+            actor_role=UserRole(role),
+            case_id=case_id,
+            target_id=evaluation.evaluation_id,
+            outcome="EVALUATED",
+            mfa_verified=mfa_verified,
+            request_id=request_id_ctx.get(),
+            metadata={
+                "snapshot_id": snapshot.snapshot_id,
+                "policy_version": self.policy_registry.policy_version,
+                "rules_hash": self.policy_registry.rules_hash,
+                "decision": memo.decision.value,
+            },
+            created_at=now,
+        )
+        return await self.store.save_case_evaluation(case_id, evaluation, event)
 
     async def finalize_case(
-        self, case_id: str, request: FinalizeCaseRequest, *, reviewed_by: str, role: str,
+        self,
+        case_id: str,
+        request: FinalizationRequest,
+        *,
+        reviewed_by: str,
+        role: str,
+        mfa_verified: bool,
+        mfa_auth_time: int | None,
+        document_integrity_validator: (
+            Callable[[StoredDocumentExtraction], Awaitable[None]] | None
+        ) = None,
     ) -> DecisionRecord:
+        allowed_roles = {
+            UserRole.UNDERWRITER.value,
+            UserRole.SENIOR_UNDERWRITER.value,
+            UserRole.ADMIN.value,
+        }
+        now = datetime.now(timezone.utc)
+        now_epoch = int(now.timestamp())
+        if role not in allowed_roles or not reviewed_by.strip():
+            raise CaseAuthorizationError("An underwriting reviewer is required to finalize a case.")
+        if (
+            not mfa_verified
+            or mfa_auth_time is None
+            or mfa_auth_time > now_epoch
+            or now_epoch - mfa_auth_time > settings.mfa_max_age_seconds
+        ):
+            raise CaseAuthorizationError("Fresh MFA is required to finalize a case.")
+
+        case = await self.store.get_application_case(case_id)
+        if case is None:
+            raise ApplicationCaseNotFoundError(case_id)
+        if not request.idempotency_key:
+            raise FinalizationConflictError(
+                "idempotency_key_required",
+                "An Idempotency-Key is required to finalize a case.",
+            )
+        if case.state == ApplicationCaseState.FINALIZED:
+            previous = await self.store.get_finalized_decision_by_idempotency_key(
+                case_id, request.idempotency_key
+            )
+            if previous is None:
+                raise FinalizationConflictError(
+                    "case_state_conflict",
+                    "The finalized case has no decision for this idempotency key.",
+                )
+            if (
+                previous.evaluation_id != request.evaluation_id
+                or previous.finalization_disposition != request.disposition
+            ):
+                raise FinalizationConflictError(
+                    "idempotency_key_conflict",
+                    "The idempotency key is bound to another evaluation or disposition.",
+                )
+            return previous
+
         evaluation = await self.store.get_case_evaluation(case_id)
         snapshot = await self.store.get_case_snapshot(case_id)
-        if evaluation is None or snapshot is None or evaluation.snapshot_id != snapshot.snapshot_id:
-            raise ApplicationCaseStateError("An active case evaluation is required.")
-        self._require_independent_verification()
-        record = evaluation.record
-        original = record.memo.decision
-        target = request.decision or original
-        changed = target != original
-        if target == UnderwritingDecision.MANUAL_REVIEW:
-            raise ApplicationCaseStateError("Manual review must be resolved before finalization.")
-        if changed:
-            if role != "ADMIN":
-                raise CaseAuthorizationError("Only an ADMIN may override a decision.")
-            trusted_results = await self.store.list_latest_verification_results(case_id)
+        if evaluation is None or snapshot is None:
+            raise ApplicationCaseStateError("An active case evaluation and snapshot are required.")
+        if (
+            case.active_snapshot_id != snapshot.snapshot_id
+            or evaluation.snapshot_id != snapshot.snapshot_id
+            or snapshot.expires_at <= now
+            or evaluation.provenance is None
+        ):
+            raise FinalizationConflictError(
+                "evaluation_conflict",
+                "The active evaluation must be bound to an unexpired confirmed snapshot.",
+            )
+        if case.state != ApplicationCaseState.EVALUATED:
+            raise FinalizationConflictError(
+                "case_state_conflict", "Only an evaluated case can be finalized."
+            )
+
+        if evaluation.evaluation_id != request.evaluation_id:
+            raise FinalizationConflictError(
+                "evaluation_conflict",
+                "The requested evaluation is not the active case evaluation.",
+            )
+
+        evaluation_record = evaluation.record
+        original = evaluation_record.memo.decision
+        disposition = request.disposition
+        deterministic_rejections = {
+            UnderwritingDecision.REJECT_CREDIT: FinalizationDisposition.REJECT,
+            UnderwritingDecision.REJECT_FRAUD: FinalizationDisposition.FRAUD_REJECT,
+        }
+        expected_rejection = deterministic_rejections.get(original)
+        if expected_rejection is not None and disposition != expected_rejection:
+            raise FinalizationConflictError(
+                "cannot_override_deterministic_reject",
+                "A deterministic rejection cannot be changed during finalization.",
+            )
+        if (
+            original == UnderwritingDecision.CONDITIONAL_APPROVAL
+            and disposition == FinalizationDisposition.APPROVE
+        ):
+            raise FinalizationConflictError(
+                "cannot_upgrade_conditional_approval",
+                "A conditional evaluation cannot be upgraded to unconditional approval.",
+            )
+        if (
+            disposition == FinalizationDisposition.FRAUD_REJECT
+            and original != UnderwritingDecision.REJECT_FRAUD
+        ):
+            raise FinalizationConflictError(
+                "fraud_rejection_not_supported",
+                "A fraud rejection must be supported by the deterministic evaluation.",
+            )
+        if original == UnderwritingDecision.MANUAL_REVIEW and disposition in {
+            FinalizationDisposition.APPROVE,
+            FinalizationDisposition.CONDITIONAL_APPROVAL,
+        }:
+            if role not in {UserRole.SENIOR_UNDERWRITER.value, UserRole.ADMIN.value}:
+                raise CaseAuthorizationError(
+                    "A senior underwriter or ADMIN must approve a manual-review case."
+                )
+            if reviewed_by in {case.created_by, snapshot.confirmed_by}:
+                raise CaseAuthorizationError(
+                    "The case creator or snapshot confirmer cannot approve their own case."
+                )
+
+        results = await self.store.list_latest_verification_results(case_id)
+        required_types = self.policy_registry.required_verification_types(case, results)
+        assessment = self.verification_policy.assess(
+            case_id=case_id, results=results, required_checks=required_types, now=now
+        )
+        if assessment.status == VerificationAssessmentStatus.PROVIDER_UNAVAILABLE:
+            raise VerificationProviderUnavailableError(
+                ["UNAVAILABLE_REQUIRED_VERIFICATION"]
+            )
+        if not assessment.eligible:
+            raise FinalizationConflictError(
+                "verification_not_ready",
+                "Required verification results are missing, stale, untrusted, or uncleared.",
+            )
+        if evaluation.provenance.policy_version != self.policy_registry.policy_version or (
+            evaluation.provenance.rules_hash != self.policy_registry.rules_hash
+        ):
+            raise FinalizationConflictError(
+                "evaluation_policy_conflict",
+                "The evaluation is not bound to the active policy version.",
+            )
+        verification_result_ids = {
+            result.verification_type.value: result.verification_result_id
+            for result in results if result.verification_type in required_types
+        }
+        if verification_result_ids != {
+            name: reference.verification_result_id
+            for name, reference in evaluation.provenance.verification_results.items()
+        }:
+            raise FinalizationConflictError(
+                "verification_results_changed",
+                "Required verification results changed after evaluation.",
+            )
+        if disposition in {
+            FinalizationDisposition.APPROVE,
+            FinalizationDisposition.CONDITIONAL_APPROVAL,
+        } and await self.store.case_has_protected_rejection(case_id):
+            raise FinalizationConflictError(
+                "protected_rejection_active",
+                "An active fraud, sanctions, or PEP protection blocks approval.",
+            )
+
+        linked_documents = await self.store.list_case_documents(case_id)
+        documents_by_id = {item.document.document_id: item.document for item in linked_documents}
+        if set(documents_by_id) != set(snapshot.document_ids):
+            raise FinalizationConflictError(
+                "case_document_set_changed", "Linked documents changed after evaluation."
+            )
+        for document_id in snapshot.document_ids:
+            document = documents_by_id[document_id]
             if (
-                original == UnderwritingDecision.REJECT_FRAUD
-                or self.verification_policy.is_protected_rejection(trusted_results)
+                document.scan_status != DocumentScanStatus.CLEAN
+                or document.expires_at <= now
+                or document.sha256_checksum is None
+                or evaluation.provenance.document_checksums.get(document_id)
+                != document.sha256_checksum
             ):
-                raise ApplicationCaseEvidenceError("Fraud or sanctions rejections cannot be overridden.")
-            if target not in {
+                raise FinalizationConflictError(
+                    "document_integrity_conflict",
+                    "A linked document is unclean, expired, or differs from the evaluated checksum.",
+                )
+            if document_integrity_validator is None:
+                raise FinalizationConflictError(
+                    "document_validator_required",
+                    "Stored document bytes must be verified before finalization.",
+                )
+            await document_integrity_validator(document)
+
+        memo_decisions = {
+            FinalizationDisposition.APPROVE: UnderwritingDecision.APPROVE,
+            FinalizationDisposition.CONDITIONAL_APPROVAL:
                 UnderwritingDecision.CONDITIONAL_APPROVAL,
-                UnderwritingDecision.REJECT_CREDIT,
-            }:
-                raise ApplicationCaseEvidenceError("This override outcome is not permitted.")
-            if not request.reason or not request.reason.strip():
-                raise ApplicationCaseEvidenceError("A written decision override reason is required.")
-            if target == UnderwritingDecision.CONDITIONAL_APPROVAL:
-                if (
-                    request.approved_loan_amount is None
-                    or request.approved_loan_amount > snapshot.application.requested_loan_amount
-                ):
-                    raise ApplicationCaseEvidenceError("Provide an approved amount within the request.")
-                amount = request.approved_loan_amount
-            else:
-                if request.approved_loan_amount is not None:
-                    raise ApplicationCaseEvidenceError("Only conditional approval accepts an amount.")
-                amount = 0.0
-            audit = [*record.memo.audit_trail, AuditTrailEntry(
-                step_name="reviewer_decision_override", agent_role="ADMIN", status="OVERRIDDEN",
-                details=f"Admin {reviewed_by} changed {original.value} to {target.value}: {request.reason}",
-            )]
-            memo = UnderwritingMemo.model_validate({
-                **record.memo.model_dump(), "decision": target,
-                "approved_loan_amount": amount, "audit_trail": audit,
-            })
-            record = record.model_copy(update={
-                "memo": memo, "decision_rule": "H1_ADMIN_REVIEW_OVERRIDE",
-                "decision_reasons": [*record.decision_reasons, f"Admin review: {request.reason}"],
-            })
-        elif request.reason is not None or request.approved_loan_amount is not None:
-            raise ApplicationCaseEvidenceError("A reason or amount requires a changed decision.")
-        record = record.model_copy(update={
-            "memo": record.memo.model_copy(update={"audit_trail": [
-                *record.memo.audit_trail,
+            FinalizationDisposition.REJECT: UnderwritingDecision.REJECT_CREDIT,
+            FinalizationDisposition.FRAUD_REJECT: UnderwritingDecision.REJECT_FRAUD,
+        }
+        final_decision = memo_decisions[disposition]
+        if final_decision == UnderwritingDecision.APPROVE:
+            approved_amount = snapshot.application.requested_loan_amount
+        elif final_decision == UnderwritingDecision.CONDITIONAL_APPROVAL:
+            proposed_amount = evaluation_record.memo.approved_loan_amount
+            approved_amount = (
+                proposed_amount
+                if proposed_amount > 0
+                else snapshot.application.requested_loan_amount
+            )
+            approved_amount = min(approved_amount, snapshot.application.requested_loan_amount)
+        else:
+            approved_amount = 0.0
+        conditions = [condition.strip() for condition in request.conditions]
+        review_details = (
+            f"{request.reviewer_notes.strip()}"
+            + (f" Conditions: {'; '.join(conditions)}" if conditions else "")
+        )
+        memo = evaluation_record.memo.model_copy(update={
+            "decision": final_decision,
+            "approved_loan_amount": approved_amount,
+            "audit_trail": [
+                *evaluation_record.memo.audit_trail,
                 AuditTrailEntry(
-                    step_name="human_review_finalization", agent_role=role, status="FINALIZED",
-                    details=f"Reviewed and finalized by {reviewed_by} as {record.memo.decision.value}.",
+                    step_name="human_finalization",
+                    agent_role=role,
+                    status="FINALIZED",
+                    details=review_details,
                 ),
-            ]}),
+            ],
         })
-        record = record.model_copy(update={
-            "decided_by": reviewed_by, "decided_by_role": role, "decided_at": datetime.now(timezone.utc),
+        record = evaluation_record.model_copy(update={
+            "decision_id": str(uuid.uuid4()),
+            "case_id": case_id,
+            "snapshot_id": snapshot.snapshot_id,
+            "evaluation_id": evaluation.evaluation_id,
+            "policy_version": evaluation.provenance.policy_version,
+            "rules_hash": evaluation.provenance.rules_hash,
+            "verification_result_ids": verification_result_ids,
+            "finalized_by_user_id": reviewed_by,
+            "idempotency_key": request.idempotency_key,
+            "finalization_disposition": disposition,
+            "reviewer_notes": request.reviewer_notes.strip(),
+            "conditions": conditions,
+            "decision_rule": f"HUMAN_FINALIZATION_{disposition.value}",
+            "decision_reasons": [
+                *evaluation_record.decision_reasons,
+                f"Reviewer disposition: {disposition.value}",
+                f"Reviewer notes: {request.reviewer_notes.strip()}",
+                *[f"Condition: {condition}" for condition in conditions],
+            ],
+            "memo": memo,
+            "decided_by": reviewed_by,
+            "decided_by_role": role,
+            "decided_at": now,
             "request_id": request_id_ctx.get(),
         })
-        await self.store.finalize_application_case(
-            case_id, record, expected_evaluation_id=evaluation.evaluation_id
+        event = SecurityAuditEvent(
+            event_id=str(uuid.uuid4()),
+            event_type="CASE_FINALIZED",
+            actor_user_id=reviewed_by,
+            actor_role=UserRole(role),
+            case_id=case_id,
+            target_id=record.decision_id,
+            outcome=disposition.value,
+            mfa_verified=True,
+            request_id=request_id_ctx.get(),
+            metadata={
+                "snapshot_id": snapshot.snapshot_id,
+                "evaluation_id": evaluation.evaluation_id,
+                "policy_version": evaluation.provenance.policy_version,
+                "rules_hash": evaluation.provenance.rules_hash,
+                "disposition": disposition.value,
+                "idempotency_key": request.idempotency_key,
+                "reviewer_notes": request.reviewer_notes.strip(),
+                "conditions": conditions,
+            },
+            created_at=now,
+        )
+        record = await self.store.finalize_application_case(
+            case_id,
+            record,
+            expected_evaluation_id=evaluation.evaluation_id,
+            event=event,
         )
         audit_logger.info("case_finalized", extra={
             "case_id": case_id, "decision_id": record.decision_id,
-            "decision": record.memo.decision.value, "reviewed_by": reviewed_by,
+            "decision": record.memo.decision.value,
+            "disposition": disposition.value,
+            "reviewed_by": reviewed_by,
         })
         return record
 

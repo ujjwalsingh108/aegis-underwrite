@@ -45,6 +45,16 @@ def overall_fraud_probability(metrics: ExtractedFinancialMetrics) -> float | Non
     """Return no score when its required trusted inputs are missing."""
     tampering = metrics.fraud_metrics.document_tampering_score
     kyc_confidence = metrics.fraud_metrics.kyc_confidence_score
+    fraud_score = metrics.fraud_metrics.fraud_risk_score
+    if fraud_score is not None:
+        return max(
+            fraud_score,
+            tampering or 0.0,
+            1.0 - kyc_confidence if kyc_confidence is not None else 0.0,
+            metrics.fraud_metrics.synthetic_voice_probability or 0.0,
+        )
+    if metrics.verification_complete:
+        return None
     if tampering is None or kyc_confidence is None:
         return None
     return max(
@@ -138,11 +148,14 @@ class UnderwritingPipeline:
             reasons.append("Ultimate Beneficial Owner structure could not be verified.")
 
         elif (
-            fraud_prob is None
-            or metrics.pep_or_sanctions_hit is None
-            or (
-                profile.entity_type in [EntityType.LLC, EntityType.CORP]
-                and metrics.ubo_verified is None
+            not metrics.verification_complete
+            and (
+                fraud_prob is None
+                or metrics.pep_or_sanctions_hit is None
+                or (
+                    profile.entity_type in [EntityType.LLC, EntityType.CORP]
+                    and metrics.ubo_verified is None
+                )
             )
         ):
             rule = Rule.VERIFICATION_UNAVAILABLE

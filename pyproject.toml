@@ -28,6 +28,7 @@ dependencies = [
     "SQLAlchemy[asyncio]>=2.0.0", # Async Alembic migration engine
     "alembic>=1.13.0",           # Versioned PostgreSQL schema migrations
     "PyJWT[crypto]>=2.8.0",       # OIDC/JWKS signature validation
+    "httpx>=0.27.0",             # External sanctions and PEP screening
     "boto3>=1.35.0",             # Neon Object Storage (S3-compatible)
     "Pillow>=10.3.0",            # Image validation and page rendering
     "pypdfium2>=4.30.0",         # PDF pages to images for vision extraction
